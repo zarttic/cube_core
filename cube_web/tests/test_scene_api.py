@@ -1058,8 +1058,7 @@ def test_partition_method_timings_split_mixed_routes_without_gap() -> None:
     assert logical["driver_elapsed_sec"] == 1.5
     assert logical["driver_scopes"] == ["logical_batch_driver"]
     assert logical["driver_count"] == 1
-    assert logical["started_at"] == "2026-08-25T10:00:00Z"
-    assert logical["finished_at"] == "2026-08-25T10:00:09Z"
+    assert logical["started_at"] is None and logical["finished_at"] is None
     assert logical["driver_started_at"] == "2026-08-25T10:00:00Z"
     assert logical["driver_finished_at"] == "2026-08-25T10:00:09Z"
     assert logical["worker_started_at"] == "2026-08-25T10:00:00.500000Z"
@@ -1201,8 +1200,9 @@ def test_partition_method_timings_fall_back_to_individual_drivers_without_gaps()
     assert entity["driver_elapsed_sec"] == 3.5
     assert entity["driver_scopes"] == ["raster_driver"]
     assert entity["driver_count"] == 2
-    assert entity["started_at"] == "2026-08-25T10:00:00Z"
-    assert entity["finished_at"] == "2026-08-25T12:00:02.500000Z"
+    assert entity["started_at"] is None and entity["finished_at"] is None
+    assert entity["driver_started_at"] == "2026-08-25T10:00:00Z"
+    assert entity["driver_finished_at"] == "2026-08-25T12:00:02.500000Z"
     assert entity["worker_count"] == 2
     assert entity["task_count"] == 2
     assert entity["in_flight_peak"] is None
@@ -1243,8 +1243,9 @@ def test_partition_method_timings_handles_missing_duration_and_empty_data() -> N
     assert entity is not None
     assert entity["elapsed_sec"] is None
     assert entity["driver_elapsed_sec"] is None
-    assert entity["started_at"] == "2026-08-25T10:00:00Z"
-    assert entity["finished_at"] == "2026-08-25T10:00:05Z"
+    assert entity["started_at"] is None and entity["finished_at"] is None
+    assert entity["driver_started_at"] == "2026-08-25T10:00:00Z"
+    assert entity["driver_finished_at"] == "2026-08-25T10:00:05Z"
     assert entity["worker_started_at"] is None
     assert entity["worker_finished_at"] is None
     assert entity["worker_elapsed_sec"] is None
