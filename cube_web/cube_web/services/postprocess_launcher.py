@@ -2,16 +2,16 @@
 
 from __future__ import annotations
 
-import hashlib
 from typing import Any
 
+from cube_web.services.postprocess_dispatch_store import target_fingerprint
+from cube_web.services.postprocess_log_safety import protect_postprocess_sdk_logs
 from cube_web.services.postprocess_mailbox import MailboxCapabilities, MailboxError, PostprocessManifest, _require_id
 from cube_web.services.postprocess_results import decode_postprocess_result
-from cube_web.services.ray_job_submitter import _call_job_client, _job_client
 
 
 def submit_direct_postprocess(
-    lease: Any, *, address: str, manifest: PostprocessManifest, mailbox: MailboxCapabilities,
+    lease: Any, *, lease_target: str, job_client: Any, manifest: PostprocessManifest, mailbox: MailboxCapabilities,
 ) -> str:
     """Bind exact permit identity, input digest, and real entrypoint resources.
 
@@ -22,7 +22,7 @@ def submit_direct_postprocess(
     metadata = lease.job_metadata()
     digest = manifest.sha256()
     if (
-        lease.target_fingerprint != hashlib.sha256(address.encode()).hexdigest()
+        lease.target_fingerprint != target_fingerprint(lease_target)
         or type(lease.slot_grant) is not int or lease.slot_grant != 1
         or metadata.get("cube_dispatch_slot_grant") != "1"
         or metadata.get("cube_dispatch_slot_resource") != lease.slot_resource
@@ -41,17 +41,15 @@ def submit_direct_postprocess(
         "CUBE_POSTPROCESS_MANIFEST_SHA256": digest,
     }
 
-    def post():
-        return _job_client(address).submit_job(
-            entrypoint="python3.11 -m cube_web.jobs.postprocess_readonly_job",
-            submission_id=lease.submission_id,
-            entrypoint_num_cpus=1,
-            entrypoint_resources={lease.slot_resource: 1},
-            runtime_env={"env_vars": env_vars},
-            metadata=metadata,
-        )
-
-    return str(_call_job_client("postprocess submit", lease.submission_id, post))
+    protect_postprocess_sdk_logs()
+    return str(job_client.submit_job(
+        entrypoint="python3.11 -m cube_web.jobs.postprocess_readonly_job",
+        submission_id=lease.submission_id,
+        entrypoint_num_cpus=1,
+        entrypoint_resources={lease.slot_resource: 1},
+        runtime_env={"env_vars": env_vars},
+        metadata=metadata,
+    ))
 
 
 def collect_direct_postprocess(

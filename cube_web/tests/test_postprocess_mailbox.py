@@ -29,7 +29,7 @@ def quality():
     return readability_manifest(
         identity=IDENTITY, run_id="q1", dataset_id="ds", output_version="v1", rule_version="1.0.0",
         data_type="optical", ordinal=2, scoped_rows=[{
-            "source_asset_id": "a", "dataset_id": "ds", "output_version": "v1", "cog_uri": "s3://cube/input.tif",
+            "source_asset_id": "a", "dataset_id": "ds", "output_version": "v1", "cog_uri": "s3://cube/quality/input.tif",
             "source_format": "cog", "checksum": "a" * 64, "private_note": "must stay out",
         }],
     )
@@ -50,12 +50,12 @@ def test_capabilities_must_be_separate_on_the_exact_https_endpoint(result_capabi
 
 
 def test_readability_direct_worker_echoes_exact_manifest_and_strips_unneeded_fields(monkeypatch):
-    for field in ("ENDPOINT", "ACCESS_KEY", "SECRET_KEY", "BUCKET"):
-        monkeypatch.setenv(f"CUBE_POSTPROCESS_SOURCE_MINIO_{field}", "cube" if field == "BUCKET" else "fixture")
     manifest = quality()
     assert b"private_note" not in manifest.to_bytes()
-    monkeypatch.setattr(worker, "QualityObjectReader",
-                        lambda **kw: SimpleNamespace(inspect=lambda *_a, **_k: None))
+    monkeypatch.setattr(worker.SourceIdentity, "from_worker_env", lambda: SimpleNamespace(
+        object_key=lambda *_args: "quality/input.tif",
+        open_reader=lambda: SimpleNamespace(inspect=lambda *_a, **_k: None, transport_failed=False),
+    ))
     saved = []
     mailbox = SimpleNamespace(read_input=manifest.to_bytes, write_result=saved.append)
     worker.run(mailbox, kind="quality", identity=IDENTITY, submission_id=JOB, digest=manifest.sha256())
@@ -105,11 +105,10 @@ def test_raster_direct_worker_prepares_geometry_without_a_ray_child_or_sql_call(
         decode_postprocess_result(parsed, output)
 
 
-def test_launcher_requests_real_cpu_and_slot_with_no_db_settings(monkeypatch):
+def test_launcher_requests_real_cpu_and_slot_with_no_db_settings():
     manifest = quality()
     options = []
-    monkeypatch.setattr(launcher, "_job_client", lambda address: SimpleNamespace(
-        submit_job=lambda **kwargs: options.append((address, kwargs)) or JOB))
+    client = SimpleNamespace(submit_job=lambda **kwargs: options.append((ADDRESS, kwargs)) or JOB)
     lease = SimpleNamespace(
         submission_id=JOB, target_fingerprint=hashlib.sha256(ADDRESS.encode()).hexdigest(),
         slot_grant=1, slot_resource="readonly_worker", job_metadata=lambda: {
@@ -118,14 +117,14 @@ def test_launcher_requests_real_cpu_and_slot_with_no_db_settings(monkeypatch):
             "cube_postprocess_manifest_sha256": manifest.sha256(),
         },
     )
-    assert launcher.submit_direct_postprocess(lease, address=ADDRESS, manifest=manifest, mailbox=capabilities()) == JOB
+    assert launcher.submit_direct_postprocess(lease, lease_target=ADDRESS, job_client=client, manifest=manifest, mailbox=capabilities()) == JOB
     _, captured = options[0]
     assert captured["entrypoint_num_cpus"] == 1
     assert captured["entrypoint_resources"] == {"readonly_worker": 1}
     assert "CUBE_WEB_POSTGRES_DSN" not in captured["runtime_env"]["env_vars"]
     lease.slot_grant = 2
     with pytest.raises(MailboxError, match="one-slot permit"):
-        launcher.submit_direct_postprocess(lease, address=ADDRESS, manifest=manifest, mailbox=capabilities())
+        launcher.submit_direct_postprocess(lease, lease_target=ADDRESS, job_client=client, manifest=manifest, mailbox=capabilities())
     assert len(options) == 1
 
 

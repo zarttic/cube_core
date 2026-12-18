@@ -1,8 +1,8 @@
 # #55 质检与入库：共享资源预留及 Ray 作业对账
 
 本阶段为质检和入库提供与 #52 剖分共享的持久化资源台账及协调器接口。
-**现有 Web 自动流程、轮询启动和本地执行默认不变。** 不新增 API、常驻进程，
-也没有生产可开启的 Ray 提交器或结果取回通道。只读计算路径见
+**现有 Web 自动流程、轮询启动和本地执行默认不变。** 不新增 Web API 或生产默认进程；
+单独的隔离协调器可显式运行。只读计算路径见
 [质检与入库只读计算](PARTITION_DISPATCH_READ_ONLY_COMPUTE.md)。
 
 ## 资源与生命周期
@@ -55,6 +55,49 @@ CUBE_TEST_DISPATCH_DATABASE_DSN='<local isolated PostgreSQL DSN>' \
 
 以上使用临时 PostgreSQL 与模拟 Ray Job API，覆盖混合资源竞争、账号/Driver 上限、
 旧版预留保护、超时、重启、回执身份、取消与重试代次。不证明集群吞吐、真实
-多节点故障恢复、空间类型入库或回读。待安全连接 Web 业务执行器与只读作业通道后，
-用隔离环境验证 1/2/4 Worker、端到端质检至少 2 个唯一格网/秒、连接峰值、故障恢复，分开
+多节点故障恢复、空间类型入库或回读。具备隔离环境后需验证 1/2/4 Worker、端到端质检至少 2 个唯一格网/秒、连接峰值、故障恢复，分开
 报告剖分完成、质检完成、#46 的实际入库/回读以及版本发布。
+
+## 单独运行协调器（只用于隔离验收）
+
+现在可以在隔离环境单独运行 Web 协调器。生产 Web 启动默认仍是原来的本地质检与入库；
+不要在同一数据库上混跑两套领取循环。先在所有隔离 Web 副本设置
+`CUBE_WEB_EMBEDDED_QUALITY_RUNTIME=0`，然后确认：
+
+- `CUBE_WEB_POSTGRES_DSN` 与剖分队列使用同一隔离数据库/schema，资源和公平配置一致。
+  `CUBE_WEB_RAY_JOB_ADDRESS` 必须为隔离的 HTTPS Jobs API；不要把已用地址重指向新 Ray
+  集群实例来处理仍占位的旧作业。配置 `CUBE_WEB_POSTPROCESS_RAY_EXPECTED_SESSION`、
+  `CUBE_WEB_POSTPROCESS_RAY_INCARNATION_ID`（64 位十六进制识别码）、
+  `CUBE_WEB_POSTPROCESS_RAY_BEARER_TOKEN` 和可选 `CUBE_WEB_POSTPROCESS_RAY_CA_BUNDLE`。
+  私有代理必须认证此代专属令牌，并固定转到一个 Ray 2.55 实例。会话检查在提交前及各 Jobs
+  请求前后执行；不因重定向把能力发去别处，也不继承环境代理。控制平面只能供受信任运维访问，
+  Ray 的 JobDetails 能显示作业环境中的短期对象能力，禁止记录请求体或这些 URL。
+- 设置 `CUBE_WEB_POSTPROCESS_MAILBOX_URL`、`_BUCKET`、`_PREFIX`、`_ACCESS_KEY`、
+  `_SECRET_KEY`（全名前缀均为 `CUBE_WEB_POSTPROCESS_MAILBOX`）。邮箱桶与源/产品桶不同，
+  必须开启默认服务端加密，这样签名 PUT 写入的结果也在桶内加密。邮箱账号只授权该前缀的
+  加密策略查询、输入写入与结果读回/签名，并设置短期限和清理生命周期。作业环境只包含输入 GET 与结果
+  PUT 两个短期对象能力，而不包含邮箱账号、PostgreSQL 或生产存储凭据。
+- 单槽的隔离 Ray Worker 镜像须含相同的 `cube_web.jobs.postprocess_readonly_job`；
+  协调器的 `CUBE_POSTPROCESS_SOURCE_MINIO_BUCKET` / `_PREFIX` 必须与 Worker 一致。
+  Worker 另配置 `CUBE_POSTPROCESS_SOURCE_MINIO_ENDPOINT`（仅 HTTPS）、`_TOKEN_FILE`
+  （挂载短期 Kubernetes ServiceAccount OIDC 投影令牌，audience 匹配隔离 MinIO STS）、
+  `_ROLE_ARN` 与可选 `_REGION`（默认 `us-east-1`）。服务端角色也必须限这一个桶前缀，
+  只授予 `s3:GetObject`，不得允许列表、写入、删除或 SQL 身份；不得记录 STS 请求的 URL/查询部分。
+  Worker 不接受静态源密钥环境变量。其它数据库规则和最终入库验收仍在 Web。
+- `CUBE_WEB_POSTPROCESS_SHARD_PARALLELISM=1|2|4` 设置单次质检的可并发分片数量。
+  全局 Driver/Worker 预算及账号上限仍可能阻止达到该数量。超时之前等待预算；超时后明确
+  记录隔离任务未完成，不在远端可能运行时改用本地。碳和逻辑产品沿用原本地入库；
+  超出可传输体积或合法 URI 范围的快照只有在预检阶段才能保留原执行路径。
+
+```bash
+export CUBE_WEB_DIRECT_POSTPROCESS=1
+export CUBE_WEB_EMBEDDED_QUALITY_RUNTIME=0
+PYTHONPATH=cube_encoder:cube_split:cube_web python3.11 \
+  -m cube_web.jobs.postprocess_scheduler --ack-isolated-scope
+```
+
+如独立业务执行器退出，可在同一目标加 `--reconcile-only` 仅处理原作业；
+它不会启动、重新提交或下载任何结果，也不需要邮箱凭据。接管时，若数据库从未给出提交许可，
+同一协调器已被换代围栏，可关闭其未提交预留；存在提交许可时，即使作业不存在也保持占位。
+光学/雷达栅格准备在等待 Ray 时不占用写入连接；写入时重建相同快照，先验证精确成功回执和
+当前领取，再一次性提交计算结果、入库状态和验收。真实空间扩展、存储条件和多机需隔离验收。

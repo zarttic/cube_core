@@ -16,6 +16,7 @@ from typing import Protocol
 from cube_split import runtime_config
 from cube_split.logging_config import configure_logging
 
+from cube_web.services.dispatch_backpressure import configured_dispatch_backpressure
 from cube_web.services.dispatch_fairness import DispatchFairnessPolicy
 from cube_web.services.dispatch_resource_budget import DispatchResourcePolicy
 from cube_web.services.partition_dispatcher import DispatchStep, PartitionDispatcher
@@ -67,7 +68,7 @@ def ensure_dispatch_worker_config() -> tuple[int, int, int]:
     return capacity, lease, recheck
 
 
-def build_dispatch_worker() -> PartitionDispatcher:
+def build_dispatch_worker() -> DispatchPoller:
     capacity, lease, recheck = ensure_dispatch_worker_config()
     dsn = os.environ.get("CUBE_WEB_POSTGRES_DSN", "").strip()
     job_address = os.environ.get("CUBE_WEB_RAY_JOB_ADDRESS", "").strip()
@@ -92,7 +93,29 @@ def build_dispatch_worker() -> PartitionDispatcher:
     if fairness_policy is not None and resource_policy is None:
         raise DispatchConfigurationError("Fair dispatch requires CUBE_WEB_DISPATCH_RESOURCE_POLICY")
     store = PostgresPartitionJobStore(dsn)
-    ray = RayJobPartitionSubmitter(address=job_address)
+    try:
+        pressure = configured_dispatch_backpressure(store)
+    except ValueError as exc:
+        raise DispatchConfigurationError(str(exc)) from exc
+    group_transport = None
+    group_sources = None
+    group_enabled = os.environ.get("CUBE_WEB_MICROBATCH_DISPATCH") == "1"
+    group_draining = os.environ.get("CUBE_WEB_MICROBATCH_DRAIN") == "1"
+    if group_enabled or group_draining:
+        from cube_web.services.microbatch_immutable_source import MinioImmutableSources
+        from cube_web.services.microbatch_ray_transport import PinnedSingletonJobClient, configured_group_ray_transport
+
+        if resource_policy is None or fairness_policy is None or lease < 150:
+            raise DispatchConfigurationError("microbatch requires explicit shared resource/fairness policies and a 150s lease")
+        try:
+            group_transport = configured_group_ray_transport()
+            group_sources = MinioImmutableSources.from_env()
+            client = PinnedSingletonJobClient(group_transport).for_address(job_address)
+        except ValueError as exc:
+            raise DispatchConfigurationError(str(exc)) from exc
+        ray = RayJobPartitionSubmitter(address=job_address, client_for_address=client.for_address)
+    else:
+        ray = RayJobPartitionSubmitter(address=job_address)
     workflow = PartitionWorkflowService(
         PartitionService(),
         store=store,
@@ -100,10 +123,21 @@ def build_dispatch_worker() -> PartitionDispatcher:
         scene_repository=OpenGaussSceneRepository(dsn=dsn),
         ray_job_submitter=ray,
     )
-    return PartitionDispatcher(
+    singleton = PartitionDispatcher(
         store, ray, max_active=capacity, lease_seconds=lease, recheck_seconds=recheck,
         reconcile_terminal=workflow.reconcile_deferred_terminal, resource_policy=resource_policy,
-        fairness_policy=fairness_policy,
+        fairness_policy=fairness_policy, allow_fresh=pressure,
+    )
+    if group_transport is None:
+        return singleton
+    from cube_web.services.microbatch_mixed_dispatcher import MixedPartitionDispatcher
+
+    assert group_sources is not None and resource_policy is not None and fairness_policy is not None
+    return MixedPartitionDispatcher(
+        singleton, store, workflow, group_transport, group_sources,
+        resource=resource_policy, fairness=fairness_policy, max_active=capacity, lease=lease, recheck=recheck,
+        max_cost=_integer_env("CUBE_GROUP_MAX_COST", 40_000, 640_000), allow_fresh=pressure,
+        drain_groups=group_draining,
     )
 
 
@@ -141,6 +175,10 @@ def main(argv: list[str] | None = None) -> int:
     args = parser.parse_args(argv)
     if not args.ack_isolated_scope:
         parser.error("confirm the isolated database and Ray target using --ack-isolated-scope")
+    if args.once and any(os.environ.get(name) == "1" for name in (
+        "CUBE_WEB_MICROBATCH_DISPATCH", "CUBE_WEB_MICROBATCH_DRAIN",
+    )):
+        parser.error("microbatch reconciliation needs a continuously running poller, not --once")
     configure_logging(service="cube-web-partition-dispatch")
     try:
         worker = build_dispatch_worker()

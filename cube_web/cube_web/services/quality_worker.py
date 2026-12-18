@@ -256,9 +256,17 @@ class QualityReadabilityRequest:
     rule_version: str
     data_type: str
     rows: tuple[dict[str, Any], ...]
+    lease: QualityLease | None = None
+    requested_by: str | None = None
 
 
-ReadabilityExecutor = Callable[[QualityReadabilityRequest, Callable[[], bool]], Iterable[QualityFinding]]
+@dataclass(frozen=True)
+class ReadabilityResult:
+    findings: tuple[QualityFinding, ...]
+    verify_at_write: Callable[[Any], None]
+
+
+ReadabilityExecutor = Callable[[QualityReadabilityRequest, Callable[[], bool]], Iterable[QualityFinding] | ReadabilityResult]
 
 
 @dataclass(frozen=True)
@@ -266,6 +274,7 @@ class PrefetchedReadability:
     request: QualityReadabilityRequest
     started_at: datetime
     findings: tuple[QualityFinding, ...]
+    verify_at_write: Callable[[Any], None] | None = None
 
 
 def _readability_rows(cur, *, dataset_id: str, output_version: str, lock: bool = False) -> tuple[dict[str, Any], ...]:
@@ -318,18 +327,21 @@ def _prefetch_readability(
 
     request = QualityReadabilityRequest(
         lease.quality_run_id, run.dataset_id, run.output_version, snapshot.implementation_version,
-        dataset["data_type"], rows,
+        dataset["data_type"], rows, lease, getattr(run, "requested_by", None),
     )
     started = datetime.now(UTC)
     try:
-        findings = tuple(execute(request, pulse))
+        outcome = execute(request, pulse)
+        findings = outcome.findings if isinstance(outcome, ReadabilityResult) else tuple(outcome)
     except ReadOnlyTransferNotEligible:
         # Only a local preflight rejection (no Ray refs launched) can fall back.
         return None
     sources = {item.get("source_asset_id") for item in rows}
     if any(not isinstance(item, QualityFinding) or item.source_asset_id not in sources for item in findings):
         raise RuntimeError("quality readability executor returned findings outside its snapshot")
-    return PrefetchedReadability(request, started, findings)
+    return PrefetchedReadability(
+        request, started, findings, outcome.verify_at_write if isinstance(outcome, ReadabilityResult) else None,
+    )
 
 
 def execute_quality_run(lease: QualityLease, *, readability_executor: ReadabilityExecutor | None = None) -> None:
@@ -350,6 +362,8 @@ def execute_quality_run(lease: QualityLease, *, readability_executor: Readabilit
     try:
         prefetched = _prefetch_readability(store, lease, run, readability_executor) if readability_executor else None
         with store.transaction() as tx:
+            if prefetched is not None and prefetched.verify_at_write is not None:
+                prefetched.verify_at_write(tx)
             if prefetched is not None and not heartbeat_quality_run(tx, lease=lease, now=datetime.now(UTC)):
                 raise StaleQualityLease("quality lease changed before writing Worker findings")
             # The lease marker lives on the transaction, so it must be
@@ -501,11 +515,17 @@ class QualityRuntime:
         poll_seconds: float | None = None,
         execution_workers: int | None = None,
         ingest_workers: int | None = None,
+        readability_executor: ReadabilityExecutor | None = None,
+        ingest_executor: Callable[[], int] | None = None,
+        reconcile_postprocess: Callable[[], None] | None = None,
     ) -> None:
         self.worker_id = worker_id
         self.poll_seconds = _resolve_poll_seconds() if poll_seconds is None else max(MIN_POLL_SECONDS, float(poll_seconds))
         self.execution_workers = max(1, execution_workers or _resolve_quality_max_workers())
         self.ingest_workers = max(1, ingest_workers or _resolve_ingest_max_workers())
+        self._readability_executor = readability_executor
+        self._ingest_executor = ingest_executor
+        self._reconcile_postprocess = reconcile_postprocess
         self._stop = Event()
         self._threads: list[Thread] = []
 
@@ -518,6 +538,8 @@ class QualityRuntime:
             Thread(target=self._execute_loop, name="cube-web-quality-execute", daemon=True),
             Thread(target=self._ingest_loop, name="cube-web-ingest", daemon=True),
         ]
+        if self._reconcile_postprocess is not None:
+            self._threads.append(Thread(target=self._postprocess_loop, name="cube-web-postprocess-reconcile", daemon=True))
         for thread in self._threads:
             thread.start()
 
@@ -568,12 +590,14 @@ class QualityRuntime:
                 for future in futures:
                     future.result()
 
-    @staticmethod
-    def _execute_claimed_run(lease: QualityLease) -> None:
+    def _execute_claimed_run(self, lease: QualityLease) -> None:
         with logging_context(quality_run_id=str(lease.quality_run_id), worker_id=lease.claimed_by):
             try:
                 logger.info("quality.run_started")
-                execute_quality_run(lease)
+                if self._readability_executor is None:
+                    execute_quality_run(lease)
+                else:
+                    execute_quality_run(lease, readability_executor=self._readability_executor)
             except (StaleQualityLease, QualityCompletionConflict):
                 logger.debug("quality lease was completed or replaced before execution: %s", lease.quality_run_id)
             except Exception:
@@ -585,7 +609,19 @@ class QualityRuntime:
     def _ingest_loop(self) -> None:
         while not self._stop.is_set():
             try:
-                process_queued_ingest_scenes(limit=10, max_workers=self.ingest_workers)
+                if self._ingest_executor is None:
+                    process_queued_ingest_scenes(limit=10, max_workers=self.ingest_workers)
+                else:
+                    self._ingest_executor()
             except Exception:
                 logger.exception("ingest worker iteration failed")
+            self._stop.wait(self.poll_seconds)
+
+    def _postprocess_loop(self) -> None:
+        assert self._reconcile_postprocess is not None
+        while not self._stop.is_set():
+            try:
+                self._reconcile_postprocess()
+            except Exception as exc:
+                logger.warning("postprocess.reconcile_deferred error_type=%s", type(exc).__name__)
             self._stop.wait(self.poll_seconds)

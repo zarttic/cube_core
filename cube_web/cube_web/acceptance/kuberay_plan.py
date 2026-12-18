@@ -138,7 +138,7 @@ def plan_worker_range(
         raise PlanError("Worker memory request cannot exceed its limit")
 
     prefix = f"/spec/workerGroupSpecs/{i}"
-    patch = [
+    patch: list[dict[str, Any]] = [
         {"op": "test", "path": "/metadata/resourceVersion", "value": version},
         {"op": "test", "path": "/metadata/uid", "value": uid},
         {"op": "test", "path": f"{prefix}/groupName", "value": group},

@@ -993,6 +993,7 @@ class PostgresPartitionJobStore(PartitionJobStore):
                 """
                 SELECT slot_grant, resource_reservation FROM partition_dispatch_queue
                 WHERE task_id = %s AND reserved_at IS NOT NULL AND released_at IS NULL
+                  AND microbatch_group_id IS NULL
                 """,
                 (task_id,),
             )
@@ -1426,31 +1427,31 @@ class PostgresPartitionJobStore(PartitionJobStore):
 
     def start_attempt(self, task_id: str) -> bool:
         self.ensure_schema()
-        with self._connect() as conn:
-            with conn.cursor() as cur:
-                cur.execute(
-                    """
-                    UPDATE partition_job_attempts
-                    SET status = 'running',
-                        started_at = COALESCE(started_at, now()),
-                        updated_at = now()
-                    WHERE task_id = %s
-                      AND status = 'queued'
-                    RETURNING batch_id, asset_ids
-                    """,
-                    (task_id,),
-                )
-                row = cur.fetchone()
-                if row is None:
-                    conn.commit()
-                    return False
-                batch_id, asset_ids = row
-                cur.execute(
-                    "UPDATE partition_batches SET status = 'running', last_task_id = %s, updated_at = now() WHERE batch_id = %s",
-                    (task_id, batch_id),
-                )
-                self._update_assets(cur, batch_id, asset_ids, "running")
-            conn.commit()
+        with self._connect() as conn, conn.cursor() as cur:
+            return self._start_pending_attempt(cur, task_id)
+
+    def _start_pending_attempt(self, cur: Any, task_id: str) -> bool:
+        """Update original task/batch/assets inside caller's scoped transaction."""
+        cur.execute(
+            """
+            UPDATE partition_job_attempts
+            SET status = 'running',
+                started_at = COALESCE(started_at, now()),
+                updated_at = now()
+            WHERE task_id = %s AND status = 'queued'
+            RETURNING batch_id, asset_ids
+            """,
+            (task_id,),
+        )
+        row = cur.fetchone()
+        if row is None:
+            return False
+        batch_id, asset_ids = row
+        cur.execute(
+            "UPDATE partition_batches SET status = 'running', last_task_id = %s, updated_at = now() WHERE batch_id = %s",
+            (batch_id, task_id),
+        )
+        self._update_assets(cur, batch_id, asset_ids, "running")
         return True
 
     def succeed_attempt(self, task_id: str, result: dict[str, Any]) -> None:

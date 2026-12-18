@@ -6,10 +6,11 @@ import os
 import sys
 from dataclasses import asdict
 from typing import Any
-from urllib.parse import urlsplit
 
 from cube_split.ingest.ray_ingest_prepare import _prepare_worker, build_raster_preparation
 
+from cube_web.jobs.postprocess_source_identity import SourceIdentity, assert_no_inherited_write_credentials
+from cube_web.services.postprocess_log_safety import protect_postprocess_sdk_logs
 from cube_web.services.postprocess_mailbox import (
     HttpsMailbox,
     MailboxCapabilities,
@@ -17,7 +18,6 @@ from cube_web.services.postprocess_mailbox import (
     PostprocessManifest,
     result_bytes,
 )
-from cube_web.services.quality_object_reader import QualityObjectReader
 from cube_web.services.ray_quality_compute import ReadabilityShard, _portable_asset_rows, _readability_on_worker
 
 
@@ -31,12 +31,7 @@ def compute(manifest: PostprocessManifest) -> dict[str, Any]:
     """Execute only identified read-side rules and raster calculation."""
     work = manifest.work
     if manifest.kind == "quality":
-        source_profile = {
-            f"minio_{field}": os.environ.get(f"CUBE_POSTPROCESS_SOURCE_MINIO_{field.upper()}", "").strip()
-            for field in ("endpoint", "access_key", "secret_key", "bucket")
-        }
-        if not all(source_profile.values()):
-            raise MailboxError("direct Worker needs explicit isolated read-only asset configuration")
+        identity = SourceIdentity.from_worker_env()
         if set(work) != {"run_id", "dataset_id", "rule_version", "data_type", "ordinal", "rows"}:
             raise MailboxError("malformed quality work")
         ordinal = work["ordinal"]
@@ -48,20 +43,18 @@ def compute(manifest: PostprocessManifest) -> dict[str, Any]:
                        or row.get("output_version") != manifest.output_version for row in source)):
             raise MailboxError("quality Worker's rows do not match its assigned dataset/version")
         portable = _portable_asset_rows(source)
-        if any(
-            urlsplit(row[field]).netloc != source_profile["minio_bucket"]
-            for row in portable for field in ("cog_uri", "source_uri") if row.get(field)
-        ):
-            raise MailboxError("direct Worker asset bucket does not match its isolated read-only scope")
+        for row in portable:
+            for field in ("cog_uri", "source_uri"):
+                if row.get(field):
+                    identity.object_key(row[field])
         payload = ReadabilityShard(
             _text(work["run_id"]), dataset_id, manifest.output_version, _text(work["rule_version"]),
             ordinal, _text(work["data_type"]), tuple(portable),
         )
-        reader = QualityObjectReader(
-            source_cache_dir="/tmp/cube_split_source_cache/postprocess-readonly",
-            source_options={**source_profile, "minio_secure": True},
-        )
+        reader = identity.open_reader()
         _, findings = _readability_on_worker(payload, object_reader=reader)
+        if reader.transport_failed:
+            raise MailboxError("isolated source storage access failed; no quality findings were published")
         return {"run_id": payload.run_id, "dataset_id": dataset_id, "ordinal": ordinal,
                 "rule_version": payload.rule_version, "findings": [asdict(finding) for finding in findings]}
     if set(work) != {"dataset_id", "output_dataset_id", "job_id", "scene_ids", "entity", "snapshot"}:
@@ -85,6 +78,8 @@ def run(mailbox, *, kind: str, identity: str, submission_id: str, digest: str) -
 
 def main() -> int:
     try:
+        protect_postprocess_sdk_logs()
+        assert_no_inherited_write_credentials()
         caps = MailboxCapabilities(
             os.environ["CUBE_POSTPROCESS_MAILBOX_HOST"], os.environ["CUBE_POSTPROCESS_INPUT_URL"],
             os.environ["CUBE_POSTPROCESS_RESULT_URL"],

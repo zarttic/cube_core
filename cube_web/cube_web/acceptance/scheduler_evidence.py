@@ -417,7 +417,10 @@ def _integrity_report(rows: Any, timed: list[dict[str, Any]]) -> list[dict[str, 
             raise EvidenceError("integrity evidence does not match the independently timed output")
         expected = row.get("expected_sha256")
         actual = row.get("actual_sha256")
-        if any(not isinstance(values, dict) or set(values) != _REQUIRED_DIGESTS for values in (expected, actual)):
+        if (
+            not isinstance(expected, dict) or not isinstance(actual, dict)
+            or set(expected) != _REQUIRED_DIGESTS or set(actual) != _REQUIRED_DIGESTS
+        ):
             raise EvidenceError("integrity needs expected and actual grid/index/object/pixel/mask SHA-256")
         if any(not isinstance(x, str) or re.fullmatch("[0-9a-f]{64}", x) is None
                for x in (*expected.values(), *actual.values())):

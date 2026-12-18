@@ -533,5 +533,5 @@ def test_prepared_raster_needs_domain_guard_and_commit_remains_local(monkeypatch
         verify_prepared_output=lambda _conn, _snapshot: conn.events.append("quality-version"),
     )
     assert result.row_counts["rs_entity_tile_asset"] == 1
-    assert conn.events == ["objects", "prepared", "schema", "running", "schema", "raw", "cube",
-                           "entity", "verified", "quality-version", "guard", "succeeded", "commit"]
+    assert conn.events == ["objects", "prepared", "schema", "quality-version", "running", "raw", "cube",
+                           "entity", "verified", "guard", "succeeded", "commit"]

@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import logging
+import os
 from contextlib import asynccontextmanager
 from pathlib import Path
 from threading import Lock
@@ -74,7 +75,8 @@ def create_app() -> FastAPI:
 
     @asynccontextmanager
     async def lifespan(_: FastAPI):
-        quality_runtime = QualityRuntime()
+        embedded_quality = os.environ.get("CUBE_WEB_EMBEDDED_QUALITY_RUNTIME", "1") != "0"
+        quality_runtime = QualityRuntime() if embedded_quality else None
         deletion_runtime = DatasetDeletionRuntime()
         reconciled = 0
         try:
@@ -87,12 +89,14 @@ def create_app() -> FastAPI:
             reconciled,
         )
         try:
-            quality_runtime.start()
+            if quality_runtime is not None:
+                quality_runtime.start()
             deletion_runtime.start()
             yield
         finally:
             deletion_runtime.stop()
-            quality_runtime.stop()
+            if quality_runtime is not None:
+                quality_runtime.stop()
             logger.info("web.shutdown")
 
     web_app = FastAPI(title="cube-web", lifespan=lifespan)

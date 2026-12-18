@@ -809,7 +809,7 @@ class OpenGaussIngestRepository:
                 claim_token = uuid4().hex
                 cur.execute(
                     """
-                    SELECT irs.ingest_run_id,irs.scene_id,ir.dataset_id,irs.output_version,irs.band_unit_ids
+                    SELECT irs.ingest_run_id,irs.scene_id,ir.dataset_id,irs.output_version,irs.band_unit_ids,ir.requested_by
                     FROM ingest_run_scenes irs JOIN ingest_runs ir ON ir.ingest_run_id=irs.ingest_run_id
                     WHERE ir.dataset_id=%s AND irs.output_version=%s
                       AND ((irs.status='queued' AND ir.status IN ('queued','running'))
@@ -841,6 +841,7 @@ class OpenGaussIngestRepository:
                         "ingest_run_id": str(row["ingest_run_id"]), "scene_id": str(row["scene_id"]),
                         "dataset_id": str(row["dataset_id"]), "output_version": str(row["output_version"]),
                         "band_unit_ids": list(_json_array(row["band_unit_ids"])),
+                        "requested_by": str(row["requested_by"]),
                     })
                 if items:
                     claimed.append({

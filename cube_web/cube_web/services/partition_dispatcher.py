@@ -33,6 +33,7 @@ _Outcome = Literal[
     "lookup_uncertain",
     "submission_uncertain",
     "submission_disallowed",
+    "admission_backpressure",
     "unsubmitted_released",
     "remote_missing",
     "remote_active",
@@ -62,6 +63,7 @@ class PartitionDispatcher:
         reconcile_terminal: Callable[[str, str], bool] | None = None,
         resource_policy: DispatchResourcePolicy | None = None,
         fairness_policy: DispatchFairnessPolicy | None = None,
+        allow_fresh: Callable[[], bool] | None = None,
     ) -> None:
         if min(max_active, lease_seconds, recheck_seconds) < 1:
             raise ValueError("max_active, lease_seconds and recheck_seconds must be positive")
@@ -74,11 +76,13 @@ class PartitionDispatcher:
         self._reconcile_terminal = reconcile_terminal
         self._resource_policy = resource_policy
         self._fairness_policy = fairness_policy
+        self._allow_fresh = allow_fresh or (lambda: True)
 
     def step(self) -> DispatchStep | None:
+        allow_fresh = self._allow_fresh()
         lease = self._queue.claim(
             max_active=self._max_active, lease_seconds=self._lease_seconds,
-            resource_policy=self._resource_policy, fairness_policy=self._fairness_policy,
+            resource_policy=self._resource_policy, fairness_policy=self._fairness_policy, allow_fresh=allow_fresh,
         )
         if lease is None:
             return None
@@ -106,6 +110,8 @@ class PartitionDispatcher:
                 # Absence is not proof of termination: POST may be in flight,
                 # a confirmed job may have been deleted, or the cluster replaced.
                 return self._defer(lease, "remote_missing")
+            if not allow_fresh and not lease.submission_started:
+                return self._defer(lease, "admission_backpressure")
             if not self._queue.record_submission_start(lease):
                 return self._defer(lease, "submission_disallowed")
             try:

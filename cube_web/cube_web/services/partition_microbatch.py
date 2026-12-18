@@ -204,7 +204,7 @@ def _eligible_payload(
 
 def _catalog(
     cursor: Any, *, dataset_id: str, scene_id: str, asset_id: str, asset_uri: str, checksum: str,
-    band_ids: tuple[str, ...],
+    band_ids: tuple[str, ...], expected_payload: dict[str, Any] | None = None,
 ) -> tuple[tuple[str, ...], str] | None:
     cursor.execute(
         """
@@ -220,16 +220,33 @@ def _catalog(
                          b.unit, b.display_order, b.attributes, extract(epoch FROM b.created_at))::text
                   FROM scene_bands b
                   WHERE b.scene_id = s.scene_id AND b.asset_id = a.asset_id
+                    AND b.band_unit_id = ANY(%s::text[]) ORDER BY b.band_unit_id),
+            COALESCE(a.bbox,s.bbox), COALESCE(a.crs,s.crs),
+            ARRAY(SELECT jsonb_build_array(b.band_unit_id, b.band_code, COALESCE(b.band_name,b.band_code),
+                         COALESCE(b.band_type,'spectral'), b.unit, b.display_order,
+                         b.attributes || jsonb_build_object('band_unit_id',b.band_unit_id))::text
+                  FROM scene_bands b
+                  WHERE b.scene_id = s.scene_id AND b.asset_id = a.asset_id
                     AND b.band_unit_id = ANY(%s::text[]) ORDER BY b.band_unit_id)
         FROM scenes s JOIN scene_assets a USING (scene_id)
         WHERE s.dataset_id = %s AND s.scene_id = %s AND a.asset_id = %s
           AND a.asset_role = 'data' AND a.source_kind = 'cog' AND a.source_format = 'cog'
         """,
-        (list(band_ids), list(band_ids), dataset_id, scene_id, asset_id),
+        (list(band_ids), list(band_ids), list(band_ids), dataset_id, scene_id, asset_id),
     )
     row = cursor.fetchone()
     if row is None or row[2] != asset_uri or row[3] != checksum or tuple(row[6]) != band_ids:
         return None
+    if expected_payload is not None:
+        dataset = expected_payload["datasets"][0]
+        asset = dataset["assets"][0]
+        expected_bands = [
+            [band["attributes"]["band_unit_id"], band["band_code"], band["band_name"],
+             band["band_type"], band["unit"], band["display_order"], band["attributes"]]
+            for band in sorted(dataset["bands"], key=lambda entry: entry["attributes"]["band_unit_id"])
+        ]
+        if row[8] != asset["bbox"] or row[9] != asset["crs"] or [json.loads(item) for item in row[10]] != expected_bands:
+            return None
     scope = tuple(row[4])
     if "ADMIN" in scope:
         return None
@@ -276,7 +293,7 @@ def capture_eligible_scene(
         return False
     catalog = _catalog(
         cursor, dataset_id=dataset_id, scene_id=scene_id, asset_id=asset_id,
-        asset_uri=uri, checksum=checksum, band_ids=band_ids,
+        asset_uri=uri, checksum=checksum, band_ids=band_ids, expected_payload=payload,
     )
     if catalog is None:
         return False
@@ -336,6 +353,77 @@ def ensure_microbatch_schema(store: PostgresPartitionJobStore) -> None:
                 apply_microbatch_schema(cursor)
 
 
+def read_eligible_members(
+    cursor: Any, task_ids: tuple[str, ...], profile: MicrobatchProfile, *, max_cost: int,
+) -> tuple[MicrobatchEligibility, ...] | None:
+    if type(max_cost) is not int or not 1 <= max_cost <= _MAX_MEMBERS * _MAX_ASSETS_COST:
+        raise ValueError("microbatch cost bound is invalid")
+    if not 2 <= len(task_ids) <= _MAX_MEMBERS or len(set(task_ids)) != len(task_ids):
+        return None
+    cursor.execute(
+        """
+        SELECT e.task_id,e.owner,e.authority,e.expires_at,e.dataset_id,e.scene_id,e.asset_id,e.asset_uri,
+          e.checksum,e.band_ids,e.payload_digest,e.execution,e.catalog_revision,e.catalog_scope,e.cost,a.payload
+        FROM partition_dispatch_microbatch_eligibility e
+        JOIN partition_dispatch_queue q ON q.task_id = e.task_id
+        JOIN partition_job_attempts a ON a.task_id = e.task_id AND a.requested_by = e.owner
+        JOIN partition_runs r ON r.partition_run_id = a.batch_id AND r.attributes ->> 'task_id' = a.task_id
+        WHERE e.task_id = ANY(%s::text[]) AND e.expires_at > clock_timestamp()
+          AND q.reserved_at IS NULL AND q.released_at IS NULL AND r.status = 'queued' AND a.status = 'queued'
+          AND q.next_check_at <= clock_timestamp()
+          AND (q.lease_expires_at IS NULL OR q.lease_expires_at <= clock_timestamp())
+        ORDER BY q.created_at, q.task_id
+        """,
+        (list(task_ids),),
+    )
+    rows = cursor.fetchall()
+    if len(rows) != len(task_ids):
+        return None
+    items = []
+    for row in rows:
+        item = MicrobatchEligibility(
+            row[0], row[1], row[2], row[3], row[4], row[5], row[6], row[7],
+            row[8], tuple(row[9]), row[10], row[11], row[12], tuple(row[13]), row[14],
+        )
+        try:
+            if _digest(row[15]) != item.payload_digest or _eligible_payload(row[15], profile) != (
+                item.dataset_id, item.scene_id, item.asset_id, item.asset_uri, item.checksum,
+                item.band_ids, item.execution, item.cost,
+            ):
+                return None
+        except (TypeError, ValueError):
+            return None
+        catalog = _catalog(
+            cursor, dataset_id=item.dataset_id, scene_id=item.scene_id, asset_id=item.asset_id,
+            asset_uri=item.asset_uri, checksum=item.checksum, band_ids=item.band_ids, expected_payload=row[15],
+        )
+        if catalog != (item.catalog_scope, item.catalog_revision):
+            return None
+        items.append(item)
+    anchor = items[0]
+    if any(
+        (item.owner, item.authority, item.execution, item.catalog_scope)
+        != (anchor.owner, anchor.authority, anchor.execution, anchor.catalog_scope)
+        for item in items
+    ):
+        return None
+    if len({item.dataset_id for item in items}) != len(items) or len(
+        {item.asset_uri for item in items}
+    ) != len(items):
+        return None  # shared writes/sources are outside this first contract
+    if sum(item.cost for item in items) > max_cost:
+        return None
+    return tuple(items)
+
+
+def microbatch_plan(items: tuple[MicrobatchEligibility, ...]) -> tuple[MicrobatchPlan, str]:
+    anchor = items[0]
+    member_ids = tuple(item.task_id for item in items)
+    fingerprint = _digest(["microbatch-plan-v1", anchor.authority, anchor.execution, [i.identity() for i in items]])
+    plan_id = f"microbatch-{fingerprint}"
+    return MicrobatchPlan(plan_id, f"partition-{plan_id}", member_ids, sum(item.cost for item in items)), fingerprint
+
+
 def propose_microbatch(
     store: PostgresPartitionJobStore, task_ids: tuple[str, ...], *, profile: MicrobatchProfile, max_cost: int,
 ) -> MicrobatchPlan | None:
@@ -344,69 +432,16 @@ def propose_microbatch(
     This is advisory; proposals never confer exclusivity or execute any work.
     All conditions must be revalidated in the future atomic reservation path.
     """
-    if type(max_cost) is not int or not 1 <= max_cost <= _MAX_MEMBERS * _MAX_ASSETS_COST:
-        raise ValueError("microbatch cost bound is invalid")
-    if not 2 <= len(task_ids) <= _MAX_MEMBERS or len(set(task_ids)) != len(task_ids):
-        return None
     ensure_microbatch_schema(store)
     with store._connect() as conn, conn.cursor() as cursor:
-        cursor.execute(
-            """
-            SELECT e.task_id,e.owner,e.authority,e.expires_at,e.dataset_id,e.scene_id,e.asset_id,e.asset_uri,
-              e.checksum,e.band_ids,e.payload_digest,e.execution,e.catalog_revision,e.catalog_scope,e.cost,a.payload
-            FROM partition_dispatch_microbatch_eligibility e
-            JOIN partition_dispatch_queue q ON q.task_id = e.task_id
-            JOIN partition_job_attempts a ON a.task_id = e.task_id AND a.requested_by = e.owner
-            JOIN partition_runs r ON r.partition_run_id = a.batch_id AND r.attributes ->> 'task_id' = a.task_id
-            WHERE e.task_id = ANY(%s::text[]) AND e.expires_at > clock_timestamp()
-              AND q.reserved_at IS NULL AND q.released_at IS NULL AND r.status = 'queued' AND a.status = 'queued'
-            ORDER BY q.created_at, q.task_id
-            """,
-            (list(task_ids),),
-        )
-        rows = cursor.fetchall()
-        if len(rows) != len(task_ids):
+        items = read_eligible_members(cursor, task_ids, profile, max_cost=max_cost)
+        if items is None:
             return None
-        items = []
-        for row in rows:
-            item = MicrobatchEligibility(*row[:9], tuple(row[9]), *row[10:13], tuple(row[13]), row[14])
-            try:
-                if _digest(row[15]) != item.payload_digest or _eligible_payload(row[15], profile) != (
-                    item.dataset_id, item.scene_id, item.asset_id, item.asset_uri, item.checksum,
-                    item.band_ids, item.execution, item.cost,
-                ):
-                    return None
-            except (TypeError, ValueError):
-                return None
-            catalog = _catalog(
-                cursor, dataset_id=item.dataset_id, scene_id=item.scene_id, asset_id=item.asset_id,
-                asset_uri=item.asset_uri, checksum=item.checksum, band_ids=item.band_ids,
-            )
-            if catalog != (item.catalog_scope, item.catalog_revision):
-                return None
-            items.append(item)
-        anchor = items[0]
-        if any(
-            (item.owner, item.authority, item.execution, item.catalog_scope)
-            != (anchor.owner, anchor.authority, anchor.execution, anchor.catalog_scope)
-            for item in items
-        ):
-            return None
-        if len({item.dataset_id for item in items}) != len(items) or len(
-            {item.asset_uri for item in items}
-        ) != len(items):
-            return None  # shared writes/sources are outside this first contract
-        cost = sum(item.cost for item in items)
-        if cost > max_cost:
-            return None
-        member_ids = tuple(item.task_id for item in items)
-        fingerprint = _digest(["microbatch-plan-v1", anchor.authority, anchor.execution, [i.identity() for i in items]])
-        plan_id = f"microbatch-{fingerprint}"
-        submission_id = f"partition-{plan_id}"
+        plan, fingerprint = microbatch_plan(items)
         cursor.execute(
             "INSERT INTO partition_dispatch_microbatch_plans "
             "(plan_id, submission_id, fingerprint, task_ids, total_cost) VALUES (%s,%s,%s,%s,%s) "
             "ON CONFLICT (plan_id) DO NOTHING",
-            (plan_id, submission_id, fingerprint, list(member_ids), cost),
+            (plan.plan_id, plan.submission_id, fingerprint, list(plan.task_ids), plan.total_cost),
         )
-        return MicrobatchPlan(plan_id, submission_id, member_ids, cost)
+        return plan

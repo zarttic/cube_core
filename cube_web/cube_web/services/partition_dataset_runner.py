@@ -72,7 +72,6 @@ def _run_carbon_dataset_on_ray(
     @ray.remote
     def execute(value: dict[str, Any]) -> dict[str, Any]:
         import socket
-        from pathlib import Path
 
         from cube_split import runtime_config as worker_runtime_config
         from cube_split.jobs.ray_partition_core import cache_source_cog
@@ -331,6 +330,7 @@ class NormalizedPartitionDatasetRunner:
             "CUBE_WEB_MINIO_ACCESS_KEY": minio.access_key,
             "CUBE_WEB_MINIO_SECRET_KEY": minio.secret_key,
             "CUBE_WEB_MINIO_BUCKET": minio.bucket,
+            "CUBE_WEB_MINIO_SECURE": "1" if minio.secure else "0",
         })
         worker_resource = runtime_config.env_text("CUBE_WEB_RAY_WORKER_RESOURCE")
         if worker_resource:

@@ -117,6 +117,7 @@ class PostprocessLease:
 class PostprocessSettlement:
     status: str
     released_at: datetime
+    cancel_requested: bool
 
 
 @dataclass(frozen=True)
@@ -148,7 +149,9 @@ def _lease(row: tuple[Any, ...]) -> PostprocessLease:
     slots, worker = reservation_grant(row[8], row[9])
     if slots is None or worker is None:
         raise RuntimeError("postprocessing reservation is missing the common Worker grant")
-    return PostprocessLease(PostprocessKey(*row[:3]), *row[3:8], slots, worker, *row[10:12])
+    return PostprocessLease(
+        PostprocessKey(row[0], row[1], row[2]), row[3], row[4], row[5], row[6], row[7], slots, worker, row[10], row[11],
+    )
 
 
 class PostprocessDispatchStore:
@@ -215,6 +218,7 @@ class PostprocessDispatchStore:
                     SELECT count(*) FROM (
                       SELECT 1 FROM partition_dispatch_queue q JOIN partition_job_attempts a USING (task_id)
                       WHERE q.reserved_at IS NOT NULL AND q.released_at IS NULL AND a.requested_by = %s
+                        AND (q.microbatch_group_id IS NULL OR q.microbatch_is_anchor)
                       UNION ALL
                       SELECT 1 FROM postprocess_dispatch_reservation WHERE released_at IS NULL AND owner = %s
                     ) active
@@ -290,16 +294,17 @@ class PostprocessDispatchStore:
             return self._get_settlement(cur, lease)
 
     @staticmethod
-    def _get_settlement(cur: Any, lease: PostprocessLease) -> PostprocessSettlement | None:
+    def _get_settlement(cur: Any, lease: PostprocessLease, *, lock: bool = False) -> PostprocessSettlement | None:
+        guard = " FOR SHARE" if lock else ""
         cur.execute(
             """
-            SELECT terminal_reason, released_at FROM postprocess_dispatch_reservation
+            SELECT terminal_reason, released_at, cancel_requested_at IS NOT NULL FROM postprocess_dispatch_reservation
             WHERE (kind, business_id, business_generation) = (%s, %s, %s)
               AND owner = %s AND submission_id = %s AND target_fingerprint = %s
               AND manifest_sha256 = %s AND released_at IS NOT NULL
               AND slot_grant = %s AND (resource_reservation - 'cpu_millis' - 'memory_mib')
                   = jsonb_build_object(%s::text, slot_grant)
-            """,
+            """ + guard,
             (
                 *lease.key.values(), lease.owner, lease.submission_id, lease.target_fingerprint,
                 lease.manifest_sha256, lease.slot_grant, lease.slot_resource,
@@ -317,8 +322,21 @@ class PostprocessDispatchStore:
         final write. This neither mutates the domain nor approves publication.
         """
         _check_claim_binding(claim, lease.key, lease.owner)
-        settlement = cls._get_settlement(cur, lease)
-        return settlement is not None and settlement.status == "SUCCEEDED" and claim(cur)
+        settlement = cls._get_settlement(cur, lease, lock=True)
+        return settlement is not None and settlement.status == "SUCCEEDED" and not settlement.cancel_requested and claim(cur)
+
+    def success_is_current(self, lease: PostprocessLease, *, claim: PostprocessDomainClaim) -> bool:
+        """Short prefetch fence; the write transaction must check again."""
+        with self._attempts._connect() as conn, conn.cursor() as cur:
+            return self.accepts_successful_result(cur, lease, claim=claim)
+
+    def retire_before_submit(self, lease: PostprocessLease) -> bool:
+        """The holder may retire a reservation whose one-shot POST was never permitted."""
+        return self._update_held(
+            lease,
+            "lease_expires_at = NULL, released_at = clock_timestamp(), terminal_reason = 'UNSUBMITTED'",
+            extra="AND submission_started_at IS NULL",
+        )
 
     def request_cancel(self, key: PostprocessKey) -> bool:
         """Called after authoritative business cancellation; never releases capacity."""
@@ -329,7 +347,7 @@ class PostprocessDispatchStore:
                 UPDATE postprocess_dispatch_reservation
                 SET cancel_requested_at = COALESCE(cancel_requested_at, clock_timestamp()),
                     next_check_at = LEAST(next_check_at, clock_timestamp())
-                WHERE kind = %s AND business_id = %s AND business_generation = %s AND released_at IS NULL
+                WHERE kind = %s AND business_id = %s AND business_generation = %s
                 """,
                 key.values(),
             )

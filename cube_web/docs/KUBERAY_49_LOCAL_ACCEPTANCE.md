@@ -26,6 +26,10 @@
     cube_web/tests/test_ray_job_submitter.py
   ```
   隔离集群配置和回退见 [KubeRay 运行说明](KUBERAY_OPERATIONS.md)。
+- **#53 微批与逐景**：见 [隔离配置和配对证据](PARTITION_MICROBATCH_ISOLATED.md)。先证实
+  独立源对象的不可变策略和私有 Ray 入口，再开启分组；默认逐景。
+- **#55 只读 Worker**：见 [质检和入库调度](PARTITION_DISPATCH_POSTPROCESS_RESERVATIONS.md)；
+  权限、锁、当前输出版本和最终事务仍由业务控制器管理，不自动发布。
 - **#56 离线证据计算**：
   ```bash
   PYTHONPATH=cube_encoder:cube_split:cube_web python3.11 \

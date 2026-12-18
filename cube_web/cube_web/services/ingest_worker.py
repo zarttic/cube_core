@@ -1,16 +1,26 @@
 from __future__ import annotations
 
 from concurrent.futures import ThreadPoolExecutor
+from dataclasses import dataclass
 from typing import Any, Callable
 
 from cube_split import runtime_config
 from cube_split.ingest.dataset_cleanup import make_ingest_job_id
-from cube_split.ingest.managed_output_ingest import ingest_managed_output
+from cube_split.ingest.managed_output_ingest import ManagedRasterRows, ingest_managed_output
 from psycopg.rows import dict_row
 
 from cube_web.services.ingest_repository import OpenGaussIngestRepository
 
 DEFAULT_INGEST_MAX_WORKERS = 4
+
+
+@dataclass(frozen=True)
+class VerifiedRasterPreparation:
+    read_prepared: Callable[..., ManagedRasterRows]
+    verify_at_write: Callable[[Any, dict[str, Any]], None]
+
+
+DirectRasterExecutor = Callable[..., VerifiedRasterPreparation | None]
 
 
 def _resolve_ingest_max_workers() -> int:
@@ -27,21 +37,24 @@ def process_queued_ingest_scenes(
     *,
     limit: int = 10,
     repository: Any | None = None,
-    verifier: Callable[[Any, dict[str, str]], None] | None = None,
+    verifier: Callable[[Any, dict[str, str]], str | None] | None = None,
     executor: Callable[..., Any] | None = None,
     max_workers: int | None = None,
+    direct_raster: DirectRasterExecutor | None = None,
 ) -> int:
     """Ingest quality-approved managed outputs, then complete their Scenes."""
     repo = repository or OpenGaussIngestRepository(runtime_config.postgres_dsn())
     verify = verifier or _verify_partition_output
     execute = executor or ingest_managed_output
+    if direct_raster is not None and executor is not None:
+        raise ValueError("direct raster preparation must use the authoritative ingest writer")
     claimed = repo.claim_queued_outputs(limit=limit)
     worker_count = max(1, max_workers or _resolve_ingest_max_workers())
     if len(claimed) < 2 or worker_count == 1:
-        return sum(_process_claimed_group(repo, group, verify=verify, execute=execute, production_execution=executor is None) for group in claimed)
+        return sum(_process_claimed_group(repo, group, verify=verify, execute=execute, production_execution=executor is None, direct_raster=direct_raster) for group in claimed)
     with ThreadPoolExecutor(max_workers=min(worker_count, len(claimed)), thread_name_prefix="cube-web-ingest-group") as pool:
         futures = [
-            pool.submit(_process_claimed_group, repo, group, verify=verify, execute=execute, production_execution=executor is None)
+            pool.submit(_process_claimed_group, repo, group, verify=verify, execute=execute, production_execution=executor is None, direct_raster=direct_raster)
             for group in claimed
         ]
         return sum(future.result() for future in futures)
@@ -51,9 +64,10 @@ def _process_claimed_group(
     repo: Any,
     group: dict[str, Any],
     *,
-    verify: Callable[[Any, dict[str, str]], None],
+    verify: Callable[[Any, dict[str, str]], str | None],
     execute: Callable[..., Any],
     production_execution: bool,
+    direct_raster: DirectRasterExecutor | None = None,
 ) -> int:
     """Process one claimed Dataset/output group.
 
@@ -64,13 +78,13 @@ def _process_claimed_group(
     worker_count = max(1, _resolve_ingest_max_workers())
     if len(items) < 2 or worker_count == 1:
         return sum(
-            _process_claimed_item(repo, group, item, verify=verify, execute=execute, production_execution=production_execution)
+            _process_claimed_item(repo, group, item, verify=verify, execute=execute, production_execution=production_execution, direct_raster=direct_raster)
             for item in items
         )
     with ThreadPoolExecutor(max_workers=min(worker_count, len(items)), thread_name_prefix="cube-web-ingest-item") as pool:
         futures = [
             pool.submit(_process_claimed_item, repo, group, item, verify=verify, execute=execute,
-                        production_execution=production_execution)
+                        production_execution=production_execution, direct_raster=direct_raster)
             for item in items
         ]
         return sum(future.result() for future in futures)
@@ -81,9 +95,10 @@ def _process_claimed_item(
     group: dict[str, Any],
     item: dict[str, Any],
     *,
-    verify: Callable[[Any, dict[str, str]], None],
+    verify: Callable[[Any, dict[str, str]], str | None],
     execute: Callable[..., Any],
     production_execution: bool,
+    direct_raster: DirectRasterExecutor | None = None,
 ) -> int:
     """Process one claimed band unit under its claim token (one connection per item)."""
     claim_token = str(group.get("claim_token") or "")
@@ -104,6 +119,9 @@ def _process_claimed_item(
             "scene_ids": (item["scene_id"],), "band_unit_ids": (band_unit_id,),
         }
         if production_execution:
+            prepared = direct_raster(repo, item, claim_token=claim_token, **kwargs) if direct_raster is not None else None
+            if prepared is not None:
+                kwargs.update(raster_preparer=prepared.read_prepared, verify_prepared_output=prepared.verify_at_write)
             with repo.pool.connection() as connection:
                 execute(connection, **kwargs, before_commit=lambda conn, unit=item: repo.complete_claimed_output(conn, (unit,), claim_token))
         else:

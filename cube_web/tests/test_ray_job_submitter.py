@@ -84,12 +84,13 @@ def test_submit_propagates_ray_batch_runtime_options(monkeypatch) -> None:
     monkeypatch.setattr(module.runtime_config, "require_ray_address", lambda: "ray-address")
     monkeypatch.setattr(module.runtime_config, "minio_settings", lambda: type(
         "Settings", (), {
-            "endpoint": "minio:9000", "access_key": "access", "secret_key": "secret", "bucket": "cube",
+            "endpoint": "minio:9000", "access_key": "access", "secret_key": "secret", "bucket": "cube", "secure": True,
         },
     )())
     monkeypatch.setattr(module, "_ray_runtime_env_from_env", lambda: {"env_vars": {module.DISPATCH_SLOT_ENV: "64"}})
 
     RayJobPartitionSubmitter("http://ray:8265").submit("partition-task-1")
+    assert captured["runtime_env"]["env_vars"]["CUBE_WEB_MINIO_SECURE"] == "1"
 
     env_vars = captured["runtime_env"]["env_vars"]
     assert env_vars["CUBE_WEB_RAY_BATCH_SCHEDULER"] == "1"

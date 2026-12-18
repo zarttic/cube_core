@@ -112,7 +112,9 @@ def minio_settings(options: dict[str, Any] | None = None) -> MinioSettings:
             or DEFAULT_MINIO_SECRET_KEY
         ),
         bucket=str(raw.get("bucket") or raw.get("minio_bucket") or env_text("CUBE_WEB_MINIO_BUCKET") or env_text("MINIO_BUCKET") or DEFAULT_MINIO_BUCKET),
-        secure=bool_option(raw.get("secure", raw.get("minio_secure")), False),
+        secure=bool_option(raw.get(
+            "secure", raw.get("minio_secure", env_text("CUBE_WEB_MINIO_SECURE", "0")),
+        ), False),
     )
 
 

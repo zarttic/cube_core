@@ -103,8 +103,14 @@ def _call_job_client(operation: str, context: str, call: Callable[[], _JobResult
 
 
 class RayJobPartitionSubmitter:
-    def __init__(self, address: str | None = None) -> None:
+    def __init__(
+        self, address: str | None = None, *, client_for_address: Callable[[str], object] | None = None,
+    ) -> None:
         self.address = address or runtime_config.env_text("CUBE_WEB_RAY_JOB_ADDRESS")
+        self._client_for_address = client_for_address
+
+    def _client(self):
+        return (self._client_for_address or _job_client)(self.address)
 
     def submit(self, task_id: str, *, slot_grant: int | None = None, slot_resource: str | None = None) -> str:
         if not self.address:
@@ -120,6 +126,7 @@ class RayJobPartitionSubmitter:
             "CUBE_WEB_MINIO_ACCESS_KEY": minio.access_key,
             "CUBE_WEB_MINIO_SECRET_KEY": minio.secret_key,
             "CUBE_WEB_MINIO_BUCKET": minio.bucket,
+            "CUBE_WEB_MINIO_SECURE": "1" if minio.secure else "0",
         })
         for name in (
             "CUBE_WEB_RAY_BATCH_SCHEDULER",
@@ -171,7 +178,7 @@ class RayJobPartitionSubmitter:
         job_id = ray_submission_id(task_id)
 
         def _submit() -> str:
-            return _job_client(self.address).submit_job(
+            return self._client().submit_job(
                 entrypoint=f"python3.11 -m cube_web.jobs.partition_batch_job --task-id {shell_quote(task_id)}",
                 submission_id=job_id,
                 runtime_env=runtime_env,
@@ -196,7 +203,7 @@ class RayJobPartitionSubmitter:
             # Ray 2.55's get_job_info raises the same RuntimeError for HTTP
             # errors and missing jobs. Use its timed transport and recognize
             # only the Ray Job API's job-specific 404, not a proxy/route 404.
-            response = _job_client(self.address)._do_request(
+            response = self._client()._do_request(
                 "GET", f"/api/jobs/{quote(submission_id, safe='')}"
             )
             if response.status_code == 404 and response.text.strip() == f"Job {submission_id} does not exist":
@@ -228,7 +235,7 @@ class RayJobPartitionSubmitter:
             return cached
 
         def _status() -> str:
-            return str(_job_client(self.address).get_job_status(ray_job_id))
+            return str(self._client().get_job_status(ray_job_id))
 
         status = str(_call_job_client("status", ray_job_id, _status))
         _cache_status(self.address, ray_job_id, status)
@@ -236,7 +243,7 @@ class RayJobPartitionSubmitter:
 
     def stop(self, ray_job_id: str) -> bool:
         def _stop() -> bool:
-            return bool(_job_client(self.address).stop_job(ray_job_id))
+            return bool(self._client().stop_job(ray_job_id))
 
         stopped = bool(_call_job_client("stop", ray_job_id, _stop))
         _invalidate_status(self.address, ray_job_id)

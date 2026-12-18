@@ -92,8 +92,19 @@ def ingest_managed_output(
 
     # All ensure functions are additive and retain existing RS tables/data.
     ensure_tables_postgres(conn)
-    _upsert_job_status_postgres(conn, ingest_job_id, "running", params, started_at=started_at)
     try:
+        if prepared is not None:
+            assert verify_prepared_output is not None
+            verify_prepared_output(conn, snapshot)
+            # Schema initialization committed above. Lock and reread the
+            # actual persisted inputs in the same transaction as the receipt
+            # fence and all writes; never re-run the remote preparer here.
+            locked_snapshot = _load_snapshot(
+                conn, dataset_id, output_dataset_id, output_version, scene_ids, band_unit_ids, lock_for_remote_write=True,
+            )
+            if locked_snapshot != snapshot:
+                raise RuntimeError("managed raster inputs changed before authoritative write")
+        _upsert_job_status_postgres(conn, ingest_job_id, "running", params, started_at=started_at)
         if data_type == "carbon":
             result = _ingest_carbon(conn, snapshot, output_version, ingest_job_id)
         elif data_type == "product" and method == "logical":
@@ -101,11 +112,10 @@ def ingest_managed_output(
         elif prepared is None:
             result = _ingest_raster(conn, snapshot, output_version, ingest_job_id, entity=method == "entity")
         else:
-            result = _write_managed_raster_rows(conn, prepared, output_version, ingest_job_id, entity=method == "entity")
+            result = _write_managed_raster_rows(
+                conn, prepared, output_version, ingest_job_id, entity=method == "entity", init_schema=False,
+            )
         _verify_targets(conn, ingest_job_id, output_version, result)
-        if prepared is not None:
-            assert verify_prepared_output is not None
-            verify_prepared_output(conn, snapshot)
         if before_commit is not None:
             before_commit(conn)
         _upsert_job_status_postgres(
@@ -122,6 +132,10 @@ def ingest_managed_output(
         return result
     except Exception as exc:
         conn.rollback()
+        # Existing ingest scene settlement records failures under its claim
+        # guard. A stale remote coordinator must not overwrite a newer job.
+        if prepared is not None:
+            raise
         ensure_tables_postgres(conn)
         _upsert_job_status_postgres(
             conn,
@@ -143,12 +157,26 @@ def _load_snapshot(
     output_version: str,
     scene_ids: tuple[str, ...],
     band_unit_ids: tuple[str, ...] = (),
+    *,
+    lock_for_remote_write: bool = False,
 ) -> dict[str, Any]:
+    dataset_lock = " FOR SHARE" if lock_for_remote_write else ""
+    output_lock = " FOR UPDATE" if lock_for_remote_write else ""
+    scene_lock = " FOR UPDATE OF s,sa" if lock_for_remote_write else ""
+    index_lock = " FOR SHARE OF i,a,sb,g" if lock_for_remote_write else ""
+    # The parent output's FOR UPDATE conflicts with the FK key share taken
+    # by newly inserted indexes/cells/tiles for this version. The individual
+    # source asset, index, band, cell and optional tile rows are locked too.
+    tile_relation = (
+        "(SELECT output_id,width,height,checksum,tile_uri FROM partition_tiles "
+        "WHERE dataset_id=%s AND output_version=%s FOR SHARE)" if lock_for_remote_write else "partition_tiles"
+    )
+    tile_params = (output_dataset_id, output_version) if lock_for_remote_write else ()
     with conn.cursor(row_factory=dict_row) as cur:
-        cur.execute("SELECT * FROM datasets WHERE dataset_id=%s", (dataset_id,))
+        cur.execute("SELECT * FROM datasets WHERE dataset_id=%s" + dataset_lock, (dataset_id,))
         dataset = cur.fetchone()
         cur.execute(
-            "SELECT * FROM partition_output_versions WHERE dataset_id=%s AND output_version=%s AND status='completed'",
+            "SELECT * FROM partition_output_versions WHERE dataset_id=%s AND output_version=%s AND status='completed'" + output_lock,
             (output_dataset_id, output_version),
         )
         output = cur.fetchone()
@@ -157,7 +185,8 @@ def _load_snapshot(
         cur.execute(
             "SELECT s.scene_id,s.acquisition_time,s.attributes AS scene_attributes,sa.asset_id,sa.source_uri,sa.attributes AS asset_attributes "
             "FROM scenes s JOIN scene_assets sa ON sa.scene_id=s.scene_id "
-            "WHERE s.dataset_id=%s AND s.scene_id=ANY(%s) AND sa.asset_role='data'",
+            "WHERE s.dataset_id=%s AND s.scene_id=ANY(%s) AND sa.asset_role='data' "
+            "ORDER BY s.scene_id,sa.asset_id" + scene_lock,
             (dataset_id, list(scene_ids)),
         )
         scene_assets = cur.fetchall()
@@ -173,10 +202,10 @@ def _load_snapshot(
             "JOIN partition_grid_cells g ON g.dataset_id=i.dataset_id AND g.output_version=i.output_version "
             " AND g.grid_type=i.grid_type AND g.grid_level=i.grid_level AND g.space_code=i.space_code "
             " AND (g.topology_code=i.topology_code OR (g.topology_code IS NULL AND i.topology_code IS NULL)) "
-            "LEFT JOIN partition_tiles t ON t.output_id=i.tile_output_id "
+            f"LEFT JOIN {tile_relation} t ON t.output_id=i.tile_output_id "
             "WHERE i.dataset_id=%s AND i.output_version=%s AND sb.scene_id=ANY(%s) "
-            "AND (%s::text[]='{}'::text[] OR sb.band_unit_id=ANY(%s)) ORDER BY i.output_id",
-            (output_dataset_id, output_version, list(scene_ids), list(band_unit_ids), list(band_unit_ids)),
+            "AND (%s::text[]='{}'::text[] OR sb.band_unit_id=ANY(%s)) ORDER BY i.output_id" + index_lock,
+            (*tile_params, output_dataset_id, output_version, list(scene_ids), list(band_unit_ids), list(band_unit_ids)),
         )
         indexes = cur.fetchall()
         # 网格几何是 TOAST 列, 而同一 output_version 的格元数远小于索引行数(实测 70,909 行 : 248 格元):
@@ -309,8 +338,13 @@ def _ingest_raster(conn: Any, snapshot: dict[str, Any], version: str, job_id: st
     return _write_managed_raster_rows(conn, rows, version, job_id, entity=entity)
 
 
-def _write_managed_raster_rows(conn: Any, rows: ManagedRasterRows, version: str, job_id: str, *, entity: bool) -> ManagedIngestResult:
-    ensure_tables_postgres(conn)
+def _write_managed_raster_rows(
+    conn: Any, rows: ManagedRasterRows, version: str, job_id: str, *, entity: bool, init_schema: bool = True,
+) -> ManagedIngestResult:
+    # ensure_tables_postgres commits; never invoke it after a prepared-output
+    # fence or any writes made under that fence.
+    if init_schema:
+        ensure_tables_postgres(conn)
     upsert_raw_assets_postgres(conn, rows.raw)
     upsert_cube_facts_postgres(conn, rows.cube)
     targets = ["rs_raw_scene_asset", "rs_cube_cell_fact"]

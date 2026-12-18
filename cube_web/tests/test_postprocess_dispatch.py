@@ -11,7 +11,6 @@ from test_partition_dispatch_fairness import _admit, _fair
 from test_partition_dispatch_store import _batch, _enqueue
 from test_partition_dispatch_store import attempts as attempts
 
-from cube_web.services import postprocess_dispatcher
 from cube_web.services.partition_dispatch_store import PartitionDispatchStore, _lock_budget
 from cube_web.services.partition_job_store import PostgresPartitionJobStore
 from cube_web.services.postprocess_dispatch_store import (
@@ -176,6 +175,7 @@ def test_an_older_poller_cannot_make_a_fresh_partition_reservation(attempts):
 def test_lost_post_reply_missing_job_and_stop_ack_keep_budget_until_confirmed_terminal(attempts):
     class Ray:
         address = TARGET
+        lease_target = TARGET
         response = None
         stop_calls = 0
 
@@ -221,7 +221,7 @@ def test_lost_post_reply_missing_job_and_stop_ack_keep_budget_until_confirmed_te
     assert _reserve(store, "ingest", max_active=1)
 
 
-def test_ray_control_uses_uncached_positive_identity_and_exact_not_found(monkeypatch):
+def test_ray_control_uses_uncached_positive_identity_and_exact_not_found():
     class Reply:
         status_code = 404
         text = "proxy not found"
@@ -237,14 +237,13 @@ def test_ray_control_uses_uncached_positive_identity_and_exact_not_found(monkeyp
 
     queries = []
     reply = Reply()
-    monkeypatch.setattr(postprocess_dispatcher, "_job_client", lambda address: Jobs())
     from cube_web.services.postprocess_dispatch_store import PostprocessLease
 
     lease = PostprocessLease(
         PostprocessKey("quality", "run-1", "1"), "alice", "postprocess-quality-fixed-id",
         target_fingerprint(TARGET), MANIFEST, 1, 1, "worker", True, False,
     )
-    api = RayPostprocessJobControl(TARGET)
+    api = RayPostprocessJobControl(TARGET, lease_target=TARGET, job_client=Jobs())
     with pytest.raises(RuntimeError, match="HTTP 404"):
         api.lookup(lease)
     reply.text = f"Job {lease.submission_id} does not exist"

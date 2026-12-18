@@ -39,16 +39,21 @@ class DispatchLease:
 def schema_ready(cursor: Any) -> bool:
     cursor.execute(
         """
-        SELECT count(*) = 8
+        SELECT count(*) = 10
           AND to_regclass(format('%I.postprocess_dispatch_reservation', current_schema())) IS NOT NULL
           AND EXISTS (
               SELECT 1 FROM pg_trigger
               WHERE tgrelid = to_regclass(format('%I.partition_dispatch_queue', current_schema()))
                 AND tgname = 'partition_dispatch_joint_budget' AND tgenabled = 'O'
           )
+          AND EXISTS (
+              SELECT 1 FROM pg_trigger
+              WHERE tgrelid = to_regclass(format('%I.partition_dispatch_queue', current_schema()))
+                AND tgname = 'partition_dispatch_microbatch_budget' AND tgenabled = 'O'
+          )
         FROM information_schema.columns WHERE table_schema = current_schema()
           AND ((table_name = 'partition_dispatch_queue'
-                AND column_name IN ('submission_started_at','slot_grant','resource_reservation'))
+                AND column_name IN ('submission_started_at','slot_grant','resource_reservation','microbatch_group_id','microbatch_is_anchor'))
                OR (table_name = 'partition_dispatch_control' AND column_name IN ('resource_policy','fairness_policy','last_lease_reconciled'))
                OR (table_name = 'partition_dispatch_owner_turn' AND column_name IN ('owner','last_turn_at')))
         """
@@ -94,6 +99,8 @@ def apply_schema(cursor: Any) -> None:
           submission_started_at TIMESTAMPTZ,
           slot_grant INTEGER CHECK (slot_grant BETWEEN 1 AND 64),
           resource_reservation JSONB,
+          microbatch_group_id TEXT,
+          microbatch_is_anchor BOOLEAN NOT NULL DEFAULT FALSE,
           released_at TIMESTAMPTZ,
           terminal_reason TEXT
         )
@@ -103,6 +110,8 @@ def apply_schema(cursor: Any) -> None:
         "ALTER TABLE partition_dispatch_queue ADD COLUMN IF NOT EXISTS submission_started_at TIMESTAMPTZ",
         "ALTER TABLE partition_dispatch_queue ADD COLUMN IF NOT EXISTS slot_grant INTEGER CHECK (slot_grant BETWEEN 1 AND 64)",
         "ALTER TABLE partition_dispatch_queue ADD COLUMN IF NOT EXISTS resource_reservation JSONB",
+        "ALTER TABLE partition_dispatch_queue ADD COLUMN IF NOT EXISTS microbatch_group_id TEXT",
+        "ALTER TABLE partition_dispatch_queue ADD COLUMN IF NOT EXISTS microbatch_is_anchor BOOLEAN NOT NULL DEFAULT FALSE",
         "ALTER TABLE partition_dispatch_control ADD COLUMN IF NOT EXISTS resource_policy JSONB",
         "ALTER TABLE partition_dispatch_control ADD COLUMN IF NOT EXISTS fairness_policy JSONB",
         "ALTER TABLE partition_dispatch_control ADD COLUMN IF NOT EXISTS last_lease_reconciled BOOLEAN NOT NULL DEFAULT FALSE",
@@ -192,6 +201,36 @@ def apply_schema(cursor: Any) -> None:
         """
     )
 
+    # Mixed-version guard: only allocators that read this ledger may claim
+    # fresh capacity while its group reservations are live.
+    cursor.execute(
+        """
+        CREATE OR REPLACE FUNCTION partition_dispatch_require_microbatch_budget()
+        RETURNS trigger LANGUAGE plpgsql SET search_path FROM CURRENT AS $$
+        BEGIN
+          IF current_setting('cube.dispatch_microbatch_budget_v1', TRUE) IS DISTINCT FROM '1'
+             AND EXISTS (
+                 SELECT 1 FROM partition_dispatch_queue
+                 WHERE microbatch_group_id IS NOT NULL AND microbatch_is_anchor AND released_at IS NULL
+             )
+          THEN
+            RAISE EXCEPTION 'partition dispatcher must account for live microbatch reservations'
+              USING ERRCODE = 'check_violation';
+          END IF;
+          RETURN NEW;
+        END;
+        $$
+        """
+    )
+    cursor.execute(
+        """
+        CREATE OR REPLACE TRIGGER partition_dispatch_microbatch_budget BEFORE UPDATE OF reserved_at
+        ON partition_dispatch_queue FOR EACH ROW
+        WHEN (OLD.reserved_at IS NULL AND NEW.reserved_at IS NOT NULL)
+        EXECUTE FUNCTION partition_dispatch_require_microbatch_budget()
+        """
+    )
+
 
 def _lock_budget(cursor: Any) -> tuple[dict[str, Any] | None, dict[str, Any] | None, bool]:
     # Change the row, not just lock it. Under REPEATABLE READ a transaction
@@ -215,13 +254,17 @@ def _active_resource_rows(cursor: Any) -> list[tuple[int | None, dict[str, int] 
         """
         SELECT slot_grant, resource_reservation FROM partition_dispatch_queue
         WHERE reserved_at IS NOT NULL AND released_at IS NULL
+          AND (microbatch_group_id IS NULL OR microbatch_is_anchor)
         UNION ALL
         SELECT slot_grant, resource_reservation FROM postprocess_dispatch_reservation
         WHERE released_at IS NULL
         """
     )
     rows = cursor.fetchall()
-    cursor.execute("SELECT set_config('cube.dispatch_joint_budget_v1', '1', TRUE)")
+    cursor.execute(
+        "SELECT set_config('cube.dispatch_joint_budget_v1', '1', TRUE), "
+        "set_config('cube.dispatch_microbatch_budget_v1', '1', TRUE)"
+    )
     return rows
 
 
@@ -283,7 +326,7 @@ def _candidate_rows(cursor: Any, *, reserved: bool) -> list[tuple[Any, ...]]:
     # dataset's execution contract. Fetch only those method names, not the full
     # potentially large request payload, and never use a serialized user priority.
     category = "IS NOT NULL" if reserved else "IS NULL"
-    ready = "" if reserved else """
+    ready = "AND (q.microbatch_group_id IS NULL OR q.microbatch_is_anchor)" if reserved else """
       AND q.next_check_at <= clock_timestamp()
       AND (q.lease_expires_at IS NULL OR q.lease_expires_at <= clock_timestamp())
     """
@@ -365,7 +408,7 @@ def _claim_ready_row(cursor: Any, *, allow_fresh: bool) -> tuple[str, Any] | Non
     cursor.execute(
         """
         SELECT task_id, reserved_at FROM partition_dispatch_queue
-        WHERE released_at IS NULL AND next_check_at <= clock_timestamp()
+        WHERE released_at IS NULL AND microbatch_group_id IS NULL AND next_check_at <= clock_timestamp()
           AND (lease_expires_at IS NULL OR lease_expires_at <= clock_timestamp())
           AND (reserved_at IS NOT NULL OR %s)
         ORDER BY next_check_at, created_at, task_id
@@ -382,7 +425,7 @@ def _lock_fair_candidate(cursor: Any, chosen: DispatchCandidate | None) -> tuple
     cursor.execute(
         """
         SELECT task_id, reserved_at FROM partition_dispatch_queue
-        WHERE task_id = %s AND reserved_at IS NULL AND released_at IS NULL
+        WHERE task_id = %s AND reserved_at IS NULL AND released_at IS NULL AND microbatch_group_id IS NULL
           AND next_check_at <= clock_timestamp()
           AND (lease_expires_at IS NULL OR lease_expires_at <= clock_timestamp())
         FOR UPDATE
@@ -398,7 +441,7 @@ class PartitionDispatchStore:
 
     def claim(
         self, *, max_active: int, lease_seconds: int, resource_policy: DispatchResourcePolicy | None = None,
-        fairness_policy: DispatchFairnessPolicy | None = None,
+        fairness_policy: DispatchFairnessPolicy | None = None, allow_fresh: bool = True,
     ) -> DispatchLease | None:
         if max_active < 1 or lease_seconds < 1:
             raise ValueError("max_active and lease_seconds must be positive")
@@ -415,7 +458,7 @@ class PartitionDispatchStore:
             )
 
             chosen = None
-            if has_capacity and fairness_policy is not None:
+            if allow_fresh and has_capacity and fairness_policy is not None:
                 # Alternate when both kinds are ready, persisted across poller
                 # restarts. Remote checks must not starve fresh eligible work
                 # (or vice versa during a large admission burst).
@@ -428,7 +471,7 @@ class PartitionDispatchStore:
                     elif last_reconciled:
                         row = _claim_ready_row(cur, allow_fresh=False)
             else:
-                row = _claim_ready_row(cur, allow_fresh=has_capacity and fairness_policy is None)
+                row = _claim_ready_row(cur, allow_fresh=allow_fresh and has_capacity and fairness_policy is None)
             if row is None:
                 conn.commit()
                 return None
@@ -478,9 +521,12 @@ class PartitionDispatchStore:
                 """,
                 (chosen_slots, chosen_vector, lease_seconds, task_id),
             )
-            row = cur.fetchone()
-            slots, worker = reservation_grant(row[5], row[6])
-            lease = DispatchLease(*row[:5], slots, worker)
+            returned = cur.fetchone()
+            if returned is None:
+                raise RuntimeError("leased partition reservation disappeared before acknowledgment")
+            task_id, submission, generation, confirmed, begun, slot_grant, envelope = returned
+            slots, worker = reservation_grant(slot_grant, envelope)
+            lease = DispatchLease(task_id, submission, generation, confirmed, begun, slots, worker)
             conn.commit()
             return lease
 

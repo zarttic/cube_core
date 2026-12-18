@@ -4,7 +4,7 @@ from __future__ import annotations
 import logging
 from collections.abc import Callable
 from dataclasses import dataclass
-from typing import Literal, Protocol
+from typing import Any, Literal, Protocol
 from urllib.parse import quote
 
 from cube_web.services.postprocess_dispatch_store import (
@@ -16,13 +16,13 @@ from cube_web.services.postprocess_dispatch_store import (
     PostprocessLease,
     target_fingerprint,
 )
-from cube_web.services.ray_job_submitter import _call_job_client, _job_client
 
 logger = logging.getLogger(__name__)
 
 
 class PostprocessRayJobs(Protocol):
     address: str
+    lease_target: str
 
     def lookup(self, lease: PostprocessLease) -> PostprocessJobReceipt | None: ...
     def stop(self, lease: PostprocessLease) -> bool: ...
@@ -31,13 +31,19 @@ class PostprocessRayJobs(Protocol):
 class RayPostprocessJobControl:
     """Inspect/stop the known Job; only a separate read-only launcher may submit it."""
 
-    def __init__(self, address: str) -> None:
-        self._fingerprint = target_fingerprint(address)
+    def __init__(self, address: str, *, lease_target: str, job_client: Any) -> None:
+        self._fingerprint = target_fingerprint(lease_target)
         self._address = address
+        self._lease_target = lease_target
+        self._client = job_client
 
     @property
     def address(self) -> str:
         return self._address
+
+    @property
+    def lease_target(self) -> str:
+        return self._lease_target
 
     def _check_target(self, lease: PostprocessLease) -> None:
         if lease.target_fingerprint != self._fingerprint:
@@ -49,24 +55,19 @@ class RayPostprocessJobControl:
         self._check_target(lease)
         submission_id = lease.submission_id
 
-        def get_job() -> PostprocessJobReceipt | None:
-            response = _job_client(self.address)._do_request("GET", f"/api/jobs/{quote(submission_id, safe='')}")
-            # A proxy's generic 404 is not a Ray Job API receipt.
-            if response.status_code == 404 and response.text.strip() == f"Job {submission_id} does not exist":
-                return None
-            if response.status_code != 200:
-                raise RuntimeError(f"postprocessing Ray Job lookup returned HTTP {response.status_code}")
-            receipt = PostprocessJobReceipt(self._fingerprint, response.json())
-            receipt.status(lease)
-            return receipt
-
-        return _call_job_client("lookup", submission_id, get_job)
+        response = self._client._do_request("GET", f"/api/jobs/{quote(submission_id, safe='')}")
+        # A generic proxy 404 is not a Ray Job API response.
+        if response.status_code == 404 and response.text.strip() == f"Job {submission_id} does not exist":
+            return None
+        if response.status_code != 200:
+            raise RuntimeError(f"postprocessing Ray Job lookup returned HTTP {response.status_code}")
+        receipt = PostprocessJobReceipt(self._fingerprint, response.json())
+        receipt.status(lease)
+        return receipt
 
     def stop(self, lease: PostprocessLease) -> bool:
         self._check_target(lease)
-        return _call_job_client(
-            "stop", lease.submission_id, lambda: bool(_job_client(self.address).stop_job(lease.submission_id))
-        )
+        return bool(self._client.stop_job(lease.submission_id))
 
 
 _Outcome = Literal[
@@ -90,7 +91,8 @@ class PostprocessDispatcher:
             raise ValueError("positive lease_seconds and recheck_seconds are required")
         self._store = store
         self._ray = ray_jobs
-        self._fingerprint = target_fingerprint(self._ray.address)
+        self._lease_target = self._ray.lease_target
+        self._fingerprint = target_fingerprint(self._lease_target)
         self._lease_seconds = lease_seconds
         self._recheck_seconds = recheck_seconds
 
@@ -121,10 +123,16 @@ class PostprocessDispatcher:
             return self._defer(lease, "submission_uncertain")
         return self._defer(lease, "submitted" if result == lease.submission_id else "submission_uncertain")
 
-    def reconcile_one(self, *, key: PostprocessKey | None = None) -> PostprocessStep | None:
-        lease = self._store.claim_due(target=self._ray.address, lease_seconds=self._lease_seconds, key=key)
+    def reconcile_one(
+        self, *, key: PostprocessKey | None = None, retire_abandoned_unsubmitted: bool = False,
+    ) -> PostprocessStep | None:
+        lease = self._store.claim_due(target=self._lease_target, lease_seconds=self._lease_seconds, key=key)
         if lease is None:
             return None
+        # claim_due() fenced the previous lease. With no one-shot intent, a
+        # stale coordinator may leave an input object but can never POST a job.
+        if retire_abandoned_unsubmitted and not lease.submission_started and self._store.retire_before_submit(lease):
+            return PostprocessStep(lease.submission_id, "unsubmitted_released")
         return self.reconcile(lease)
 
     def reconcile(self, lease: PostprocessLease) -> PostprocessStep:
