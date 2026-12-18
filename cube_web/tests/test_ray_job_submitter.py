@@ -87,7 +87,7 @@ def test_submit_propagates_ray_batch_runtime_options(monkeypatch) -> None:
             "endpoint": "minio:9000", "access_key": "access", "secret_key": "secret", "bucket": "cube",
         },
     )())
-    monkeypatch.setattr(module, "_ray_runtime_env_from_env", lambda: {"env_vars": {}})
+    monkeypatch.setattr(module, "_ray_runtime_env_from_env", lambda: {"env_vars": {module.DISPATCH_SLOT_ENV: "64"}})
 
     RayJobPartitionSubmitter("http://ray:8265").submit("partition-task-1")
 
@@ -109,6 +109,13 @@ def test_submit_propagates_ray_batch_runtime_options(monkeypatch) -> None:
     assert env_vars["CUBE_ENTITY_CAPACITY_REFRESH_SECONDS"] == "5"
     assert env_vars["CUBE_ENTITY_CAPACITY_UNAVAILABLE_SECONDS"] == "300"
     assert env_vars["CUBE_WEB_RAY_WORKER_RESOURCE"] == "cube_partition_worker"
+    assert module.DISPATCH_SLOT_ENV not in env_vars
+
+    RayJobPartitionSubmitter("http://ray:8265").submit("partition-task-1", slot_grant=3, slot_resource="shape_worker")
+    assert captured["runtime_env"]["env_vars"][module.DISPATCH_SLOT_ENV] == "3"
+    assert captured["metadata"]["cube_dispatch_slot_grant"] == "3"
+    assert captured["metadata"]["cube_dispatch_slot_resource"] == "shape_worker"
+    assert captured["runtime_env"]["env_vars"][module.DISPATCH_WORKER_RESOURCE_ENV] == "shape_worker"
 
 
 def test_dispatch_lookup_is_uncached_and_requires_verified_ray_identity(monkeypatch) -> None:
@@ -150,3 +157,32 @@ def test_dispatch_lookup_is_uncached_and_requires_verified_ray_identity(monkeypa
         submitter.lookup(task_id, task_id)
     with pytest.raises(ValueError, match="does not match"):
         submitter.lookup(task_id, "partition-other")
+
+
+def test_dispatch_lookup_requires_exact_reserved_grant_even_for_terminal_ray_status(monkeypatch):
+    from types import SimpleNamespace
+
+    import pytest
+
+    task_id = "partition-task"
+    payload = {
+        "type": "SUBMISSION", "submission_id": task_id, "status": "STOPPED",
+        "metadata": {
+            "cube_task_id": task_id, "cube_job_kind": "partition",
+            "cube_dispatch_slot_grant": "2", "cube_dispatch_slot_resource": "right_worker",
+        },
+    }
+    fake_address = "http://ray-fake:8265"
+    fake = SimpleNamespace(_do_request=lambda *_: SimpleNamespace(status_code=200, json=lambda: payload))
+    monkeypatch.setattr(module._JOB_CLIENT_LOCAL, "clients", {fake_address: fake}, raising=False)
+    submitter = RayJobPartitionSubmitter(fake_address)
+    assert submitter.lookup(task_id, task_id, slot_grant=2, slot_resource="right_worker") == "STOPPED"
+    with pytest.raises(RuntimeError, match="unexpected job identity"):
+        submitter.lookup(task_id, task_id, slot_grant=1, slot_resource="right_worker")
+    with pytest.raises(RuntimeError, match="unexpected job identity"):
+        submitter.lookup(task_id, task_id)
+    with pytest.raises(RuntimeError, match="unexpected job identity"):
+        submitter.lookup(task_id, task_id, slot_grant=2, slot_resource="other_worker")
+    del payload["metadata"]["cube_dispatch_slot_grant"]
+    with pytest.raises(RuntimeError, match="unexpected job identity"):
+        submitter.lookup(task_id, task_id, slot_grant=2, slot_resource="right_worker")

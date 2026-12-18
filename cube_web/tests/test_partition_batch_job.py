@@ -26,6 +26,10 @@ def test_partition_batch_job_uses_opengauss_domain_store(monkeypatch, durable) -
                 }
             }
 
+        def get_dispatch_grant(self, task_id):
+            assert task_id == "partition-task"
+            return None, None
+
         def start_attempt(self, task_id):
             assert task_id == "partition-task"
             return True
@@ -90,6 +94,9 @@ def test_partition_batch_job_marks_driver_setup_failure_failed(monkeypatch, dura
                 "payload": {"batch_id": "batch-1", **({DURABLE_DISPATCH_PAYLOAD_KEY: True} if durable else {})},
             }
 
+        def get_dispatch_grant(self, _task_id):
+            return None, None
+
         def start_attempt(self, _task_id):
             return True
 
@@ -124,3 +131,21 @@ def test_partition_batch_job_marks_driver_setup_failure_failed(monkeypatch, dura
         ("partition-task", "running", None),
         *([] if durable else [("partition-task", "failed", {"error": "invalid payload"})]),
     ]
+
+
+def test_driver_rejects_runtime_slot_grant_different_from_reserved_db_value(monkeypatch) -> None:
+    class Store:
+        def get_attempt(self, task_id):
+            return {"payload": {DURABLE_DISPATCH_PAYLOAD_KEY: True}}
+
+        def get_dispatch_grant(self, task_id):
+            return 2, "persisted_worker"
+
+        def start_attempt(self, task_id):
+            pytest.fail("A mismatched reservation cannot start a Driver")
+
+    monkeypatch.setenv("CUBE_WEB_DISPATCH_TASK_SLOTS", "2")
+    monkeypatch.setenv("CUBE_WEB_DISPATCH_WORKER_RESOURCE", "mismatched_worker")
+    monkeypatch.setattr(partition_batch_job, "get_partition_job_store", lambda: Store())
+    with pytest.raises(RuntimeError, match="slot grant does not match"):
+        partition_batch_job._execute_task("partition-test")

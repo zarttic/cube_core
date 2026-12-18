@@ -134,6 +134,12 @@ class PartitionJobStore:
     def is_cancel_requested(self, task_id: str) -> bool:
         raise NotImplementedError
 
+    def get_dispatch_grant(self, task_id: str) -> tuple[int | None, str | None]:
+        raise RuntimeError("Durable dispatch reservation storage is not available")
+
+    def get_dispatch_slot_grant(self, task_id: str) -> int | None:
+        return self.get_dispatch_grant(task_id)[0]
+
     def get_attempt(self, task_id: str) -> dict[str, Any] | None:
         raise NotImplementedError
 
@@ -976,6 +982,24 @@ class PostgresPartitionJobStore(PartitionJobStore):
                     apply_schema(cursor)
                 conn.commit()
             self._dispatch_schema_ensured = True
+
+    def get_dispatch_grant(self, task_id: str) -> tuple[int | None, str | None]:
+        """Read the immutable grant from this live reservation before a Driver starts."""
+        from cube_web.services.dispatch_resource_budget import reservation_grant
+
+        self.ensure_dispatch_schema()
+        with self._connect() as conn, conn.cursor() as cursor:
+            cursor.execute(
+                """
+                SELECT slot_grant, resource_reservation FROM partition_dispatch_queue
+                WHERE task_id = %s AND reserved_at IS NOT NULL AND released_at IS NULL
+                """,
+                (task_id,),
+            )
+            row = cursor.fetchone()
+        if row is None:
+            raise RuntimeError("Partition Driver has no live durable dispatch reservation")
+        return reservation_grant(*row)
 
     def list_batches(
         self,

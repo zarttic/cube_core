@@ -299,7 +299,10 @@ def _ray_partition_task_options(
     include_num_cpus: bool = True,
     node_resource: str | None = None,
 ) -> dict[str, Any]:
-    """Request one logical Worker slot when a task-level limit is configured."""
+    """Use the fixed dispatch resource contract or the legacy optional Worker slot."""
+    from cube_split.jobs.dispatch_limits import dispatch_worker_task_options
+
+    managed = dispatch_worker_task_options()
     options: dict[str, Any] = {
         **({"num_cpus": 1} if include_num_cpus else {}),
         **_ray_node_resource_options(node_resource),
@@ -308,15 +311,21 @@ def _ray_partition_task_options(
         configured_limit = int(worker_container_limit or 0)
     except (TypeError, ValueError):
         configured_limit = 0
-    if configured_limit <= 0:
-        return options
     resources = dict(options.get("resources") or {})
-    resource_name = runtime_config.env_text(
-        "CUBE_WEB_RAY_WORKER_RESOURCE",
-        DEFAULT_PARTITION_WORKER_RESOURCE,
-    ) or DEFAULT_PARTITION_WORKER_RESOURCE
-    resources[resource_name] = 1
-    options["resources"] = resources
+    if configured_limit > 0:
+        resource_name = runtime_config.env_text(
+            "CUBE_WEB_RAY_WORKER_RESOURCE",
+            DEFAULT_PARTITION_WORKER_RESOURCE,
+        ) or DEFAULT_PARTITION_WORKER_RESOURCE
+        resources[resource_name] = 1
+    if managed is not None:
+        # The metered Worker slot is mandatory even without an explicit user
+        # cap. Retain other placement constraints (e.g. a larger Worker group);
+        # they can narrow the set of eligible Workers but not relax it.
+        options["num_cpus"] = 1
+        resources.update(managed["resources"])
+    if resources:
+        options["resources"] = resources
     return options
 
 

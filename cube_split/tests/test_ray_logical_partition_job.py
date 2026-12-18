@@ -1075,3 +1075,107 @@ def test_minimal_compacts_parents_across_shards(monkeypatch, grid_type, level):
         cover_mode="minimal", shards_per_task=4,
     )
     assert any(actual_level < level for _, actual_level, _ in cells)
+
+
+def test_granted_logical_driver_emits_only_one_extra_real_pending_reference(monkeypatch):
+    from cube_split.jobs.ray_capacity import RayCapacity
+
+    tracker = {"active": 0, "maximum": 0, "options": []}
+    monkeypatch.setitem(__import__("sys").modules, "ray", _BoundedLogicalChunkRay(tracker))
+    monkeypatch.setenv("CUBE_WEB_DISPATCH_TASK_SLOTS", "4")
+    monkeypatch.setenv("CUBE_WEB_DISPATCH_WORKER_RESOURCE", "shape_worker")
+    monkeypatch.setenv("CUBE_LOGICAL_MAX_IN_FLIGHT", "12")
+    monkeypatch.setattr("cube_split.jobs.ray_logical_chunk_job.read_ray_capacity",
+                        lambda _ray, _options: RayCapacity(1, 1, 1, 1, 0))
+    monkeypatch.setattr("cube_split.jobs.ray_logical_chunk_job._logical_task_values",
+                        lambda _payload: ({"name": f"chunk-{i}"} for i in range(5)))
+    monkeypatch.setattr("cube_split.jobs.ray_logical_chunk_job._plan_logical_chunk",
+                        lambda value: {"chunk_id": value["name"]})
+
+    outcomes = run_logical_chunk_jobs([{
+        "dataset": {"dataset_id": "dataset-grant"}, "task_id": "granted", "output_version": "v1",
+        "grid_type": "geohash", "requested_grid_level": 4, "ray_address": "auto",
+    }], runtime_env=None)
+    assert len(outcomes[0]["result"]["chunks"]) == 5
+    assert tracker["options"] == [{"num_cpus": 1, "resources": {"shape_worker": 1}}] * 5
+    assert tracker["maximum"] == 2  # one eligible slot + one real queued task
+
+
+def test_granted_logical_keeps_failed_async_cancel_refs_charged(monkeypatch):
+    from cube_split.jobs.ray_capacity import RayCapacity
+
+    tracker = {"active": 0, "maximum": 0, "options": []}
+
+    class DelayCancelRay(_BoundedLogicalChunkRay):
+        def __init__(self, tracker):
+            super().__init__(tracker)
+            self.cancelled = []
+
+        def get(self, ref):
+            if ref.value.get("chunk_id") == "bad:0":
+                raise ValueError("first group failed")
+            return super().get(ref)
+
+        def cancel(self, ref, *, force):
+            self.cancelled.append(ref)
+            raise TimeoutError("cancel RPC has not taken effect")
+
+    ray = DelayCancelRay(tracker)
+    monkeypatch.setitem(__import__("sys").modules, "ray", ray)
+    monkeypatch.setenv("CUBE_WEB_DISPATCH_TASK_SLOTS", "4")
+    monkeypatch.setenv("CUBE_WEB_DISPATCH_WORKER_RESOURCE", "shape_worker")
+    monkeypatch.setenv("CUBE_LOGICAL_MAX_IN_FLIGHT", "16")
+    monkeypatch.setattr("cube_split.jobs.ray_logical_chunk_job.read_ray_capacity",
+                        lambda _ray, _options: RayCapacity(5, 5, 5, 5, 0))
+    monkeypatch.setattr("cube_split.jobs.ray_logical_chunk_job._logical_task_values",
+                        lambda payload: ({"name": f"{payload['dataset']['dataset_id']}:{i}"} for i in range(4)))
+    monkeypatch.setattr("cube_split.jobs.ray_logical_chunk_job._plan_logical_chunk",
+                        lambda value: {"chunk_id": value["name"]})
+
+    outcomes = run_logical_chunk_jobs([{
+        "dataset": {"dataset_id": name}, "task_id": name, "output_version": "v1",
+        "grid_type": "geohash", "requested_grid_level": 4, "ray_address": "auto",
+    } for name in ("bad", "good")], runtime_env=None)
+    assert "error" in outcomes[0] and "result" in outcomes[1]
+    assert len(ray.cancelled) > 0 and len(set(ray.cancelled)) == len(ray.cancelled)
+    assert tracker["maximum"] == 4 and tracker["active"] == 0
+
+
+def test_granted_logical_retry_waits_for_refreshed_probe_budget(monkeypatch):
+    from cube_split.jobs.ray_capacity import RayCapacity, RayCapacityPoll
+
+    tracker = {"active": 0, "maximum": 0, "options": []}
+    now = [0.0]
+
+    class ShrinkingRay(_BoundedLogicalChunkRay):
+        active_at_wait = []
+
+        def wait(self, pending, num_returns=1, timeout=1.0):
+            self.active_at_wait.append(len(pending))
+            return super().wait(pending, num_returns=num_returns, timeout=timeout)
+
+        def get(self, ref):
+            if not now[0]:
+                now[0] = 1.0
+                raise RuntimeError("transient receipt timeout")
+            return super().get(ref)
+
+    ray = ShrinkingRay(tracker)
+    monkeypatch.setitem(__import__("sys").modules, "ray", ray)
+    monkeypatch.setenv("CUBE_WEB_DISPATCH_TASK_SLOTS", "3")
+    monkeypatch.setenv("CUBE_WEB_DISPATCH_WORKER_RESOURCE", "shape_worker")
+    monkeypatch.setattr("cube_split.jobs.ray_logical_chunk_job.RayCapacityPoll",
+                        lambda read, **kwargs: RayCapacityPoll(read, clock=lambda: now[0], **kwargs))
+    monkeypatch.setattr("cube_split.jobs.ray_logical_chunk_job.read_ray_capacity",
+                        lambda _ray, _o: RayCapacity(0, 0, 0, 0, 1) if now[0] else RayCapacity(2, 2, 2, 2, 0))
+    monkeypatch.setattr("cube_split.jobs.ray_logical_chunk_job._logical_task_values",
+                        lambda _payload: ({"name": f"chunk-{i}"} for i in range(3)))
+    monkeypatch.setattr("cube_split.jobs.ray_logical_chunk_job._plan_logical_chunk",
+                        lambda value: {"chunk_id": value["name"]})
+
+    outcomes = run_logical_chunk_jobs([{
+        "dataset": {"dataset_id": "dataset-grant"}, "task_id": "granted", "output_version": "v1",
+        "grid_type": "geohash", "requested_grid_level": 4, "ray_address": "auto",
+    }], runtime_env=None)
+    assert len(outcomes[0]["result"]["chunks"]) == 3
+    assert ray.active_at_wait == [3, 2, 1, 1]

@@ -15,6 +15,7 @@ from grid_core.sdk import CubeEncoderSDK
 
 from cube_split import runtime_config
 from cube_split.jobs.cancellation import PartitionCancelledError
+from cube_split.jobs.dispatch_limits import dispatch_slot_grant, dispatch_slot_limit
 from cube_split.jobs.logical_chunk_checkpoint import (
     LogicalChunkWriteFenceError,
     assert_chunk_write_allowed,
@@ -27,7 +28,6 @@ from cube_split.jobs.logical_chunk_checkpoint import (
 )
 from cube_split.jobs.logical_chunk_codec import (
     compress_logical_chunk,
-    logical_chunk_id,
     logical_chunk_id_for_value,
     serialize_logical_chunk_rows,
 )
@@ -46,6 +46,7 @@ from cube_split.jobs.logical_cover import (
     value_shards_own_minimal_cell,
 )
 from cube_split.jobs.logical_sharding import iter_shards, plan_logical_shards
+from cube_split.jobs.ray_capacity import RayCapacityPoll, read_ray_capacity
 from cube_split.logging_config import ray_logging_level
 from cube_split.partition_timing import TimingRecorder
 
@@ -230,12 +231,13 @@ def _logical_task_limit(requested_limit: int | None = None) -> int:
     except (TypeError, ValueError):
         explicit_limit = 0
     if explicit_limit > 0:
-        return explicit_limit
+        return dispatch_slot_limit(explicit_limit)
     raw = runtime_config.env_text("CUBE_LOGICAL_MAX_IN_FLIGHT", "4")
     try:
-        return max(1, int(raw))
+        limit = max(1, int(raw))
     except ValueError:
-        return 4
+        limit = 4
+    return dispatch_slot_limit(limit)
 
 
 def _shard_plan_summary(plan: Any) -> dict[str, Any]:
@@ -740,11 +742,22 @@ def run_logical_chunk_jobs(
     max_retries = _logical_chunk_max_retries()
     from cube_split.jobs.ray_logical_partition_job import _ray_partition_task_options
 
+    managed_grant = dispatch_slot_grant()
+    pending_retries: deque[tuple[int, dict[str, Any], str, int, int]] = deque()
+
     def cancel_dataset(index: int) -> None:
-        refs = [ref for ref, state in pending.items() if state["index"] == index]
+        refs = [
+            ref for ref, state in pending.items()
+            if state["index"] == index and not state.get("cancel_requested")
+        ]
         _cancel_refs(ray, refs)
         for ref in refs:
-            pending.pop(ref, None)
+            if managed_grant is not None:
+                # A best-effort cancel is not terminal; its immutable grant
+                # still covers that live reference until ray.wait observes it.
+                pending[ref]["cancel_requested"] = True
+            else:
+                pending.pop(ref, None)
 
     def fail_dataset(index: int, message: str) -> None:
         if errors[index] is None:
@@ -789,13 +802,32 @@ def run_logical_chunk_jobs(
 
     requested_limit = payloads[0].get("worker_container_limit")
     limit = _logical_task_limit(requested_limit) if requested_limit else _logical_task_limit()
+    budget_poll = None
+    if managed_grant is not None:
+        capacity_options = _ray_partition_task_options(requested_limit)
+        budget_poll = RayCapacityPoll(
+            lambda: read_ray_capacity(ray, capacity_options), interval=1.0, unavailable_timeout=300,
+            allow_pending_probe=True,
+        )
     driver_timing.set_attribute("max_in_flight", limit)
     driver_timing.set_attribute("in_flight_budget", limit)
     driver_timing.set_attribute("worker_container_limit", requested_limit)
     peak_in_flight = 0
-    while queued or pending:
+    while queued or pending or pending_retries:
         check_cancelled()
-        while queued and len(pending) < limit:
+        allowance = limit
+        if budget_poll is not None:
+            try:
+                allowance = budget_poll.budget(limit, pending=bool(pending))
+            except TimeoutError:
+                _cancel_refs(ray, list(pending))
+                pending.clear()
+                raise
+        while pending_retries and len(pending) < allowance:
+            retry = pending_retries.popleft()
+            if errors[retry[0]] is None:
+                submit(*retry)
+        while queued and len(pending) < allowance:
             index = queued.popleft()
             if errors[index] is not None:
                 continue
@@ -844,9 +876,13 @@ def run_logical_chunk_jobs(
                 if _is_retryable_chunk_error(exc) and state["attempts"] < max_retries:
                     check_cancelled()
                     driver_timing.add_counter("ray_task_retry_count")
-                    submit(
-                        index, state["value"], planned_id, state["ordinal"], state["attempts"] + 1,
-                    )
+                    retry = (index, state["value"], planned_id, state["ordinal"], state["attempts"] + 1)
+                    if managed_grant is not None:
+                        # Refresh the observed window before issuing replacement
+                        # work after a possible scale-down.
+                        pending_retries.append(retry)
+                    else:
+                        submit(*retry)
                     continue
                 fail_dataset(index, str(exc))
                 continue
@@ -866,6 +902,8 @@ def run_logical_chunk_jobs(
             received_sets[index].add(actual_id)
             chunk_slots[index][state["ordinal"]] = receipt
             driver_timing.add_counter("ray_task_completed_count")
+            if budget_poll is not None:
+                budget_poll.record_progress()
     check_cancelled()
     for index in range(len(payloads)):
         if errors[index] is not None:

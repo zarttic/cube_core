@@ -1845,3 +1845,61 @@ def test_run_dataset_on_ray_keeps_non_entity_single_task_boundary(monkeypatch) -
     assert result["timings"]["driver"]["scope"] == "raster_driver"
     assert result["timings"]["driver"]["attributes"]["partition_method"] == "logical"
     assert result["timings"]["workers"][0]["scope"] == "raster_worker"
+
+
+def test_granted_entity_driver_emits_only_one_extra_real_pending_reference(monkeypatch):
+    from cube_split.jobs.ray_capacity import RayCapacity
+
+    monkeypatch.setenv("CUBE_WEB_DISPATCH_TASK_SLOTS", "4")
+    monkeypatch.setenv("CUBE_WEB_DISPATCH_WORKER_RESOURCE", "shape_worker")
+    monkeypatch.setenv("CUBE_ENTITY_MAX_IN_FLIGHT", "16")
+    monkeypatch.setenv("CUBE_ENTITY_NODE_RESOURCE", "large_worker")
+    monkeypatch.setenv("CUBE_ENTITY_ADAPTIVE_SUBDIVISION", "0")
+    monkeypatch.setenv("CUBE_ENTITY_RAY_PARALLELISM", "4")
+    monkeypatch.setenv("CUBE_ENTITY_CAPACITY_REFRESH_SECONDS", "0")
+    monkeypatch.setattr(entity_module, "read_ray_capacity", lambda _ray, _options: RayCapacity(1, 1, 1, 1, 0))
+    ray = _FakeSchedulerRay()
+    monkeypatch.setitem(sys.modules, "ray", ray)
+    _install_multi_asset_cover(monkeypatch)
+    outcomes = run_entity_dataset_jobs([_multi_asset_payload("granted", asset_count=1)], None)
+    assert all(opt["num_cpus"] == 1 and opt["resources"] == {"shape_worker": 1, "large_worker": 0.001} for opt in ray.remote_handle.options_log)
+    assert len(ray.submitted) == 4
+    assert ray.max_active == 2  # one eligible slot + one real queued task
+    result = outcomes[0]["result"]["timings"]["batch_driver"]["attributes"]
+    assert result["in_flight_peak"] == 2
+
+
+def test_granted_entity_keeps_failed_async_cancel_refs_charged(monkeypatch):
+    from cube_split.jobs.ray_capacity import RayCapacity
+
+    monkeypatch.setenv("CUBE_WEB_DISPATCH_TASK_SLOTS", "4")
+    monkeypatch.setenv("CUBE_WEB_DISPATCH_WORKER_RESOURCE", "shape_worker")
+    monkeypatch.setenv("CUBE_ENTITY_MAX_IN_FLIGHT", "16")
+    monkeypatch.setenv("CUBE_ENTITY_ADAPTIVE_SUBDIVISION", "0")
+    monkeypatch.setenv("CUBE_ENTITY_RAY_PARALLELISM", "4")
+    monkeypatch.setattr(entity_module, "read_ray_capacity", lambda _ray, _options: RayCapacity(5, 5, 5, 5, 0))
+
+    class DelayCancelRay(_FakeSchedulerRay):
+        first_failure = False
+
+        def get(self, ref):
+            if not self.first_failure:
+                self.first_failure = True
+                raise ValueError("first group failed")
+            return super().get(ref)
+
+        def cancel(self, ref, *, force):
+            self.cancelled.append(ref)
+            raise TimeoutError("cancel RPC has not taken effect")
+
+    ray = DelayCancelRay()
+    monkeypatch.setitem(sys.modules, "ray", ray)
+    _install_multi_asset_cover(monkeypatch)
+    outcomes = run_entity_dataset_jobs([
+        _multi_asset_payload("fail-group", asset_count=1),
+        _multi_asset_payload("good-group", asset_count=1),
+    ], None)
+    assert "error" in outcomes[0] and "result" in outcomes[1]
+    assert len(ray.cancelled) > 0 and len(set(ray.cancelled)) == len(ray.cancelled)
+    assert ray.max_active == 4
+    assert ray.active == 0  # only .wait, not a failed cancel, downloaded a terminal reference

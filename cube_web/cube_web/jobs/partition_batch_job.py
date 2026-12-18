@@ -5,6 +5,7 @@ import argparse
 import logging
 
 from cube_split import runtime_config
+from cube_split.jobs.dispatch_limits import dispatch_slot_grant, dispatch_slot_resource
 from cube_split.logging_config import configure_logging, logging_context
 from cube_split.partition_timing import TimingRecorder
 
@@ -41,6 +42,8 @@ def _execute_task(task_id: str) -> None:
             raise RuntimeError(f"Partition attempt not found: {task_id}")
     durable = (attempt.get("payload") or {}).get(DURABLE_DISPATCH_PAYLOAD_KEY) is True
     with driver_timing.phase("task.start_attempt"):
+        if durable and (dispatch_slot_grant(), dispatch_slot_resource()) != store.get_dispatch_grant(task_id):
+            raise RuntimeError("Partition Driver slot grant does not match the durable reservation")
         if not store.start_attempt(task_id):
             logger.info("driver.skipped reason=attempt_not_startable")
             return

@@ -10,6 +10,7 @@ from collections.abc import Callable
 from dataclasses import dataclass
 from typing import Literal, Protocol
 
+from cube_web.services.dispatch_resource_budget import DispatchResourcePolicy
 from cube_web.services.partition_dispatch_store import DispatchLease, PartitionDispatchStore
 from cube_web.services.partition_job_store import PostgresPartitionJobStore
 
@@ -19,8 +20,10 @@ _RAY_TERMINAL = frozenset({"SUCCEEDED", "FAILED", "STOPPED"})
 
 
 class PartitionRayJobs(Protocol):
-    def lookup(self, task_id: str, submission_id: str) -> str | None: ...
-    def submit(self, task_id: str) -> str: ...
+    def lookup(
+        self, task_id: str, submission_id: str, *, slot_grant: int | None = None, slot_resource: str | None = None,
+    ) -> str | None: ...
+    def submit(self, task_id: str, *, slot_grant: int | None = None, slot_resource: str | None = None) -> str: ...
     def stop(self, ray_job_id: str) -> bool: ...
 
 
@@ -56,6 +59,7 @@ class PartitionDispatcher:
         lease_seconds: int,
         recheck_seconds: int,
         reconcile_terminal: Callable[[str, str], bool] | None = None,
+        resource_policy: DispatchResourcePolicy | None = None,
     ) -> None:
         if min(max_active, lease_seconds, recheck_seconds) < 1:
             raise ValueError("max_active, lease_seconds and recheck_seconds must be positive")
@@ -66,13 +70,21 @@ class PartitionDispatcher:
         self._lease_seconds = lease_seconds
         self._recheck_seconds = recheck_seconds
         self._reconcile_terminal = reconcile_terminal
+        self._resource_policy = resource_policy
 
     def step(self) -> DispatchStep | None:
-        lease = self._queue.claim(max_active=self._max_active, lease_seconds=self._lease_seconds)
+        lease = self._queue.claim(
+            max_active=self._max_active, lease_seconds=self._lease_seconds, resource_policy=self._resource_policy,
+        )
         if lease is None:
             return None
         try:
-            remote = self._ray.lookup(lease.task_id, lease.submission_id)
+            if lease.slot_grant is None:
+                remote = self._ray.lookup(lease.task_id, lease.submission_id)
+            else:
+                remote = self._ray.lookup(
+                    lease.task_id, lease.submission_id, slot_grant=lease.slot_grant, slot_resource=lease.slot_resource,
+                )
         except Exception as exc:
             logger.warning("dispatch.lookup_uncertain task=%s error_type=%s", lease.task_id, type(exc).__name__)
             return self._defer(lease, "lookup_uncertain")
@@ -93,7 +105,12 @@ class PartitionDispatcher:
             if not self._queue.record_submission_start(lease):
                 return self._defer(lease, "submission_disallowed")
             try:
-                accepted_id = self._ray.submit(lease.task_id)
+                if lease.slot_grant is None:
+                    accepted_id = self._ray.submit(lease.task_id)
+                else:
+                    accepted_id = self._ray.submit(
+                        lease.task_id, slot_grant=lease.slot_grant, slot_resource=lease.slot_resource,
+                    )
             except Exception as exc:
                 # This includes Ray duplicate-ID and transport timeout responses.
                 # Do not mark the attempt failed or retry with a new ID.

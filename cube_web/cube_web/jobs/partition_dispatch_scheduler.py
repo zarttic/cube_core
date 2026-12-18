@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import argparse
+import json
 import logging
 import math
 import os
@@ -15,6 +16,7 @@ from typing import Protocol
 from cube_split import runtime_config
 from cube_split.logging_config import configure_logging
 
+from cube_web.services.dispatch_resource_budget import DispatchResourcePolicy
 from cube_web.services.partition_dispatcher import DispatchStep, PartitionDispatcher
 from cube_web.services.partition_domain_store import OpenGaussPartitionDomainStore
 from cube_web.services.partition_job_store import PostgresPartitionJobStore
@@ -76,6 +78,11 @@ def build_dispatch_worker() -> PartitionDispatcher:
         name = f"CUBE_WEB_MINIO_{key}"
         if not os.environ.get(name, "").strip():
             raise DispatchConfigurationError(f"set {name} explicitly for isolated dispatch (no environment-file fallback)")
+    raw_policy = os.environ.get("CUBE_WEB_DISPATCH_RESOURCE_POLICY", "").strip()
+    try:
+        resource_policy = DispatchResourcePolicy.from_mapping(json.loads(raw_policy)) if raw_policy else None
+    except (ValueError, TypeError) as exc:
+        raise DispatchConfigurationError(f"Invalid CUBE_WEB_DISPATCH_RESOURCE_POLICY: {exc}") from exc
     store = PostgresPartitionJobStore(dsn)
     ray = RayJobPartitionSubmitter(address=job_address)
     workflow = PartitionWorkflowService(
@@ -87,7 +94,7 @@ def build_dispatch_worker() -> PartitionDispatcher:
     )
     return PartitionDispatcher(
         store, ray, max_active=capacity, lease_seconds=lease, recheck_seconds=recheck,
-        reconcile_terminal=workflow.reconcile_deferred_terminal,
+        reconcile_terminal=workflow.reconcile_deferred_terminal, resource_policy=resource_policy,
     )
 
 

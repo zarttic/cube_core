@@ -9,6 +9,11 @@ from typing import TypeVar
 from urllib.parse import quote
 
 from cube_split import runtime_config
+from cube_split.jobs.dispatch_limits import (
+    DISPATCH_SLOT_ENV,
+    DISPATCH_WORKER_RESOURCE_ENV,
+    validate_worker_slot_resource,
+)
 from cube_split.jobs.ray_logical_partition_job import _ray_runtime_env_from_env
 from requests import Timeout as RequestsTimeout
 
@@ -101,7 +106,7 @@ class RayJobPartitionSubmitter:
     def __init__(self, address: str | None = None) -> None:
         self.address = address or runtime_config.env_text("CUBE_WEB_RAY_JOB_ADDRESS")
 
-    def submit(self, task_id: str) -> str:
+    def submit(self, task_id: str, *, slot_grant: int | None = None, slot_resource: str | None = None) -> str:
         if not self.address:
             raise RuntimeError("CUBE_WEB_RAY_JOB_ADDRESS is required for the ray_job partition executor")
         runtime_env = dict(_ray_runtime_env_from_env() or {})
@@ -149,6 +154,19 @@ class RayJobPartitionSubmitter:
             value = runtime_config.env_text(name)
             if value is not None:
                 env_vars[name] = value
+        # A grant only comes from the durable claim; copied runtime env cannot
+        # reserve capacity or increase an older reservation.
+        env_vars.pop(DISPATCH_SLOT_ENV, None)
+        env_vars.pop(DISPATCH_WORKER_RESOURCE_ENV, None)
+        metadata = {"cube_task_id": task_id, "cube_job_kind": "partition"}
+        if slot_grant is not None or slot_resource is not None:
+            if type(slot_grant) is not int or not 1 <= slot_grant <= 64:
+                raise ValueError("invalid reserved dispatch slot grant")
+            worker = validate_worker_slot_resource(slot_resource)
+            env_vars[DISPATCH_SLOT_ENV] = str(slot_grant)
+            env_vars[DISPATCH_WORKER_RESOURCE_ENV] = worker
+            metadata["cube_dispatch_slot_grant"] = str(slot_grant)
+            metadata["cube_dispatch_slot_resource"] = worker
         runtime_env["env_vars"] = env_vars
         job_id = ray_submission_id(task_id)
 
@@ -157,7 +175,7 @@ class RayJobPartitionSubmitter:
                 entrypoint=f"python3.11 -m cube_web.jobs.partition_batch_job --task-id {shell_quote(task_id)}",
                 submission_id=job_id,
                 runtime_env=runtime_env,
-                metadata={"cube_task_id": task_id, "cube_job_kind": "partition"},
+                metadata=metadata,
                 entrypoint_num_cpus=0,
             )
 
@@ -165,7 +183,9 @@ class RayJobPartitionSubmitter:
         _invalidate_status(self.address, submitted_job_id)
         return submitted_job_id
 
-    def lookup(self, task_id: str, submission_id: str) -> str | None:
+    def lookup(
+        self, task_id: str, submission_id: str, *, slot_grant: int | None = None, slot_resource: str | None = None,
+    ) -> str | None:
         """Get uncached, identity-verified status; None is Ray's exact job-not-found."""
         if not self.address:
             raise RuntimeError("CUBE_WEB_RAY_JOB_ADDRESS is required for the ray_job partition executor")
@@ -191,6 +211,8 @@ class RayJobPartitionSubmitter:
                 payload.get("type") != "SUBMISSION" or payload.get("submission_id") != submission_id
                 or not isinstance(metadata, dict) or metadata.get("cube_task_id") != task_id
                 or metadata.get("cube_job_kind") != "partition"
+                or metadata.get("cube_dispatch_slot_grant") != (str(slot_grant) if slot_grant is not None else None)
+                or metadata.get("cube_dispatch_slot_resource") != slot_resource
             ):
                 raise RuntimeError("Ray Job lookup returned an unexpected job identity")
             status = payload.get("status")

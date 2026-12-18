@@ -106,11 +106,13 @@ class RayCapacityPoll:
         interval: float,
         unavailable_timeout: float,
         clock: Callable[[], float] = monotonic,
+        allow_pending_probe: bool = False,
     ) -> None:
         self._read = read
         self._interval = interval
         self._unavailable_timeout = unavailable_timeout
         self._clock = clock
+        self._allow_pending_probe = allow_pending_probe
         self._next_poll = -math.inf
         self._unavailable_since: float | None = None
         self.snapshot: RayCapacity | None = None
@@ -136,16 +138,19 @@ class RayCapacityPoll:
             self._next_poll = now + self._interval
             if self.snapshot is not None:
                 # A measured zero invalidates any earlier, larger window.
-                self.last_budget = min(ceiling, self.snapshot.total_slots) or 1
+                probe = 1 if self._allow_pending_probe else 0
+                self.last_budget = min(ceiling, self.snapshot.total_slots + probe) or 1
         if not pending or (self.snapshot is not None and self.snapshot.total_slots > 0):
             self._unavailable_since = None
         elif self._unavailable_since is None:
             self._unavailable_since = now
         if self._unavailable_since is not None and now - self._unavailable_since >= self._unavailable_timeout:
             reason = "Ray capacity status unavailable" if self.snapshot is None else "no eligible Ray workers"
-            raise TimeoutError(f"Entity batch cannot schedule: {reason}")
+            raise TimeoutError(f"Partition batch cannot schedule: {reason}")
         # A bounded real task can make demand visible at zero workers. Do not
         # mistake a cluster whose eligible workers are all busy for zero nodes.
         if self.snapshot is not None and self.snapshot.total_slots == 0:
             return 1
+        if self._allow_pending_probe and self.snapshot is None:
+            return 1  # Do not reuse stale expanded capacity as a demand signal.
         return min(ceiling, self.last_budget or 1)

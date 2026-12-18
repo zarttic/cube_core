@@ -24,6 +24,7 @@ from urllib.parse import urlparse
 
 from cube_split import runtime_config
 from cube_split.jobs.cancellation import PartitionCancelledError
+from cube_split.jobs.dispatch_limits import dispatch_slot_grant, dispatch_slot_limit
 from cube_split.jobs.ray_capacity import RayCapacityPoll, read_ray_capacity
 from cube_split.jobs.ray_entity_locality import preferred_target
 from cube_split.logging_config import ray_logging_level
@@ -328,7 +329,7 @@ def _entity_max_in_flight(
     limit = _requested_worker_container_limit({"worker_container_limit": worker_container_limit})
     if limit is not None:
         budget = min(budget, limit)
-    return max(1, budget)
+    return dispatch_slot_limit(max(1, budget))
 
 
 def _entity_planning_stream_count(groups: list[dict[str, Any]]) -> int:
@@ -1360,8 +1361,6 @@ def _execute_raster_dataset(value: dict[str, Any]) -> dict[str, Any]:
     from concurrent.futures import ThreadPoolExecutor
 
     import rasterio
-    from cube_split import runtime_config as worker_runtime_config
-    from cube_split.jobs.ray_partition_core import cache_source_cog
     from grid_core.app.core.enums import BoundaryType
     from grid_core.app.models.grid_address import GridAddress
     from grid_core.app.models.grid_cell import GridCell
@@ -1371,6 +1370,9 @@ def _execute_raster_dataset(value: dict[str, Any]) -> dict[str, Any]:
     from rasterio.mask import geometry_window
     from rasterio.warp import transform_bounds, transform_geom
     from rasterio.windows import Window, from_bounds, intersection
+
+    from cube_split import runtime_config as worker_runtime_config
+    from cube_split.jobs.ray_partition_core import cache_source_cog
 
     minio_settings = worker_runtime_config.minio_settings()
     settings = {
@@ -1850,11 +1852,18 @@ def _cancel_failed_group_pending(
     ray: Any,
     pending: dict[Any, dict[str, Any]],
     group_errors: list[str | None],
+    *,
+    keep_until_terminal: bool = False,
 ) -> None:
     for reference, meta in list(pending.items()):
-        if group_errors[meta["group_index"]] is not None:
+        if group_errors[meta["group_index"]] is not None and not meta.get("cancel_requested"):
             _cancel_ray_refs(ray, [reference])
-            pending.pop(reference, None)
+            if keep_until_terminal:
+                # ray.cancel is asynchronous and may itself fail. Keep charging
+                # this reference until ray.wait observes its terminal state.
+                meta["cancel_requested"] = True
+            else:
+                pending.pop(reference, None)
 
 
 def _iter_entity_tasks(
@@ -1989,7 +1998,10 @@ def run_entity_dataset_jobs(
     # the cluster; querying before init leaves the budget on the parallelism
     # fallback and can serialize otherwise independent tasks.
     options = _entity_task_options(payloads[0].get("worker_container_limit"))
+    managed_grant = dispatch_slot_grant()
     capacity_interval = _capacity_refresh_seconds("CUBE_ENTITY_CAPACITY_REFRESH_SECONDS", 0)
+    if managed_grant is not None and not capacity_interval:
+        capacity_interval = 5.0
     capacity_poll = None
     capacity_ceiling = DEFAULT_ENTITY_MAX_IN_FLIGHT_CAP
     if capacity_interval:
@@ -1999,6 +2011,7 @@ def run_entity_dataset_jobs(
         capacity_poll = RayCapacityPoll(
             lambda: read_ray_capacity(ray, options),
             interval=max(1.0, capacity_interval),
+            allow_pending_probe=managed_grant is not None,
             unavailable_timeout=max(
                 1.0, _capacity_refresh_seconds("CUBE_ENTITY_CAPACITY_UNAVAILABLE_SECONDS", 300)
             ),
@@ -2128,7 +2141,7 @@ def run_entity_dataset_jobs(
             if cancellation_check is not None and cancellation_check():
                 _cancel_pending(ray, pending)
                 raise PartitionCancelledError("Partition task cancelled")
-            _cancel_failed_group_pending(ray, pending, group_errors)
+            _cancel_failed_group_pending(ray, pending, group_errors, keep_until_terminal=managed_grant is not None)
             if capacity_poll is not None and not exhausted:
                 active_budget = capacity_poll.budget(capacity_ceiling, pending=bool(pending))
                 max_in_flight = max(max_in_flight, active_budget)
@@ -2144,7 +2157,7 @@ def run_entity_dataset_jobs(
                     exhausted = True
                     break
                 planning_elapsed += max(0.0, perf_counter() - planning_started)
-                _cancel_failed_group_pending(ray, pending, group_errors)
+                _cancel_failed_group_pending(ray, pending, group_errors, keep_until_terminal=managed_grant is not None)
                 if cancellation_check is not None and cancellation_check():
                     _cancel_pending(ray, pending)
                     raise PartitionCancelledError("Partition task cancelled")
@@ -2181,7 +2194,7 @@ def run_entity_dataset_jobs(
                     affinity_hints[reference] = target_node
                 peak_in_flight = max(peak_in_flight, len(pending))
                 batch_timing.add_counter("ray_task_submit_count")
-            _cancel_failed_group_pending(ray, pending, group_errors)
+            _cancel_failed_group_pending(ray, pending, group_errors, keep_until_terminal=managed_grant is not None)
             if not pending:
                 if exhausted:
                     break
@@ -2207,6 +2220,8 @@ def run_entity_dataset_jobs(
                 meta = pending.pop(reference)
                 affinity_hints.pop(reference, None)
                 group_index = meta["group_index"]
+                if meta.get("cancel_requested"):
+                    continue
                 try:
                     with batch_timing.phase("ray.result_get"):
                         result = ray.get(reference)
@@ -2218,10 +2233,9 @@ def run_entity_dataset_jobs(
                     raise
                 except Exception as exc:
                     group_errors[group_index] = str(exc)
-                    for other_reference, other_meta in list(pending.items()):
-                        if other_meta["group_index"] == group_index:
-                            _cancel_ray_refs(ray, [other_reference])
-                            pending.pop(other_reference, None)
+                    _cancel_failed_group_pending(
+                        ray, pending, group_errors, keep_until_terminal=managed_grant is not None,
+                    )
     except BaseException:
         _cancel_pending(ray, pending)
         raise
