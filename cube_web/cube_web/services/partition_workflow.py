@@ -520,8 +520,10 @@ class PartitionWorkflowService:
             raise RuntimeError("strict partition dataset runner is required")
         group_datasets(request)
         durable = self.deferred_admission_enabled()
-        if durable != (bind_dispatch_attempt is not None) or (durable and (resubmit or operation != "auto_run")):
-            raise HTTPException(status_code=409, detail="Durable dispatch currently supports initial scene-bound runs only")
+        durable_retry = durable and operation == "manual_retry" and bool(source_task_id)
+        durable_operation = operation == "auto_run" or durable_retry
+        if durable != (bind_dispatch_attempt is not None) or (durable and (resubmit or not durable_operation)):
+            raise HTTPException(status_code=409, detail="Durable dispatch requires an initial or retry scene binding")
         if durable:
             try:
                 dispatch_limit = int(runtime_config.env_text("CUBE_WEB_DISPATCH_ADMISSION_LIMIT", "50") or "50")
@@ -544,6 +546,8 @@ class PartitionWorkflowService:
             if batch is not None and str(batch.get("data_type") or "") != data_type:
                 raise HTTPException(status_code=422, detail=f"Partition batch {request.batch_id} is not a {data_type} batch")
             if batch is None:
+                if durable_retry:
+                    raise HTTPException(status_code=409, detail="Durable retry requires the existing scheduler batch")
                 batch = self.store.ensure_runtime_batch(
                     batch_id=request.batch_id,
                     batch_name=request.batch_id,
@@ -558,7 +562,7 @@ class PartitionWorkflowService:
                     active_task = self._active_task_for_batch(batch)
                     if active_task is not None:
                         return active_task
-                if str(batch.get("source_system") or "") == "runtime":
+                if not durable_retry and str(batch.get("source_system") or "") == "runtime":
                     batch = self.store.ensure_runtime_batch(
                         batch_id=request.batch_id,
                         batch_name=str(batch.get("batch_name") or request.batch_id),
@@ -575,7 +579,11 @@ class PartitionWorkflowService:
                     return active_task
             # Explicitly selected retry units may replace an already completed
             # output version after quality validation fails.
-            if retry_band_unit_ids:
+            if durable_retry:
+                # Binder checks that no prior output is completed or staging.
+                # Whole-run retry avoids reprojecting a previously completed band.
+                pending_datasets = request.datasets
+            elif retry_band_unit_ids:
                 pending_datasets = _filter_retry_datasets(request.datasets, retry_band_unit_ids)
             elif resubmit:
                 # A record that merged a repeat submission re-runs its whole target;
@@ -745,13 +753,21 @@ class PartitionWorkflowService:
         *,
         retry_band_unit_ids: dict[str, set[str]] | None = None,
         retry_strategy: str | None = None,
+        bind_dispatch_retry: Callable[[Any, str], None] | None = None,
     ) -> PartitionTask:
         attempt = self.store.get_attempt(task_id)
         if attempt is None:
             raise HTTPException(status_code=404, detail=f"Managed partition task not found: {task_id}")
-        if self.deferred_admission_enabled() or _is_durable_attempt(attempt):
-            raise HTTPException(status_code=409, detail="Retry is not yet enabled for durable partition admission")
-        task = self.get_task(task_id)
+        enabled = self.deferred_admission_enabled()
+        durable = _is_durable_attempt(attempt)
+        if durable or enabled or bind_dispatch_retry is not None:
+            if not (durable and enabled and bind_dispatch_retry is not None and not retry_band_unit_ids):
+                raise HTTPException(status_code=409, detail="Durable retry requires an exact failed-run scene binding; quality retry is not enabled")
+            # Do not run legacy read reconciliation on a possibly live Ray Job;
+            # the transactional binder verifies release and exact prior status.
+            task = _task_from_attempt(attempt, {})
+        else:
+            task = self.get_task(task_id)
         quality_retry = bool(retry_band_unit_ids)
         retryable_statuses = {"failed", "cancelled", "manual_required"}
         if quality_retry:
@@ -759,7 +775,7 @@ class PartitionWorkflowService:
         if task.status not in retryable_statuses:
             raise HTTPException(status_code=409, detail=f"Partition task is not retryable: {task.status}")
         attempt = self.store.get_attempt(task_id) or attempt
-        if not self._reconcile_attempt_outputs(task_id, attempt):
+        if not durable and not self._reconcile_attempt_outputs(task_id, attempt):
             raise HTTPException(status_code=503, detail="Partition output cleanup is still pending; please retry later")
         batch_id = str(attempt["batch_id"])
         batch = self.get_batch(batch_id)
@@ -771,12 +787,18 @@ class PartitionWorkflowService:
         payload.pop("cancellation_check", None)
         is_strict = payload.pop("strict_partition_request", False) is True
         payload.pop("dataset_partitions", None)
+        payload.pop(DURABLE_DISPATCH_PAYLOAD_KEY, None)
         if is_strict and payload.get("datasets"):
             try:
                 request = StrictPartitionRequest.model_validate(payload)
             except ValueError as exc:
                 raise HTTPException(status_code=409, detail="Partition task payload is no longer retryable") from exc
             request = self._refresh_retry_assets(request)
+            if durable:
+                try:
+                    request = StrictPartitionRequest.model_validate(request.model_dump(mode="json", warnings=False))
+                except ValueError as exc:
+                    raise HTTPException(status_code=409, detail="Refreshed source metadata is not retryable") from exc
             data_type = str(batch.get("data_type") or "")
             if data_type not in {"mixed", "optical", "radar", "product", "carbon"}:
                 raise HTTPException(status_code=409, detail="Partition task has no retryable normalized data type")
@@ -784,7 +806,7 @@ class PartitionWorkflowService:
             return self._submit_normalized(
                 data_type,
                 request,
-                requested_by="operator",
+                requested_by=str(attempt.get("requested_by") or "operator") if durable else "operator",
                 operation="manual_retry",
                 source_task_id=task_id,
                 retry_strategy=retry_strategy or ("unfinished_units" if cancelled else "failed_units"),
@@ -792,8 +814,10 @@ class PartitionWorkflowService:
                 retry_band_unit_ids=(
                     retry_band_unit_ids
                     if quality_retry
+                    else None if durable
                     else (_unfinished_band_unit_ids(attempt) if cancelled else _failed_band_unit_ids(attempt))
                 ),
+                bind_dispatch_attempt=bind_dispatch_retry,
             )
         raise HTTPException(status_code=409, detail="Partition task payload is not a normalized production request")
 

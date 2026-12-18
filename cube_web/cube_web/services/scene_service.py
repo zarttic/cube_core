@@ -557,6 +557,20 @@ class SceneDomainService:
         retry_band_unit_ids: dict[str, set[str]] = {}
         for item in quality_failed:
             retry_band_unit_ids.setdefault(str(item["dataset_id"]), set()).add(str(item["band_unit_id"]))
+        enabled = getattr(self.workflow, "deferred_admission_enabled", None)
+        if callable(enabled) and enabled():
+            inner = getattr(self.repository, "rebind_failed_dispatch_attempt_in_transaction", None)
+            if inner is None or retry_band_unit_ids:
+                raise HTTPException(status_code=409, detail="Quality retry is not enabled for durable dispatch")
+
+            def bind(cursor: Any, new_task_id: str) -> None:
+                inner(cursor, partition_run_id, task_id, new_task_id)
+
+            try:
+                return self.workflow.retry_task(task_id, bind_dispatch_retry=bind).to_dict()
+            except PartitionRunClaimLost as exc:
+                raise HTTPException(status_code=409, detail=str(exc)) from exc
+
         task = self.workflow.retry_task(
             task_id,
             retry_band_unit_ids=retry_band_unit_ids or None,

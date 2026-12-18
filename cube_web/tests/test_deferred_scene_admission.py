@@ -406,3 +406,98 @@ def test_missing_binding_preclaim_cancel_does_not_notify_legacy_projection(attem
         assert cursor.fetchone() == ("queued",)
         cursor.execute("SELECT released_at FROM partition_dispatch_queue WHERE task_id = %s", (task,))
         assert cursor.fetchone() == (None,)
+
+
+def test_durable_scene_cancelled_attempt_can_retry_after_settlement(attempts, monkeypatch):
+    h = Harness(attempts, monkeypatch)
+    payload = _seed_target(attempts, "retry-cancelled")
+    run = payload["partition_run_id"]
+    web, workflow = h.web()
+    with web:
+        original = web.post("/v1/partition/runs", json=payload).json()["task_id"]
+        assert web.post(f"/v1/partition/tasks/{original}/cancel").json()["status"] == "cancelled"
+        # Keep one well-defined entry point. The generic legacy rebinder stays gated.
+        assert web.post(f"/v1/partition/tasks/{original}/retry").status_code == 409
+        response = web.post(f"/v1/partition/runs/{run}/retry-failed")
+        assert response.status_code == 202, response.text
+        replacement = response.json()["task_id"]
+        assert replacement != original
+        assert web.post(f"/v1/partition/runs/{run}/retry-failed").status_code == 409
+    assert workflow.store.get_attempt(replacement)["requested_by"] == "test-user"
+    assert workflow.store.get_attempt(replacement)["source_task_id"] == original
+    assert h.repo.get_partition_run_task_id(run) == replacement
+    ray = _FakeRayJobs()
+    assert h.dispatcher(workflow, ray).step().task_id == replacement
+    assert ray.submissions == [replacement]
+
+
+def test_durable_retry_does_not_rebind_while_prior_terminal_still_reserved(attempts, monkeypatch):
+    h = Harness(attempts, monkeypatch)
+    monkeypatch.setenv("CUBE_WEB_DISPATCH_ADMISSION_LIMIT", "2")
+    payload = _seed_target(attempts, "retry-held")
+    run = payload["partition_run_id"]
+    web, workflow = h.web()
+    with web:
+        original = web.post("/v1/partition/runs", json=payload).json()["task_id"]
+        ray = _FakeRayJobs()
+        scheduler = h.dispatcher(workflow, ray)
+        assert scheduler.step().outcome == "submitted"
+        ray.remote[original] = "FAILED"
+        assert workflow.reconcile_deferred_terminal(original, "FAILED")
+        assert web.post(f"/v1/partition/runs/{run}/retry-failed").status_code == 409
+        assert h.repo.get_partition_run_task_id(run) == original
+        assert len(workflow.store.list_attempts(run)) == 1
+        _check_again(attempts, original)
+        assert scheduler.step().outcome == "released"
+        accepted = web.post(f"/v1/partition/runs/{run}/retry-failed")
+        assert accepted.status_code == 202, accepted.text
+        assert h.repo.get_partition_run_task_id(run) == accepted.json()["task_id"]
+
+
+def test_durable_retry_skips_completed_output_even_if_projection_looks_cancelled(attempts, monkeypatch):
+    h = Harness(attempts, monkeypatch)
+    payload = _seed_target(attempts, "hidden-committed")
+    run = payload["partition_run_id"]
+    web, workflow = h.web()
+    with web:
+        original = web.post("/v1/partition/runs", json=payload).json()["task_id"]
+        assert web.post(f"/v1/partition/tasks/{original}/cancel").json()["status"] == "cancelled"
+        before = workflow.store.get_batch(run)
+        with attempts._connect() as conn, conn.cursor() as cur:
+            cur.execute(
+                """
+                INSERT INTO partition_output_versions (
+                    dataset_id,output_version,task_id,grid_type,requested_grid_level,
+                    requested_grid_level_name,partition_method,status,object_prefix,completed_at
+                ) VALUES ('hidden-committed','committed-fixture',%s,'geohash',4,'4',
+                          'logical','completed','s3://fixture/committed',now())
+                """,
+                (original,),
+            )
+            cur.execute(
+                "UPDATE scene_assets SET cog_uri='s3://fixture/new-unaccepted.tif' WHERE asset_id='asset-hidden-committed'"
+            )
+            conn.commit()
+        rejected = web.post(f"/v1/partition/runs/{run}/retry-failed")
+        assert rejected.status_code == 409, rejected.text
+        assert workflow.store.get_batch(run)["normalized_payload"] == before["normalized_payload"]
+        assert workflow.store.get_batch(run)["attempt_count"] == before["attempt_count"]
+        assert len(workflow.store.list_attempts(run)) == 1
+        assert h.repo.get_partition_run_task_id(run) == original
+
+
+def test_durable_retry_fails_closed_if_prior_settlement_receipt_is_missing(attempts, monkeypatch):
+    h = Harness(attempts, monkeypatch)
+    payload = _seed_target(attempts, "missing-retry-receipt")
+    run = payload["partition_run_id"]
+    web, workflow = h.web()
+    with web:
+        original = web.post("/v1/partition/runs", json=payload).json()["task_id"]
+        assert web.post(f"/v1/partition/tasks/{original}/cancel").json()["status"] == "cancelled"
+        with attempts._connect() as conn, conn.cursor() as cur:
+            cur.execute("DELETE FROM partition_dispatch_queue WHERE task_id = %s", (original,))
+            conn.commit()
+        rejected = web.post(f"/v1/partition/runs/{run}/retry-failed")
+        assert rejected.status_code == 409, rejected.text
+        assert h.repo.get_partition_run_task_id(run) == original
+        assert len(workflow.store.list_attempts(run)) == 1

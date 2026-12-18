@@ -2031,6 +2031,72 @@ class OpenGaussSceneRepository:
         )
         return True
 
+    def rebind_failed_dispatch_attempt_in_transaction(
+        self, cursor: Any, partition_run_id: str, source_task_id: str, task_id: str,
+    ) -> None:
+        """Atomically exchange an exact, settled failed/cancelled scene binding."""
+        cursor.execute(
+            """
+            UPDATE partition_runs
+            SET status='queued', error_message=NULL, completed_at=NULL,
+                attributes=attributes || %s::jsonb
+            WHERE partition_run_id=%s AND attributes ->> 'task_id'=%s
+              AND status IN ('failed','cancelled') AND merge_state='open'
+              AND EXISTS (
+                SELECT 1 FROM partition_job_attempts a
+                WHERE a.task_id=%s AND a.batch_id=%s
+                  AND a.status IN ('failed','manual_required','cancelled')
+              )
+              AND NOT EXISTS (
+                SELECT 1 FROM partition_run_scenes s
+                WHERE s.partition_run_id=%s AND s.status='completed'
+              )
+              AND NOT EXISTS (
+                SELECT 1 FROM partition_data_unit_grid_status u
+                WHERE u.partition_run_id=%s AND u.partition_status='completed'
+              )
+              AND NOT EXISTS (
+                SELECT 1 FROM partition_output_versions o
+                JOIN partition_job_attempts old_attempt ON old_attempt.task_id=o.task_id
+                WHERE old_attempt.batch_id=%s AND o.status IN ('completed','superseded','staging')
+              )
+              AND EXISTS (
+                SELECT 1 FROM partition_dispatch_queue q
+                WHERE q.task_id=%s AND q.released_at IS NOT NULL
+              )
+            """,
+            (json.dumps({"task_id": task_id, "retry_source_task_id": source_task_id}),
+             partition_run_id, source_task_id, source_task_id, partition_run_id,
+             partition_run_id, partition_run_id, partition_run_id, source_task_id),
+        )
+        if cursor.rowcount != 1:
+            raise PartitionRunClaimLost("Only an unchanged and reconciled wholly failed or cancelled run can be retried")
+        cursor.execute(
+            """
+            UPDATE partition_run_scenes SET status='queued', output_version=NULL,
+              error_message=NULL, updated_at=now()
+            WHERE partition_run_id=%s AND status <> 'completed'
+            """,
+            (partition_run_id,),
+        )
+        cursor.execute(
+            "UPDATE partition_data_unit_grid_status SET partition_status='queued',quality_status='pending',"
+            "ingest_status='pending',output_version=NULL,error_message=NULL,updated_at=now() "
+            "WHERE partition_run_id=%s AND partition_status<>'completed'",
+            (partition_run_id,),
+        )
+        cursor.execute(
+            """
+            UPDATE partition_run_submissions
+            SET task_ids = CASE WHEN task_ids ? %s THEN task_ids ELSE task_ids || %s::jsonb END,
+                status='queued', error_message=NULL, finished_at=NULL, updated_at=now()
+            WHERE partition_run_id=%s AND task_ids ? %s
+            """,
+            (task_id, json.dumps([task_id]), partition_run_id, source_task_id),
+        )
+        if cursor.rowcount != 1:
+            raise PartitionRunClaimLost("The original submission is no longer uniquely bound")
+
     def rebind_partition_task(
         self,
         source_task_id: str,
