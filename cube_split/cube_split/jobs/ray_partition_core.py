@@ -419,26 +419,8 @@ def _prepare_actor_source_groups(
     return prepared_groups
 
 
-_DENSIFY_POINTS = 21
-
-
-def _densify_bounds(
-    left: float,
-    bottom: float,
-    right: float,
-    top: float,
-    points: int = _DENSIFY_POINTS,
-) -> tuple[list[float], list[float]]:
-    count = max(2, int(points))
-    xs: list[float] = []
-    ys: list[float] = []
-    for index in range(count):
-        ratio = index / (count - 1)
-        lon = left + (right - left) * ratio
-        lat = bottom + (top - bottom) * ratio
-        xs.extend((lon, lon, left, right))
-        ys.extend((bottom, top, lat, lat))
-    return xs, ys
+# PROJ counts interior points, excluding the two corners on each edge.
+_DENSIFY_POINTS = 19
 
 
 def _canonical_lon_bounds(min_lon: float, max_lon: float) -> tuple[float, float]:
@@ -450,19 +432,6 @@ def _canonical_lon_bounds(min_lon: float, max_lon: float) -> tuple[float, float]
         return -180.0, 180.0
     shift = math.floor((start + 180.0) / 360.0) * 360.0
     return start - shift, end - shift
-
-
-def _wgs84_lon_bounds(lons: list[float]) -> tuple[float, float]:
-    reference = float(lons[0])
-    unwrapped: list[float] = []
-    for value in lons:
-        lon = float(value)
-        while lon - reference > 180.0:
-            lon -= 360.0
-        while lon - reference < -180.0:
-            lon += 360.0
-        unwrapped.append(lon)
-    return _canonical_lon_bounds(min(unwrapped), max(unwrapped))
 
 
 def _longitude_intersection(
@@ -495,10 +464,11 @@ def _dataset_bounds_wgs84(ds: rasterio.DatasetReader) -> tuple[float, float, flo
     b = ds.bounds
     if ds.crs and str(ds.crs).upper() != "EPSG:4326":
         transformer = Transformer.from_crs(ds.crs, "EPSG:4326", always_xy=True)
-        xs, ys = _densify_bounds(b.left, b.bottom, b.right, b.top)
-        lons, lats = transformer.transform(xs, ys)
-        min_lon, max_lon = _wgs84_lon_bounds(lons)
-        return min_lon, min(lats), max_lon, max(lats)
+        west, south, east, north = transformer.transform_bounds(
+            b.left, b.bottom, b.right, b.top, densify_pts=_DENSIFY_POINTS, errcheck=True
+        )
+        west, east = _canonical_lon_bounds(west, east)
+        return west, south, east, north
     return b.left, b.bottom, b.right, b.top
 
 
@@ -682,14 +652,15 @@ def _wgs84_to_dataset_bounds(
         else:
             return start_lon, float(min_lat), end_lon, float(max_lat)
 
-    sample_xs: list[float] = []
-    sample_ys: list[float] = []
-    for segment_min_lon, segment_max_lon in _wgs84_lon_segments(start_lon, end_lon):
-        xs, ys = _densify_bounds(segment_min_lon, float(min_lat), segment_max_lon, float(max_lat))
-        sample_xs.extend(xs)
-        sample_ys.extend(ys)
-    px, py = transformer.transform(sample_xs, sample_ys)
-    return min(px), min(py), max(px), max(py)
+    bounds = [
+        transformer.transform_bounds(west, min_lat, east, max_lat, densify_pts=_DENSIFY_POINTS, errcheck=True)
+        for west, east in _wgs84_lon_segments(start_lon, end_lon)
+    ]
+    if len(bounds) == 1:
+        return bounds[0]
+    first, second = bounds
+    return (min(first[0], second[0]), min(first[1], second[1]),
+            max(first[2], second[2]), max(first[3], second[3]))
 
 
 def _safe_window_from_bounds(ds: rasterio.DatasetReader, left: float, bottom: float, right: float, top: float) -> Optional[Window]:

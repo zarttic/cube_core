@@ -479,6 +479,24 @@ def test_wgs84_to_dataset_bounds_densifies_curved_projected_edges(tmp_path: Path
     assert bottom < 4430000.0
 
 
+def test_projected_world_extent_does_not_wrap_at_the_first_corner(tmp_path: Path) -> None:
+    source = tmp_path / "world.tif"
+    _write_geotiff(source, "EPSG:3857", from_origin(-20037508, 10000000, 5009377, 2500000))
+    with rasterio.open(source) as ds:
+        west, south, east, north = _dataset_bounds_wgs84(ds)
+    assert west < -179.99 and east > 179.99
+    assert south < -66 and north > 66
+
+
+def test_projected_pole_includes_all_longitudes(tmp_path: Path) -> None:
+    source = tmp_path / "pole.tif"
+    _write_geotiff(source, "EPSG:3413", from_origin(-300000, 300000, 75000, 75000))
+    with rasterio.open(source) as ds:
+        west, south, east, north = _dataset_bounds_wgs84(ds)
+    assert (west, east, north) == pytest.approx((-180, 180, 90))
+    assert 85 < south < 90
+
+
 def test_dataset_bounds_wgs84_unwraps_projected_antimeridian_crossing(tmp_path: Path) -> None:
     source = tmp_path / "dateline.tif"
     _write_geotiff(source, "EPSG:3857", from_origin(19900000.0, 1000000.0, 50000.0, 125000.0))
