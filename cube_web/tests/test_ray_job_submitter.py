@@ -66,6 +66,8 @@ def test_submit_propagates_ray_batch_runtime_options(monkeypatch) -> None:
         "CUBE_ENTITY_RAY_PARALLELISM": "16",
         "CUBE_ENTITY_ADAPTIVE_SUBDIVISION": "0",
         "CUBE_SOURCE_CACHE_DIR": "/mnt/cube_split_source_cache",
+        "CUBE_SOURCE_CACHE_RANGE_THRESHOLD_BYTES": "67108864",
+        "CUBE_SOURCE_CACHE_RANGE_WORKERS": "2",
         "CUBE_ENTITY_BANDS_PER_TASK": "1",
         "CUBE_ENTITY_UPLOAD_WORKERS": "4",
         "CUBE_ENTITY_MINIO_PARALLEL_UPLOADS": "1",
@@ -90,6 +92,8 @@ def test_submit_propagates_ray_batch_runtime_options(monkeypatch) -> None:
     assert env_vars["CUBE_ENTITY_RAY_PARALLELISM"] == "16"
     assert env_vars["CUBE_ENTITY_ADAPTIVE_SUBDIVISION"] == "0"
     assert env_vars["CUBE_SOURCE_CACHE_DIR"] == "/mnt/cube_split_source_cache"
+    assert env_vars["CUBE_SOURCE_CACHE_RANGE_THRESHOLD_BYTES"] == "67108864"
+    assert env_vars["CUBE_SOURCE_CACHE_RANGE_WORKERS"] == "2"
     assert env_vars["CUBE_ENTITY_BANDS_PER_TASK"] == "1"
     assert env_vars["CUBE_ENTITY_UPLOAD_WORKERS"] == "4"
     assert env_vars["CUBE_ENTITY_MINIO_PARALLEL_UPLOADS"] == "1"

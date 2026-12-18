@@ -11,6 +11,7 @@ import shutil
 import threading
 import time
 from collections import defaultdict
+from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass
 from datetime import UTC, datetime
 from pathlib import Path
@@ -118,6 +119,139 @@ def _source_cache_local_lock(path: Path) -> threading.Lock:
         return lock
 
 
+DEFAULT_SOURCE_CACHE_RANGE_THRESHOLD_BYTES = 8 * 1024 * 1024
+DEFAULT_SOURCE_CACHE_RANGE_WORKERS = 4
+_SOURCE_CACHE_RANGE_READ_BYTES = 1024 * 1024
+
+
+def _source_cache_range_threshold() -> int:
+    raw = os.environ.get("CUBE_SOURCE_CACHE_RANGE_THRESHOLD_BYTES", "")
+    try:
+        value = int(raw) if raw else DEFAULT_SOURCE_CACHE_RANGE_THRESHOLD_BYTES
+    except ValueError:
+        value = DEFAULT_SOURCE_CACHE_RANGE_THRESHOLD_BYTES
+    return max(1, value)
+
+
+def _source_cache_range_workers() -> int:
+    raw = os.environ.get("CUBE_SOURCE_CACHE_RANGE_WORKERS", "")
+    try:
+        value = int(raw) if raw else DEFAULT_SOURCE_CACHE_RANGE_WORKERS
+    except ValueError:
+        value = DEFAULT_SOURCE_CACHE_RANGE_WORKERS
+    return max(2, min(4, value))
+
+
+def _download_source_with_ranges(
+    minio_client: Any,
+    bucket: str,
+    key: str,
+    temporary: Path,
+    *,
+    size: int,
+    etag: str,
+) -> None:
+    """Download one large immutable object with parallel If-Match Range GETs."""
+    if_match = f'"{etag}"'
+    worker_count = max(1, min(_source_cache_range_workers(), int(size)))
+    base, remainder = divmod(int(size), worker_count)
+    parts: list[tuple[int, int]] = []
+    offset = 0
+    for index in range(worker_count):
+        length = base + (1 if index < remainder else 0)
+        if length > 0:
+            parts.append((offset, length))
+            offset += length
+    if not parts:
+        raise OSError(errno.EIO, "range download has no byte ranges")
+
+    def fetch_part(part: tuple[int, int]) -> None:
+        offset, length = part
+        response = None
+        try:
+            response = minio_client.get_object(
+                bucket,
+                key,
+                offset=offset,
+                length=length,
+                request_headers={"If-Match": if_match},
+            )
+            status = getattr(response, "status", None)
+            if status is not None:
+                try:
+                    status_code = int(status)
+                except (TypeError, ValueError):
+                    status_code = -1
+                if status_code != 206:
+                    raise OSError(errno.EIO, f"unexpected range GET status: {status}")
+            with temporary.open("r+b") as stream:
+                stream.seek(offset)
+                remaining = length
+                while remaining > 0:
+                    chunk = response.read(min(_SOURCE_CACHE_RANGE_READ_BYTES, remaining))
+                    if not chunk:
+                        raise OSError(errno.EIO, "range GET returned a short body")
+                    view = memoryview(chunk)
+                    while view:
+                        written = stream.write(view)
+                        if written is None or written <= 0:
+                            raise OSError(errno.EIO, "range download short write")
+                        view = view[written:]
+                    remaining -= len(chunk)
+        finally:
+            if response is not None:
+                try:
+                    response.close()
+                except Exception:
+                    pass
+                release = getattr(response, "release_conn", None)
+                if callable(release):
+                    try:
+                        release()
+                    except Exception:
+                        pass
+
+    try:
+        with temporary.open("wb") as stream:
+            stream.truncate(int(size))
+        with ThreadPoolExecutor(max_workers=len(parts), thread_name_prefix="source-cache-range") as pool:
+            futures = [pool.submit(fetch_part, part) for part in parts]
+            for future in futures:
+                future.result()
+        if temporary.stat().st_size != int(size):
+            raise OSError(errno.EIO, "range download size mismatch")
+    except BaseException:
+        temporary.unlink(missing_ok=True)
+        raise
+
+
+def _download_source_object(
+    minio_client: Any,
+    bucket: str,
+    key: str,
+    temporary: Path,
+    *,
+    size: int,
+    etag: str,
+) -> None:
+    if (
+        int(size) > 0
+        and int(size) >= _source_cache_range_threshold()
+        and etag
+        and callable(getattr(minio_client, "get_object", None))
+    ):
+        _download_source_with_ranges(
+            minio_client,
+            bucket,
+            key,
+            temporary,
+            size=int(size),
+            etag=etag,
+        )
+        return
+    minio_client.fget_object(bucket, key, str(temporary))
+
+
 def cache_source_cog(
     cog_uri: str,
     cache_dir: Path,
@@ -152,7 +286,13 @@ def cache_source_cog(
         # exclusive purge lock while another target is finishing a download.
         fcntl.flock(cache_lock.fileno(), fcntl.LOCK_SH)
         try:
-            remote_identity = _object_identity(minio_client.stat_object(source_bucket, key))
+            remote_stat = minio_client.stat_object(source_bucket, key)
+            remote_identity = _object_identity(remote_stat)
+            try:
+                remote_size = int(getattr(remote_stat, "size", 0) or 0)
+            except (TypeError, ValueError):
+                remote_size = 0
+            remote_etag = str(getattr(remote_stat, "etag", "") or "").strip().strip('"')
             identity = _read_identity_sidecar(target) if target.exists() else {}
             local_ref = str(identity.get("local") or "")
             cache_hit = False
@@ -187,7 +327,14 @@ def cache_source_cog(
                 temporary = target.with_suffix(f"{target.suffix}.part")
                 download_started = time.perf_counter()
                 try:
-                    minio_client.fget_object(source_bucket, key, str(temporary))
+                    _download_source_object(
+                        minio_client,
+                        source_bucket,
+                        key,
+                        temporary,
+                        size=remote_size,
+                        etag=remote_etag,
+                    )
                 except OSError as exc:
                     if exc.errno != errno.ENOSPC:
                         raise
@@ -197,7 +344,14 @@ def cache_source_cog(
                     fcntl.flock(cache_lock.fileno(), fcntl.LOCK_EX)
                     _clear_source_cache(cache_dir)
                     target.parent.mkdir(parents=True, exist_ok=True)
-                    minio_client.fget_object(source_bucket, key, str(temporary))
+                    _download_source_object(
+                        minio_client,
+                        source_bucket,
+                        key,
+                        temporary,
+                        size=remote_size,
+                        etag=remote_etag,
+                    )
                 download_elapsed = time.perf_counter() - download_started
                 temporary.replace(target)
                 # Hash lazily: preview/quality caches never need a content
