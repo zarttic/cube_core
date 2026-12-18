@@ -1,7 +1,9 @@
 from __future__ import annotations
 
+import json
 import os
 import time
+import urllib.request
 from pathlib import Path
 from typing import Any, Iterable
 
@@ -132,6 +134,20 @@ def _check_ray() -> dict[str, Any]:
     if not address:
         return _fail("Ray address is not configured")
     start = time.perf_counter()
+    job_address = runtime_config.env_text("CUBE_WEB_RAY_JOB_ADDRESS")
+    if address == "auto" and job_address:
+        try:
+            with urllib.request.urlopen(job_address.rstrip("/") + "/api/version", timeout=5) as resp:
+                payload = json.loads(resp.read().decode("utf-8") or "{}")
+        except Exception as exc:
+            return _fail("Ray Jobs API health check failed", error_type=exc.__class__.__name__)
+        return {
+            "status": "ok",
+            "latency_ms": _elapsed_ms(start),
+            "address": job_address,
+            "mode": "ray_job",
+            "ray_version": payload.get("ray_version"),
+        }
     ray = None
     already_initialized = False
     try:
