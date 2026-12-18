@@ -1,0 +1,651 @@
+"""Entity planning, unique ownership, balance and bounded Ray scheduling."""
+
+from __future__ import annotations
+
+import sys
+
+import pytest
+
+import cube_split.jobs.ray_entity_dataset_job as entity_module
+from cube_split.jobs.cancellation import PartitionCancelledError
+from cube_split.jobs.ray_entity_dataset_job import (
+    _entity_block_windows,
+    _entity_cover_cells,
+    _entity_minio_parallel_uploads,
+    _entity_ray_parallelism,
+    _entity_task_options,
+    _group_entity_payloads,
+    _normalize_wgs84_bbox,
+    _plan_entity_tasks,
+    _sha256_file,
+    _sha256_file_cached,
+    _source_band_index,
+    _time_bucket,
+    _wait_for_ray_result,
+    run_entity_dataset_jobs,
+)
+
+
+class _FakeRay:
+    def __init__(self) -> None:
+        self.cancelled: list[tuple[object, bool]] = []
+
+    def cancel(self, ref, *, force: bool) -> None:
+        self.cancelled.append((ref, force))
+
+    def wait(self, *_args, **_kwargs):
+        return [], []
+
+    def get(self, ref):
+        return {"ref": ref}
+
+
+@pytest.fixture
+def entity_env(monkeypatch):
+    values: dict[str, str] = {}
+
+    def env_text(name: str, default: str = "") -> str:
+        return values.get(name, default)
+
+    monkeypatch.setattr(entity_module.runtime_config, "env_text", env_text)
+    return values
+
+
+def test_time_bucket_uses_utc_date() -> None:
+    assert _time_bucket("2026-07-21T07:15:25+08:00", "day") == "20260720"
+
+
+def test_normalize_wgs84_bbox_clamps_raster_edges() -> None:
+    assert _normalize_wgs84_bbox([-180.0044, -90.0022, 180.0044, 90.0022]) == [-180.0, -90.0, 180.0, 90.0]
+
+
+def test_sha256_file_streams_content_and_reports_size(tmp_path) -> None:
+    from hashlib import sha256
+
+    payload = b"cube-source" * 200_000
+    path = tmp_path / "source.tif"
+    path.write_bytes(payload)
+
+    digest, size = _sha256_file(path)
+
+    assert digest == sha256(payload).hexdigest()
+    assert size == len(payload)
+
+
+def test_sha256_file_cache_reuses_unchanged_file(tmp_path) -> None:
+    path = tmp_path / "source.tif"
+    path.write_bytes(b"source-content")
+
+    first = _sha256_file_cached(path)
+    second = _sha256_file_cached(path)
+
+    assert first[2] is False
+    assert second == (first[0], first[1], True)
+
+
+def test_source_band_index_prefers_loader_metadata_and_validates_bounds() -> None:
+    assert _source_band_index({"display_order": 0, "attributes": {"source_band_index": 3}}, 4) == 3
+    assert _source_band_index({"display_order": 1, "attributes": {}}, 4) == 2
+    with pytest.raises(ValueError, match="outside raster band count"):
+        _source_band_index({"display_order": 4, "attributes": {}}, 4)
+
+
+def test_entity_ray_parallelism_env_override(monkeypatch) -> None:
+    monkeypatch.delenv("CUBE_ENTITY_RAY_PARALLELISM", raising=False)
+    assert _entity_ray_parallelism() == 16
+    monkeypatch.setenv("CUBE_ENTITY_RAY_PARALLELISM", "25")
+    assert _entity_ray_parallelism() == 25
+    monkeypatch.setenv("CUBE_ENTITY_RAY_PARALLELISM", "0")
+    assert _entity_ray_parallelism() == 1
+    monkeypatch.setenv("CUBE_ENTITY_RAY_PARALLELISM", "not-a-number")
+    assert _entity_ray_parallelism() == 16
+
+
+def test_entity_minio_parallel_uploads_env_override(monkeypatch) -> None:
+    monkeypatch.delenv("CUBE_ENTITY_MINIO_PARALLEL_UPLOADS", raising=False)
+    assert _entity_minio_parallel_uploads() == 3
+    monkeypatch.setenv("CUBE_ENTITY_MINIO_PARALLEL_UPLOADS", "1")
+    assert _entity_minio_parallel_uploads() == 1
+    monkeypatch.setenv("CUBE_ENTITY_MINIO_PARALLEL_UPLOADS", "99")
+    assert _entity_minio_parallel_uploads() == 8
+
+
+def _grid_cells(count: int, *, width: float = 1.0) -> list[dict[str, object]]:
+    cells = []
+    for index in range(count):
+        west = index * width
+        cells.append({
+            "grid_type": "isea4h", "grid_level": 6, "space_code": f"cell-{index:03d}",
+            "bbox": [west, 20.0, west + width, 21.0], "center": [west + width / 2.0, 20.5],
+        })
+    return cells
+
+
+@pytest.mark.parametrize("parallelism", [5, 6, 7])
+def test_plan_entity_tasks_supports_non_square_parallelism(parallelism) -> None:
+    cells = _grid_cells(14)
+    asset_bbox = [0.0, 20.0, 14.0, 21.0]
+
+    tasks = _plan_entity_tasks(cells, asset_bbox=asset_bbox, parallelism=parallelism)
+
+    assert len(tasks) == parallelism
+    assigned = [cell["space_code"] for task in tasks for cell in task["cells"]]
+    assert sorted(assigned) == sorted(cell["space_code"] for cell in cells)
+    assert len(assigned) == len(set(assigned))
+    assert max(task["cell_count"] for task in tasks) - min(task["cell_count"] for task in tasks) <= 1
+    for task in tasks:
+        for cell in task["cells"]:
+            bbox = cell["bbox"]
+            planning_bbox = task["planning_bbox"]
+            assert planning_bbox[0] <= bbox[0] and planning_bbox[1] <= bbox[1]
+            assert planning_bbox[2] >= bbox[2] and planning_bbox[3] >= bbox[3]
+
+
+def test_plan_entity_tasks_resolves_parallelism_at_execution_time(monkeypatch) -> None:
+    monkeypatch.setenv("CUBE_ENTITY_RAY_PARALLELISM", "25")
+
+    tasks = _plan_entity_tasks(_grid_cells(30), asset_bbox=[0.0, 20.0, 30.0, 21.0])
+
+    assert len(tasks) == 25
+
+
+def test_entity_cover_is_cached_and_cells_are_filtered_by_shard(monkeypatch) -> None:
+    calls = 0
+
+    class FakeSDK:
+        def cover(self, **_kwargs):
+            nonlocal calls
+            calls += 1
+            from grid_core.app.models.grid_cell import GridCell
+
+            return [
+                GridCell(grid_type="isea4h", grid_level=6, space_code="1", bbox=[100.0, 20.0, 101.0, 21.0], center=[100.5, 20.5]),
+                GridCell(grid_type="isea4h", grid_level=6, space_code="2", bbox=[102.0, 22.0, 103.0, 23.0], center=[102.5, 22.5]),
+            ]
+
+    monkeypatch.setattr("grid_core.sdk.CubeEncoderSDK", FakeSDK)
+    with entity_module._ENTITY_COVER_CACHE_LOCK:
+        entity_module._ENTITY_COVER_CACHE.clear()
+    from cube_split.partition_timing import TimingRecorder
+
+    timing = TimingRecorder("test")
+    first = _entity_cover_cells(
+        grid_type="isea4h", requested_grid_level=6, cover_mode="intersect", asset_bbox=[100.0, 20.0, 103.0, 23.0], timing=timing,
+    )
+    second = _entity_cover_cells(
+        grid_type="isea4h", requested_grid_level=6, cover_mode="intersect", asset_bbox=[100.0, 20.0, 103.0, 23.0], timing=timing,
+    )
+
+    assert calls == 1
+    assert first == second
+    assert [cell["space_code"] for cell in first] == ["1", "2"]
+
+
+def test_plan_entity_tasks_deduplicates_cells_and_assigns_single_owner() -> None:
+    cells = [
+        {"grid_type": "isea4h", "grid_level": 6, "space_code": "shared", "bbox": [4.0, 0.0, 6.0, 6.0], "center": [5.0, 3.0]},
+        {"grid_type": "isea4h", "grid_level": 6, "space_code": "shared", "bbox": [4.0, 0.0, 6.0, 6.0], "center": [5.0, 3.0]},
+        {"grid_type": "isea4h", "grid_level": 6, "space_code": "edge", "bbox": [9.0, 0.0, 10.5, 6.0], "center": [9.75, 3.0]},
+    ]
+
+    tasks = _plan_entity_tasks(cells, asset_bbox=[0.0, 0.0, 11.0, 6.0], parallelism=2)
+    flattened = [cell["space_code"] for task in tasks for cell in task["cells"]]
+
+    assert sorted(flattened) == ["edge", "shared"]
+    assert len(flattened) == len(set(flattened))
+
+
+def test_plan_entity_tasks_balances_by_intersecting_pixel_estimate() -> None:
+    asset_bbox = [0.0, 0.0, 20.0, 1.0]
+    widths = [1.0, 1.0, 1.0, 4.0, 4.0, 4.0]
+    cells = []
+    west = 0.0
+    for index, width in enumerate(widths):
+        cells.append({
+            "grid_type": "isea4h", "grid_level": 6, "space_code": str(index),
+            "bbox": [west, 0.0, west + width, 1.0], "center": [west + width / 2.0, 0.5],
+        })
+        west += width
+
+    tasks = _plan_entity_tasks(cells, asset_bbox=asset_bbox, parallelism=2)
+
+    assert len(tasks) == 2
+    assigned = [cell["space_code"] for task in tasks for cell in task["cells"]]
+    assert sorted(assigned) == sorted(cell["space_code"] for cell in cells)
+    assert len(assigned) == len(set(assigned))
+    weights = sorted(task["estimated_pixels"] for task in tasks)
+    assert weights[0] == pytest.approx(7.0)
+    assert weights[1] == pytest.approx(8.0)
+
+
+def test_plan_entity_tasks_uses_actual_pixel_counts_and_asset_dimensions() -> None:
+    asset_bbox = [0.0, 0.0, 2.0, 2.0]
+    explicit = [
+        {"space_code": "a", "bbox": [0.0, 0.0, 1.0, 1.0], "center": [0.5, 0.5], "actual_pixels": 100.0},
+        {"space_code": "b", "bbox": [1.0, 0.0, 2.0, 1.0], "center": [1.5, 0.5], "pixel_count": 25.0},
+    ]
+    explicit_tasks = _plan_entity_tasks(explicit, asset_bbox=asset_bbox, parallelism=2)
+    assert sorted(task["estimated_pixels"] for task in explicit_tasks) == [25.0, 100.0]
+
+    scaled = [
+        {"space_code": "c", "bbox": [0.0, 0.0, 1.0, 1.0], "center": [0.5, 0.5]},
+    ]
+    scaled_tasks = _plan_entity_tasks(
+        scaled, asset_bbox=asset_bbox, parallelism=1, asset={"width": 200, "height": 100},
+    )
+    assert scaled_tasks[0]["estimated_pixels"] == pytest.approx(5000.0)
+
+
+def test_entity_payloads_group_same_source_bands_and_keep_unit_order(monkeypatch) -> None:
+    monkeypatch.setenv("CUBE_ENTITY_BANDS_PER_TASK", "2")
+    asset = {
+        "source_asset_id": "asset-1",
+        "cog_uri": "s3://cube/source/scene.tif",
+        "checksum": "a" * 64,
+        "bbox": [100.0, 20.0, 101.0, 21.0],
+        "time_start": "2026-01-01T00:00:00Z",
+        "time_end": "2026-01-01T00:00:00Z",
+    }
+
+    def payload(band_code: str) -> dict[str, object]:
+        return {
+            "dataset": {
+                "dataset_id": "dataset-1",
+                "assets": [asset],
+                "bands": [{"source_asset_id": "asset-1", "band_code": band_code}],
+            },
+            "task_id": "task-1",
+            "output_version": "version-1",
+            "grid_type": "isea4h",
+            "requested_grid_level": 6,
+            "cover_mode": "intersect",
+            "max_cells_per_asset": 0,
+            "time_granularity": "day",
+            "max_observations": None,
+            "ray_address": "ray-address",
+        }
+
+    groups = _group_entity_payloads([payload("B01"), payload("B02")])
+
+    assert len(groups) == 1
+    assert groups[0]["payload_indexes"] == [0, 1]
+    assert [band["band_code"] for band in groups[0]["payload"]["dataset"]["bands"]] == ["B01", "B02"]
+    assert groups[0]["payload"]["batch_group_unit_count"] == 2
+
+    monkeypatch.setenv("CUBE_ENTITY_BANDS_PER_TASK", "1")
+    duplicate_groups = _group_entity_payloads([payload("B01"), payload("B01"), payload("B02")])
+
+    assert all(group["payload"]["dataset"]["bands"] for group in duplicate_groups)
+    assert [group["payload_indexes"] for group in duplicate_groups] == [[0, 1], [2]]
+    assert [
+        [band["band_code"] for band in group["payload"]["dataset"]["bands"]]
+        for group in duplicate_groups
+    ] == [["B01"], ["B02"]]
+    assert sorted(
+        unit_index for group in duplicate_groups for unit_index in group["payload_indexes"]
+    ) == [0, 1, 2]
+
+
+def test_entity_task_options_pin_the_large_worker_group(entity_env) -> None:
+    from cube_split.jobs.ray_logical_partition_job import _ray_partition_task_options
+
+    entity_env["CUBE_ENTITY_NODE_RESOURCE"] = "cube_partition_worker_large"
+
+    assert _entity_task_options(1) == {
+        "num_cpus": 1,
+        "resources": {"cube_partition_worker_large": 0.001, "cube_partition_worker": 1},
+    }
+    assert _ray_partition_task_options(1)["resources"] == {"cube_partition_worker": 1}
+
+    entity_env["RAY_ACTOR_NODE_RESOURCE"] = "node:10.3.100.180"
+    assert _entity_task_options(1)["resources"] == {
+        "cube_partition_worker_large": 0.001,
+        "cube_partition_worker": 1,
+    }
+
+
+def test_ray_wait_cancels_active_remote_task() -> None:
+    ray = _FakeRay()
+
+    with pytest.raises(PartitionCancelledError, match="Partition task cancelled"):
+        _wait_for_ray_result(ray, "ray-ref", lambda: True)
+
+    assert ray.cancelled == [("ray-ref", True)]
+
+
+def test_entity_block_windows_cover_the_window_without_overlap() -> None:
+    from rasterio.windows import Window
+
+    window = Window(col_off=10, row_off=20, width=7, height=5)
+    blocks = _entity_block_windows(window, 6)
+
+    assert sum(int(block.width) * int(block.height) for block in blocks) == 7 * 5
+    assert (int(blocks[0].col_off), int(blocks[0].row_off)) == (0, 0)
+    covered = set()
+    for block in blocks:
+        for row in range(int(block.row_off), int(block.row_off + block.height)):
+            for col in range(int(block.col_off), int(block.col_off + block.width)):
+                assert (row, col) not in covered
+                covered.add((row, col))
+    assert len(covered) == 7 * 5
+
+
+def test_streamed_entity_tile_matches_a_single_mask_read(tmp_path) -> None:
+    import numpy as np
+    import rasterio
+    from rasterio.mask import geometry_window
+    from rasterio.mask import mask as mask_read
+    from rasterio.transform import from_bounds
+    from rasterio.windows import Window, intersection
+
+    source_path = tmp_path / "source.tif"
+    transform = from_bounds(0.0, 0.0, 1.2, 0.9, 120, 90)
+    pixels = (np.arange(120 * 90, dtype="uint16").reshape(90, 120) % 977)
+    with rasterio.open(source_path, "w", driver="GTiff", width=120, height=90, count=1, dtype="uint16",
+                       crs="EPSG:4326", transform=transform, nodata=0) as destination:
+        destination.write(pixels, 1)
+    geometry = {
+        "type": "Polygon",
+        "coordinates": [[[0.1, 0.1], [0.7, 0.12], [0.62, 0.8], [0.08, 0.6], [0.1, 0.1]]],
+    }
+
+    with rasterio.open(source_path) as source:
+        expected, expected_transform = mask_read(source, [geometry], crop=True, indexes=[1])
+        dest_window = intersection(
+            geometry_window(source, [geometry]).round_offsets().round_lengths(),
+            Window(0, 0, source.width, source.height),
+        ).round_offsets().round_lengths()
+
+    for block_pixels in (100_000, 37):
+        with rasterio.open(source_path) as source:
+            tile_path = entity_module._stream_entity_tile(
+                source=source,
+                geometry=geometry,
+                dest_window=dest_window,
+                source_band_index=1,
+                profile=source.profile,
+                path=tmp_path / f"tile-{block_pixels}.tif",
+                block_pixels=block_pixels,
+            )
+        with rasterio.open(tile_path) as tile:
+            assert (tile.width, tile.height) == (expected.shape[2], expected.shape[1])
+            assert np.allclose(tile.transform, expected_transform)
+            assert np.array_equal(tile.read(1), expected[0])
+
+
+class _FakeObjectRef:
+    def __init__(self, value):
+        self.value = value
+
+
+class _FakeRemote:
+    def __init__(self, ray_obj):
+        self._ray = ray_obj
+        self.options_log: list[dict[str, object]] = []
+
+    def options(self, **kwargs):
+        self.options_log.append(kwargs)
+        return self
+
+    def remote(self, value):
+        self._ray.active += 1
+        self._ray.max_active = max(self._ray.max_active, self._ray.active)
+        ref = _FakeObjectRef(value)
+        self._ray.submitted.append((ref, value))
+        return ref
+
+
+class _FakeSchedulerRay:
+    def __init__(self, *, ready_order: str = "reverse", fail_get: bool = False, empty_wait: bool = False) -> None:
+        self.ready_order = ready_order
+        self.fail_get = fail_get
+        self.empty_wait = empty_wait
+        self.active = 0
+        self.max_active = 0
+        self.submitted: list[tuple[_FakeObjectRef, dict]] = []
+        self.cancelled: list[_FakeObjectRef] = []
+        self.wait_calls: list[tuple[list, int, object]] = []
+        self.remote_handle = _FakeRemote(self)
+
+    def remote(self, _function):
+        return self.remote_handle
+
+    def is_initialized(self) -> bool:
+        return True
+
+    def wait(self, refs, *, num_returns=1, timeout=None):
+        refs = list(refs)
+        self.wait_calls.append((refs, num_returns, timeout))
+        if self.empty_wait:
+            return [], refs
+        chosen = refs[-1] if self.ready_order == "reverse" else refs[0]
+        self.active -= 1
+        return [chosen], [ref for ref in refs if ref is not chosen]
+
+    def get(self, ref):
+        if self.fail_get:
+            raise RuntimeError("worker boom")
+        value = ref.value
+        cells = value.get("entity_cover_cells") or []
+        return {
+            "grid_cells": [{
+                "output_id": f"cell:{cell.get('space_code')}",
+                "grid_type": "isea4h", "grid_level": 6,
+                "space_code": cell.get("space_code"), "topology_code": None,
+            } for cell in cells],
+            "tiles": [], "indexes": [],
+            "timings": {"worker": {"scope": "raster_worker"}},
+        }
+
+    def cancel(self, ref, *, force: bool) -> None:
+        self.cancelled.append(ref)
+
+
+def _scheduler_cells(prefix: str, count: int, *, west_start: float = 0.0) -> list[dict[str, object]]:
+    cells = []
+    for index in range(count):
+        west = west_start + index * 0.5
+        cells.append({
+            "grid_type": "isea4h", "grid_level": 6,
+            "space_code": f"{prefix}:{index:02d}",
+            "bbox": [west, 20.0, west + 0.5, 20.5],
+            "center": [west + 0.25, 20.25],
+        })
+    return cells
+
+
+def _scheduler_payload(dataset_id: str, asset_bbox: list[float]) -> dict[str, object]:
+    return {
+        "dataset": {
+            "dataset_id": dataset_id,
+            "data_type": "optical",
+            "assets": [{
+                "source_asset_id": f"asset-{dataset_id}",
+                "cog_uri": "s3://cube/source/scene.tif",
+                "checksum": "a" * 64,
+                "bbox": asset_bbox,
+                "time_start": "2026-01-01T00:00:00Z",
+            }],
+            "bands": [{"source_asset_id": f"asset-{dataset_id}", "band_code": "B01"}],
+        },
+        "task_id": "task-1",
+        "output_version": "version-1",
+        "grid_type": "isea4h",
+        "requested_grid_level": 6,
+        "cover_mode": "intersect",
+        "max_cells_per_asset": 0,
+        "time_granularity": "day",
+        "max_observations": None,
+        "ray_address": "ray-address",
+    }
+
+
+def _install_scheduler_ray(monkeypatch, ray_obj: _FakeSchedulerRay) -> None:
+    monkeypatch.setitem(sys.modules, "ray", ray_obj)
+
+    def fake_cover(*, asset_bbox, **_kwargs):
+        west = asset_bbox[0]
+        prefix = "a" if west < 2.0 else "b"
+        if west < 2.0:
+            return _scheduler_cells("a", 3, west_start=0.0)
+        return _scheduler_cells("b", 3, west_start=2.0)
+
+    monkeypatch.setattr(entity_module, "_entity_cover_cells", fake_cover)
+
+
+def test_entity_scheduler_checks_cancellation_before_planning(monkeypatch) -> None:
+    payload = _scheduler_payload("dataset", [0.0, 20.0, 2.0, 21.0])
+    ray_obj = _FakeSchedulerRay()
+    monkeypatch.setitem(sys.modules, "ray", ray_obj)
+    planning_calls: list[object] = []
+
+    def fake_cover(*, asset_bbox, **_kwargs):
+        planning_calls.append(asset_bbox)
+        return _scheduler_cells("a", 3)
+
+    monkeypatch.setattr(entity_module, "_entity_cover_cells", fake_cover)
+
+    with pytest.raises(PartitionCancelledError, match="Partition task cancelled"):
+        run_entity_dataset_jobs([payload], None, lambda: True)
+
+    assert planning_calls == []
+    assert ray_obj.submitted == []
+    assert ray_obj.cancelled == []
+
+
+def test_entity_scheduler_plans_next_group_only_after_in_flight_slot_frees(monkeypatch) -> None:
+    payloads = [
+        _scheduler_payload("first", [0.0, 20.0, 2.0, 21.0]),
+        _scheduler_payload("second", [2.0, 20.0, 4.0, 21.0]),
+    ]
+    monkeypatch.setenv("CUBE_ENTITY_RAY_PARALLELISM", "1")
+    monkeypatch.delenv("CUBE_ENTITY_MAX_IN_FLIGHT", raising=False)
+    planning_calls: list[float] = []
+    snapshot: list[int] = []
+
+    class _LazyRay(_FakeSchedulerRay):
+        def get(self, ref):
+            snapshot.append(len(planning_calls))
+            return super().get(ref)
+
+    ray_obj = _LazyRay(ready_order="forward")
+    monkeypatch.setitem(sys.modules, "ray", ray_obj)
+
+    def fake_cover(*, asset_bbox, **_kwargs):
+        planning_calls.append(asset_bbox[0])
+        if asset_bbox[0] < 2.0:
+            return _scheduler_cells("a", 3, west_start=0.0)
+        return _scheduler_cells("b", 3, west_start=2.0)
+
+    monkeypatch.setattr(entity_module, "_entity_cover_cells", fake_cover)
+
+    outcomes = run_entity_dataset_jobs(payloads, None)
+
+    assert snapshot == [1, 2]
+    assert [outcome["result"]["dataset_id"] for outcome in outcomes] == ["first", "second"]
+
+
+def test_entity_scheduler_bounds_in_flight_and_merges_out_of_order(monkeypatch) -> None:
+    payloads = [
+        _scheduler_payload("first", [0.0, 20.0, 2.0, 21.0]),
+        _scheduler_payload("second", [2.0, 20.0, 4.0, 21.0]),
+    ]
+    monkeypatch.setenv("CUBE_ENTITY_RAY_PARALLELISM", "3")
+    monkeypatch.delenv("CUBE_ENTITY_MAX_IN_FLIGHT", raising=False)
+
+    forward_ray = _FakeSchedulerRay(ready_order="forward")
+    _install_scheduler_ray(monkeypatch, forward_ray)
+    forward = run_entity_dataset_jobs(payloads, None)
+
+    reverse_ray = _FakeSchedulerRay(ready_order="reverse")
+    _install_scheduler_ray(monkeypatch, reverse_ray)
+    reverse = run_entity_dataset_jobs(payloads, None)
+
+    assert forward_ray.max_active <= 3
+    assert reverse_ray.max_active <= 3
+    assert forward_ray.max_active >= 2
+    submitted_codes = [
+        cell["space_code"]
+        for _ref, value in reverse_ray.submitted
+        for cell in value.get("entity_cover_cells") or []
+    ]
+    all_cells = _scheduler_cells("a", 3, west_start=0.0) + _scheduler_cells("b", 3, west_start=2.0)
+    assert sorted(submitted_codes) == sorted(cell["space_code"] for cell in all_cells)
+    assert len(submitted_codes) == len(set(submitted_codes))
+    assert [outcome["result"]["dataset_id"] for outcome in forward] == ["first", "second"]
+    assert [outcome["result"]["grid_cells"] for outcome in forward] == [outcome["result"]["grid_cells"] for outcome in reverse]
+    assert {row["space_code"] for row in forward[0]["result"]["grid_cells"]} == {"a:00", "a:01", "a:02"}
+    assert {row["space_code"] for row in forward[1]["result"]["grid_cells"]} == {"b:00", "b:01", "b:02"}
+
+
+def test_entity_scheduler_polls_timeout_and_cancels_incremental(monkeypatch) -> None:
+    payload = _scheduler_payload("dataset", [0.0, 20.0, 2.0, 21.0])
+    monkeypatch.setenv("CUBE_ENTITY_RAY_PARALLELISM", "2")
+    ray_obj = _FakeSchedulerRay(empty_wait=True)
+    _install_scheduler_ray(monkeypatch, ray_obj)
+
+    with pytest.raises(PartitionCancelledError, match="Partition task cancelled"):
+        run_entity_dataset_jobs([payload], None, lambda: bool(ray_obj.wait_calls))
+
+    assert ray_obj.wait_calls
+    assert ray_obj.wait_calls[0][2] is not None and ray_obj.wait_calls[0][2] > 0
+    assert ray_obj.cancelled
+    assert len(ray_obj.cancelled) == len(ray_obj.submitted)
+
+
+def test_entity_scheduler_cancels_in_flight_task_when_later_asset_planning_fails(monkeypatch) -> None:
+    payload = _scheduler_payload("dataset", [0.0, 20.0, 2.0, 21.0])
+    payload["dataset"]["assets"].append({
+        "source_asset_id": "asset-broken",
+        "cog_uri": "s3://cube/source/broken.tif",
+        "checksum": "b" * 64,
+        "time_start": "2026-01-01T00:00:00Z",
+    })
+    payload["dataset"]["bands"].append({"source_asset_id": "asset-broken", "band_code": "B02"})
+    monkeypatch.setenv("CUBE_ENTITY_RAY_PARALLELISM", "2")
+    monkeypatch.delenv("CUBE_ENTITY_MAX_IN_FLIGHT", raising=False)
+    ray_obj = _FakeSchedulerRay(ready_order="forward")
+    _install_scheduler_ray(monkeypatch, ray_obj)
+    monkeypatch.setattr(
+        entity_module,
+        "_entity_cover_cells",
+        lambda *, asset_bbox, **_kwargs: _scheduler_cells("a", 1, west_start=0.0),
+    )
+
+    outcomes = run_entity_dataset_jobs([payload], None)
+
+    assert len(outcomes) == 1 and "bbox" in outcomes[0]["error"]
+    assert len(ray_obj.submitted) == 1
+    assert len(ray_obj.cancelled) == 1
+
+
+def test_entity_scheduler_cancels_remaining_tasks_of_failed_group(monkeypatch) -> None:
+    payload = _scheduler_payload("dataset", [0.0, 20.0, 2.0, 21.0])
+    monkeypatch.setenv("CUBE_ENTITY_RAY_PARALLELISM", "2")
+    ray_obj = _FakeSchedulerRay(ready_order="reverse", fail_get=True)
+    _install_scheduler_ray(monkeypatch, ray_obj)
+
+    outcomes = run_entity_dataset_jobs([payload], None)
+
+    assert outcomes == [{"error": "worker boom"}]
+    assert len(ray_obj.submitted) == 2
+    assert len(ray_obj.cancelled) == 1
+
+
+def test_entity_scheduler_cancels_pending_refs_when_wait_raises(monkeypatch) -> None:
+    payload = _scheduler_payload("dataset", [0.0, 20.0, 2.0, 21.0])
+    payload["worker_container_limit"] = 2
+    monkeypatch.setenv("CUBE_ENTITY_RAY_PARALLELISM", "2")
+    monkeypatch.delenv("CUBE_ENTITY_MAX_IN_FLIGHT", raising=False)
+
+    class _RaisingWaitRay(_FakeSchedulerRay):
+        def wait(self, refs, *, num_returns=1, timeout=None):
+            raise RuntimeError("ray wait failed")
+
+    ray_obj = _RaisingWaitRay()
+    _install_scheduler_ray(monkeypatch, ray_obj)
+
+    with pytest.raises(RuntimeError, match="ray wait failed"):
+        run_entity_dataset_jobs([payload], None)
+
+    assert len(ray_obj.cancelled) == len(ray_obj.submitted)

@@ -68,6 +68,8 @@ def test_submit_propagates_ray_batch_runtime_options(monkeypatch) -> None:
         "CUBE_ENTITY_UPLOAD_WORKERS": "4",
         "CUBE_ENTITY_MINIO_PARALLEL_UPLOADS": "1",
         "CUBE_ENTITY_NODE_RESOURCE": "cube_partition_worker_large",
+        "CUBE_ENTITY_MAX_IN_FLIGHT": "6",
+        "CUBE_ENTITY_WAIT_TIMEOUT_SECONDS": "0.5",
         "CUBE_WEB_RAY_WORKER_RESOURCE": "cube_partition_worker",
     }.get(name, default))
     monkeypatch.setattr(module.runtime_config, "require_postgres_dsn", lambda: "dsn")
@@ -88,4 +90,6 @@ def test_submit_propagates_ray_batch_runtime_options(monkeypatch) -> None:
     assert env_vars["CUBE_ENTITY_UPLOAD_WORKERS"] == "4"
     assert env_vars["CUBE_ENTITY_MINIO_PARALLEL_UPLOADS"] == "1"
     assert env_vars["CUBE_ENTITY_NODE_RESOURCE"] == "cube_partition_worker_large"
+    assert env_vars["CUBE_ENTITY_MAX_IN_FLIGHT"] == "6"
+    assert env_vars["CUBE_ENTITY_WAIT_TIMEOUT_SECONDS"] == "0.5"
     assert env_vars["CUBE_WEB_RAY_WORKER_RESOURCE"] == "cube_partition_worker"

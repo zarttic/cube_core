@@ -118,6 +118,8 @@ class RayJobPartitionSubmitter:
             "CUBE_ENTITY_NODE_RESOURCE",
             "CUBE_ENTITY_READ_BLOCK_PIXELS",
             "CUBE_ENTITY_TILE_TMP_DIR",
+            "CUBE_ENTITY_MAX_IN_FLIGHT",
+            "CUBE_ENTITY_WAIT_TIMEOUT_SECONDS",
             "CUBE_WEB_RAY_WORKER_RESOURCE",
             # 逻辑剖分的分片/分块规划（2026-09-19 起支持预估格元动态分片）
             "CUBE_LOGICAL_SHARD_MODE",
