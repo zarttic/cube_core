@@ -10,6 +10,7 @@ from cube_split.partition_timing import TimingRecorder
 
 from cube_web.services.partition_contracts import StrictPartitionRequest
 from cube_web.services.partition_dataset_runner import NormalizedPartitionDatasetRunner
+from cube_web.services.partition_dispatch_store import DURABLE_DISPATCH_PAYLOAD_KEY
 from cube_web.services.partition_domain_store import OpenGaussPartitionDomainStore
 from cube_web.services.partition_job_store import get_partition_job_store
 from cube_web.services.partition_service import PartitionService
@@ -19,9 +20,14 @@ from cube_web.services.scene_repository import OpenGaussSceneRepository
 logger = logging.getLogger(__name__)
 
 
-def _project_task_safely(scene_repository, task_id: str, status: str, result: dict | None) -> None:
+def _project_task_safely(
+    scene_repository, task_id: str, status: str, result: dict | None, *, require_binding: bool = False,
+) -> None:
     try:
-        scene_repository.update_partition_task(task_id, status, result)
+        if require_binding:
+            scene_repository.update_partition_task(task_id, status, result, require_binding=True)
+        else:
+            scene_repository.update_partition_task(task_id, status, result)
     except Exception:
         logger.exception("Failed to project partition task %s as %s", task_id, status)
 
@@ -33,6 +39,7 @@ def _execute_task(task_id: str) -> None:
         attempt = store.get_attempt(task_id)
         if attempt is None:
             raise RuntimeError(f"Partition attempt not found: {task_id}")
+    durable = (attempt.get("payload") or {}).get(DURABLE_DISPATCH_PAYLOAD_KEY) is True
     with driver_timing.phase("task.start_attempt"):
         if not store.start_attempt(task_id):
             logger.info("driver.skipped reason=attempt_not_startable")
@@ -43,10 +50,11 @@ def _execute_task(task_id: str) -> None:
         scene_repository = OpenGaussSceneRepository(runtime_config.require_postgres_dsn())
         # Projection must not prevent the actual Ray Job from executing; terminal
         # attempt state remains the source of truth if this write is unavailable.
-        _project_task_safely(scene_repository, task_id, "running", None)
+        _project_task_safely(scene_repository, task_id, "running", None, require_binding=durable)
         payload = dict(attempt.get("payload") or {})
         payload.pop("strict_partition_request", None)
         payload.pop("dataset_partitions", None)
+        payload.pop(DURABLE_DISPATCH_PAYLOAD_KEY, None)
         request = StrictPartitionRequest.model_validate(payload)
         workflow = PartitionWorkflowService(
             PartitionService(),
@@ -69,7 +77,7 @@ def _execute_task(task_id: str) -> None:
                 store.fail_attempt(task_id, safe_error, manual_required=True, error_type="ray_job_driver_failed")
             except Exception:
                 logger.exception("Failed to persist Ray driver failure %s", task_id)
-        if scene_repository is not None:
+        if scene_repository is not None and not durable:
             _project_task_safely(scene_repository, task_id, "failed", {"error": safe_error})
         raise
     result["timings"] = {
@@ -80,7 +88,11 @@ def _execute_task(task_id: str) -> None:
         workflow.on_task_succeeded(task_id, result)
     except Exception:
         logger.exception("Failed to persist partition task success %s", task_id)
-    _project_task_safely(scene_repository, task_id, str(result.get("status") or "completed"), result)
+    # A durable dispatcher projects terminal state from the persisted attempt
+    # after remote termination, never from a raw runner result that may have lost
+    # its database commit or raced against cancellation.
+    if not durable:
+        _project_task_safely(scene_repository, task_id, str(result.get("status") or "completed"), result)
     logger.info("driver.finished status=%s", result.get("status"))
     if result.get("status") in {"failed", "partial_failure"}:
         raise RuntimeError(f"Partition attempt completed with status {result['status']}")

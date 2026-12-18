@@ -5,9 +5,11 @@ import sys
 import pytest
 
 from cube_web.jobs import partition_batch_job
+from cube_web.services.partition_dispatch_store import DURABLE_DISPATCH_PAYLOAD_KEY
 
 
-def test_partition_batch_job_uses_opengauss_domain_store(monkeypatch) -> None:
+@pytest.mark.parametrize("durable", [False, True])
+def test_partition_batch_job_uses_opengauss_domain_store(monkeypatch, durable) -> None:
     captured: dict[str, object] = {}
 
     class Store:
@@ -20,6 +22,7 @@ def test_partition_batch_job_uses_opengauss_domain_store(monkeypatch) -> None:
                     "requested_grid_level": 5,
                     "partition_method": "logical",
                     "datasets": [],
+                    **({DURABLE_DISPATCH_PAYLOAD_KEY: True} if durable else {}),
                 }
             }
 
@@ -43,7 +46,8 @@ def test_partition_batch_job_uses_opengauss_domain_store(monkeypatch) -> None:
         def __init__(self, dsn):
             captured["scene_dsn"] = dsn
 
-        def update_partition_task(self, task_id, status, result):
+        def update_partition_task(self, task_id, status, result, *, require_binding=False):
+            assert require_binding is (durable and status == "running")
             captured.setdefault("scene_updates", []).append((task_id, status, result))
 
     sentinel_domain_store = object()
@@ -52,10 +56,12 @@ def test_partition_batch_job_uses_opengauss_domain_store(monkeypatch) -> None:
     monkeypatch.setattr(partition_batch_job.runtime_config, "require_postgres_dsn", lambda: "postgresql://test")
     monkeypatch.setattr(partition_batch_job, "PartitionWorkflowService", Workflow)
     monkeypatch.setattr(partition_batch_job, "OpenGaussSceneRepository", SceneRepository)
+    def validate(payload):
+        assert DURABLE_DISPATCH_PAYLOAD_KEY not in payload
+        return type("Value", (), {"batch_id": "batch-1"})()
+
     monkeypatch.setattr(
-        partition_batch_job,
-        "StrictPartitionRequest",
-        type("Request", (), {"model_validate": staticmethod(lambda _payload: type("Value", (), {"batch_id": "batch-1"})())}),
+        partition_batch_job, "StrictPartitionRequest", type("Request", (), {"model_validate": staticmethod(validate)}),
     )
     monkeypatch.setattr(sys, "argv", ["partition_batch_job", "--task-id", "partition-task"])
 
@@ -69,16 +75,20 @@ def test_partition_batch_job_uses_opengauss_domain_store(monkeypatch) -> None:
     assert succeeded_result["timings"]["job_driver"]["scope"] == "ray_job_driver"
     assert captured["scene_updates"] == [
         ("partition-task", "running", None),
-        ("partition-task", "completed", succeeded_result),
+        *([] if durable else [("partition-task", "completed", succeeded_result)]),
     ]
 
 
-def test_partition_batch_job_marks_driver_setup_failure_failed(monkeypatch) -> None:
+@pytest.mark.parametrize("durable", [False, True])
+def test_partition_batch_job_marks_driver_setup_failure_failed(monkeypatch, durable) -> None:
     captured = {"scene_updates": []}
 
     class Store:
         def get_attempt(self, task_id):
-            return {"task_id": task_id, "payload": {"batch_id": "batch-1"}}
+            return {
+                "task_id": task_id,
+                "payload": {"batch_id": "batch-1", **({DURABLE_DISPATCH_PAYLOAD_KEY: True} if durable else {})},
+            }
 
         def start_attempt(self, _task_id):
             return True
@@ -90,7 +100,8 @@ def test_partition_batch_job_marks_driver_setup_failure_failed(monkeypatch) -> N
         def __init__(self, _dsn):
             pass
 
-        def update_partition_task(self, task_id, status, result):
+        def update_partition_task(self, task_id, status, result, *, require_binding=False):
+            assert require_binding is (durable and status == "running")
             captured["scene_updates"].append((task_id, status, result))
 
     monkeypatch.setattr(partition_batch_job, "get_partition_job_store", lambda: Store())
@@ -111,5 +122,5 @@ def test_partition_batch_job_marks_driver_setup_failure_failed(monkeypatch) -> N
     )
     assert captured["scene_updates"] == [
         ("partition-task", "running", None),
-        ("partition-task", "failed", {"error": "invalid payload"}),
+        *([] if durable else [("partition-task", "failed", {"error": "invalid payload"})]),
     ]

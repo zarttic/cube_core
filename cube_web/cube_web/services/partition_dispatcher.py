@@ -6,6 +6,7 @@ the atomic admission/scene binding gap; never point it at legacy direct jobs.
 from __future__ import annotations
 
 import logging
+from collections.abc import Callable
 from dataclasses import dataclass
 from typing import Literal, Protocol
 
@@ -54,6 +55,7 @@ class PartitionDispatcher:
         max_active: int,
         lease_seconds: int,
         recheck_seconds: int,
+        reconcile_terminal: Callable[[str, str], bool] | None = None,
     ) -> None:
         if min(max_active, lease_seconds, recheck_seconds) < 1:
             raise ValueError("max_active, lease_seconds and recheck_seconds must be positive")
@@ -63,6 +65,7 @@ class PartitionDispatcher:
         self._max_active = max_active
         self._lease_seconds = lease_seconds
         self._recheck_seconds = recheck_seconds
+        self._reconcile_terminal = reconcile_terminal
 
     def step(self) -> DispatchStep | None:
         lease = self._queue.claim(max_active=self._max_active, lease_seconds=self._lease_seconds)
@@ -78,6 +81,8 @@ class PartitionDispatcher:
         state = str((attempt or {}).get("status") or "")
         if remote is None:
             if state in _ATTEMPT_TERMINAL and not lease.submission_started and not lease.ray_job_confirmed:
+                if self._reconcile_terminal is not None and not self._reconcile_terminal(lease.task_id, "UNSUBMITTED"):
+                    return self._defer(lease, "business_reconcile_needed")
                 if self._queue.release_unsubmitted(lease):
                     return DispatchStep(lease.task_id, "unsubmitted_released")
                 return self._defer(lease, "submission_disallowed")
@@ -106,6 +111,11 @@ class PartitionDispatcher:
         if not self._queue.confirm(lease):
             return DispatchStep(lease.task_id, "lease_lost")
         if remote in _RAY_TERMINAL:
+            if self._reconcile_terminal is not None:
+                if not self._reconcile_terminal(lease.task_id, remote):
+                    return self._defer(lease, "business_reconcile_needed")
+                current = self._attempts.get_attempt(lease.task_id)
+                state = str((current or {}).get("status") or "")
             if state not in _ATTEMPT_TERMINAL:
                 # The remote job is gone, but output/attempt reconciliation is
                 # still outstanding. Keep the budget and expose an explicit gate.

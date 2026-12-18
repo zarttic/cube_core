@@ -13,6 +13,7 @@ from uuid import uuid4
 
 from cube_split import runtime_config
 from cube_split.partition_timing import TimingRecorder, partition_timing_from_workers
+from psycopg.errors import SerializationFailure
 
 from cube_web.services.http_errors import HTTPException
 from cube_web.services.partition_contracts import (
@@ -25,12 +26,14 @@ from cube_web.services.partition_contracts import (
     merge_planned_chunk_ids,
     resolve_dataset_partition,
 )
+from cube_web.services.partition_dispatch_store import DURABLE_DISPATCH_PAYLOAD_KEY, PartitionDispatchQueueFull
 from cube_web.services.partition_domain_store import get_partition_domain_store
 from cube_web.services.partition_job_store import (
     InMemoryPartitionJobStore,
     PartitionBatchAlreadyActiveError,
     PartitionBatchArchivedError,
     PartitionJobStore,
+    PostgresPartitionJobStore,
     get_partition_job_store,
     normalized_dataset_asset_id,
 )
@@ -458,6 +461,15 @@ class PartitionWorkflowService:
             results.append(_cancelled_batch_dataset(item))
         return _batch_result(batch_id, results)
 
+    def deferred_admission_enabled(self) -> bool:
+        enabled = runtime_config.bool_option(
+            runtime_config.env_text("CUBE_WEB_DURABLE_PARTITION_ADMISSION", "0"),
+            default=False,
+        )
+        if enabled and (not ray_job_executor_enabled() or not isinstance(self.store, PostgresPartitionJobStore)):
+            raise HTTPException(status_code=503, detail="Durable partition admission requires Ray Jobs and OpenGauss")
+        return enabled
+
     def submit_strict(
         self,
         data_type: str,
@@ -465,11 +477,14 @@ class PartitionWorkflowService:
         *,
         requested_by: str = "operator",
         resubmit: bool = False,
+        bind_dispatch_attempt: Callable[[Any, str], None] | None = None,
     ) -> PartitionTask:
         """Queue a normalized request whose worker commits to the domain store."""
         if {dataset.data_type for dataset in request.datasets} != {data_type}:
             raise HTTPException(status_code=422, detail="path data_type must match every dataset data_type")
-        return self._submit_normalized(data_type, request, requested_by=requested_by, resubmit=resubmit)
+        return self._submit_normalized(
+            data_type, request, requested_by=requested_by, resubmit=resubmit, bind_dispatch_attempt=bind_dispatch_attempt
+        )
 
     def submit_mixed(
         self,
@@ -477,11 +492,14 @@ class PartitionWorkflowService:
         *,
         requested_by: str = "operator",
         resubmit: bool = False,
+        bind_dispatch_attempt: Callable[[Any, str], None] | None = None,
     ) -> PartitionTask:
         """Queue a normalized batch whose datasets may have different types."""
         if len({dataset.data_type for dataset in request.datasets}) < 2:
             raise HTTPException(status_code=422, detail="mixed partition batches require at least two dataset data types")
-        return self._submit_normalized("mixed", request, requested_by=requested_by, resubmit=resubmit)
+        return self._submit_normalized(
+            "mixed", request, requested_by=requested_by, resubmit=resubmit, bind_dispatch_attempt=bind_dispatch_attempt
+        )
 
     def _submit_normalized(
         self,
@@ -495,17 +513,34 @@ class PartitionWorkflowService:
         failure_reason: str | None = None,
         retry_band_unit_ids: dict[str, set[str]] | None = None,
         resubmit: bool = False,
+        bind_dispatch_attempt: Callable[[Any, str], None] | None = None,
     ) -> PartitionTask:
         """Persist and queue a strict request under its batch-level data type."""
         if self.dataset_runner is None:
             raise RuntimeError("strict partition dataset runner is required")
         group_datasets(request)
+        durable = self.deferred_admission_enabled()
+        if durable != (bind_dispatch_attempt is not None) or (durable and (resubmit or operation != "auto_run")):
+            raise HTTPException(status_code=409, detail="Durable dispatch currently supports initial scene-bound runs only")
+        if durable:
+            try:
+                dispatch_limit = int(runtime_config.env_text("CUBE_WEB_DISPATCH_ADMISSION_LIMIT", "50") or "50")
+                if not 1 <= dispatch_limit <= 10000:
+                    raise ValueError("outside supported range")
+            except ValueError as exc:
+                raise HTTPException(status_code=503, detail="Invalid durable dispatch admission limit") from exc
 
         with self._lock_for_batch(request.batch_id):
             full_payload = request.model_dump(mode="json")
             full_payload["strict_partition_request"] = True
             full_payload["dataset_partitions"] = _dataset_partitions(request)
+            if durable:
+                full_payload[DURABLE_DISPATCH_PAYLOAD_KEY] = True
             batch = self.store.get_batch(request.batch_id)
+            if durable and batch is not None and not _has_durable_payload(batch.get("normalized_payload")):
+                # The request's SceneRun is freshly claimed and unbound. A
+                # pre-existing legacy scheduler batch with that ID is not its task.
+                raise HTTPException(status_code=409, detail="Partition run ID conflicts with an existing legacy batch")
             if batch is not None and str(batch.get("data_type") or "") != data_type:
                 raise HTTPException(status_code=422, detail=f"Partition batch {request.batch_id} is not a {data_type} batch")
             if batch is None:
@@ -517,9 +552,12 @@ class PartitionWorkflowService:
                     max_auto_retries=0,
                 )
             else:
-                active_task = self._active_task_for_batch(batch)
-                if active_task is not None:
-                    return active_task
+                if durable and str(batch.get("status") or "") in ACTIVE_BATCH_RUN_STATUSES:
+                    raise HTTPException(status_code=409, detail="Partition run ID already has an unbound active attempt")
+                if not durable:
+                    active_task = self._active_task_for_batch(batch)
+                    if active_task is not None:
+                        return active_task
                 if str(batch.get("source_system") or "") == "runtime":
                     batch = self.store.ensure_runtime_batch(
                         batch_id=request.batch_id,
@@ -529,9 +567,12 @@ class PartitionWorkflowService:
                         max_auto_retries=0,
                     )
 
-            active_task = self._active_task_for_batch(batch)
-            if active_task is not None:
-                return active_task
+            if durable and str(batch.get("status") or "") in ACTIVE_BATCH_RUN_STATUSES:
+                raise HTTPException(status_code=409, detail="Partition run ID already has an unbound active attempt")
+            if not durable:
+                active_task = self._active_task_for_batch(batch)
+                if active_task is not None:
+                    return active_task
             # Explicitly selected retry units may replace an already completed
             # output version after quality validation fails.
             if retry_band_unit_ids:
@@ -568,7 +609,13 @@ class PartitionWorkflowService:
                 return bool(result)
 
             try:
-                self.store.create_attempt(
+                dispatch_options: dict[str, Any] = {}
+                if durable:
+                    dispatch_options = {
+                        "dispatch_admission_limit": dispatch_limit,
+                        "bind_dispatch_attempt": bind_dispatch_attempt,
+                    }
+                attempt = self.store.create_attempt(
                     task_id=task_id,
                     batch_id=request.batch_id,
                     operation=operation,
@@ -577,12 +624,30 @@ class PartitionWorkflowService:
                     source_task_id=source_task_id,
                     retry_strategy=retry_strategy,
                     failure_reason=failure_reason,
+                    **dispatch_options,
                 )
+            except (PartitionDispatchQueueFull, SerializationFailure) as exc:
+                if not durable:
+                    raise
+                raise HTTPException(
+                    status_code=429,
+                    detail={
+                        "code": "partition_admission_retry",
+                        "message": "剖分队列暂时无法受理，请使用同一请求标识稍后重试",
+                    },
+                    headers={"Retry-After": "5"},
+                ) from exc
             except (PartitionBatchAlreadyActiveError, PartitionBatchArchivedError) as exc:
+                if durable:
+                    raise HTTPException(status_code=409, detail=str(exc)) from exc
                 active_task = self._active_task_for_batch(self.get_batch(request.batch_id))
                 if active_task is not None:
                     return active_task
                 raise HTTPException(status_code=409, detail=str(exc)) from exc
+            if durable:
+                # The attempt, scene binding and queue intent are already committed
+                # together. Do not submit Ray, start a local worker or rewrite status.
+                return _task_from_attempt(attempt, batch)
             self.store.mark_batch_queued(request.batch_id, task_id, operation=operation)
         # The Ray Dashboard round-trip happens outside the batch lock: the
         # attempt row already guards this batch against duplicate submissions,
@@ -684,6 +749,8 @@ class PartitionWorkflowService:
         attempt = self.store.get_attempt(task_id)
         if attempt is None:
             raise HTTPException(status_code=404, detail=f"Managed partition task not found: {task_id}")
+        if self.deferred_admission_enabled() or _is_durable_attempt(attempt):
+            raise HTTPException(status_code=409, detail="Retry is not yet enabled for durable partition admission")
         task = self.get_task(task_id)
         quality_retry = bool(retry_band_unit_ids)
         retryable_statuses = {"failed", "cancelled", "manual_required"}
@@ -786,7 +853,28 @@ class PartitionWorkflowService:
             refreshed_datasets.append(dataset.model_copy(update={"assets": tuple(refreshed_assets)}))
         return request.model_copy(update={"datasets": tuple(refreshed_datasets)})
 
+    def _cancel_deferred_task(self, task_id: str) -> dict[str, Any] | None:
+        store = self.store
+        attempt = store.get_attempt(task_id)
+        if not _is_durable_attempt(attempt):
+            return None
+        if not isinstance(store, PostgresPartitionJobStore):
+            raise RuntimeError("Durable dispatch cancellation requires OpenGauss storage")
+        project_cancel = getattr(self.scene_repository, "project_unclaimed_cancellation", None)
+        cancelled = store.request_deferred_cancel(task_id, project_cancel=project_cancel)
+        if cancelled is None:
+            raise HTTPException(status_code=404, detail=f"Partition task not found: {task_id}")
+        if cancelled.get("status") == "cancelled":
+            self._reconcile_attempt_outputs(task_id, cancelled)
+            # Preclaim cancellations are projected in their transaction. Any
+            # still-held reservation will be projected by the strict dispatcher,
+            # not by legacy listeners that can fall back to a batch ID.
+        return cancelled
+
     def cancel_task(self, task_id: str) -> dict[str, Any]:
+        deferred = self._cancel_deferred_task(task_id)
+        if deferred is not None:
+            return deferred
         attempt = self.store.request_cancel(task_id)
         ray_job_id = str((attempt or {}).get("ray_job_id") or "")
         if ray_job_id and ray_job_executor_enabled():
@@ -838,6 +926,9 @@ class PartitionWorkflowService:
         same cancellation marker and are prevented from committing a result;
         their Python thread exits at its next cancellation checkpoint.
         """
+        deferred = self._cancel_deferred_task(task_id)
+        if deferred is not None:
+            return deferred
         attempt = self.store.request_cancel(task_id)
         ray_job_id = str((attempt or {}).get("ray_job_id") or "")
         if ray_job_id and ray_job_executor_enabled():
@@ -935,7 +1026,8 @@ class PartitionWorkflowService:
         attempt = self.store.get_attempt(task_id)
         if attempt is not None:
             self.store.start_attempt(task_id)
-        self._notify_task_event(task_id, "running")
+        if not _is_durable_attempt(attempt):
+            self._notify_task_event(task_id, "running")
 
     def on_task_succeeded(self, task_id: str, result: dict[str, Any]) -> None:
         attempt = self.store.get_attempt(task_id)
@@ -964,7 +1056,8 @@ class PartitionWorkflowService:
             else:
                 self.store.succeed_attempt(task_id, result)
         projected_status = "cancelled" if result_status == "cancelled" else ("failed" if result_status in {"failed", "partial_failure"} else result_status)
-        self._notify_task_event(task_id, projected_status, result)
+        if not _is_durable_attempt(attempt):
+            self._notify_task_event(task_id, projected_status, result)
 
     def on_task_failed(self, task_id: str, error: str) -> None:
         error = _safe_dataset_error(error)
@@ -975,12 +1068,14 @@ class PartitionWorkflowService:
         if "cancel" in error.lower():
             cancelled = self.store.mark_cancelled(task_id)
             self._reconcile_attempt_outputs(task_id, cancelled or attempt)
-            self._notify_task_event(task_id, "cancelled", {"error": error})
+            if not _is_durable_attempt(attempt):
+                self._notify_task_event(task_id, "cancelled", {"error": error})
             return
         error_type = classify_partition_error(error)
         self.store.fail_attempt(task_id, error, manual_required=True, error_type=error_type)
         self._reconcile_attempt_outputs(task_id, self.store.get_attempt(task_id) or attempt)
-        self._notify_task_event(task_id, "failed", {"error": error})
+        if not _is_durable_attempt(attempt):
+            self._notify_task_event(task_id, "failed", {"error": error})
 
     def _active_task_for_batch(self, batch: dict[str, Any]) -> PartitionTask | None:
         if str(batch.get("status") or "") not in ACTIVE_BATCH_RUN_STATUSES:
@@ -1000,6 +1095,9 @@ class PartitionWorkflowService:
     def _refresh_active_attempt(self, task_id: str, attempt: dict[str, Any] | None = None) -> dict[str, Any] | None:
         attempt = attempt or self.store.get_attempt(task_id)
         if attempt is None or str(attempt.get("status") or "") not in ACTIVE_TASK_STATUSES:
+            return attempt
+        if _is_durable_attempt(attempt):
+            # No ray_job_id is normal while waiting for a separate dispatcher.
             return attempt
         self._reconcile_local_attempt(task_id)
         return self.store.get_attempt(task_id) or attempt
@@ -1047,6 +1145,59 @@ class PartitionWorkflowService:
             return
         if current.status == "completed" and isinstance(current.result, dict):
             self.store.succeed_attempt(task_id, current.result)
+
+    def reconcile_deferred_terminal(self, task_id: str, ray_status: str) -> bool:
+        """Recover business results after remote terminal or proven no submission."""
+        if ray_status not in {"SUCCEEDED", "FAILED", "STOPPED", "UNSUBMITTED"}:
+            raise ValueError("terminal Ray Job status is required")
+        attempt = self.store.get_attempt(task_id)
+        if attempt is None or not _is_durable_attempt(attempt):
+            return False
+        status = str(attempt["status"])
+        if ray_status == "UNSUBMITTED" and status in ACTIVE_TASK_STATUSES:
+            return False
+        if status in ACTIVE_TASK_STATUSES:
+            if status == "cancel_requested" or ray_status == "STOPPED":
+                self.store.mark_cancelled(task_id)
+            else:
+                # Unlike mark_result_manual_required, fail_attempt won't
+                # overwrite a result the driver has already committed.
+                self.store.fail_attempt(
+                    task_id,
+                    "Ray job exited without finalizing the partition attempt",
+                    manual_required=True,
+                    error_type="ray_job_failed" if ray_status == "FAILED" else "ray_job_incomplete",
+                )
+            attempt = self.store.get_attempt(task_id)
+        state = str((attempt or {}).get("status") or "")
+        if state not in {"succeeded", "failed", "manual_required", "cancelled"}:
+            return False
+        result = (attempt or {}).get("runner_result")
+        result = result if isinstance(result, dict) else None
+        result_state = str((result or {}).get("status") or "")
+        if state == "succeeded" and result_state in {"failed", "partial_failure"}:
+            # The driver records partial results before demoting the attempt.
+            # Recover if it exited between those two transactions.
+            self.store.mark_result_manual_required(
+                task_id, "Partition runner reported an incomplete outcome", error_type="ray_job_incomplete"
+            )
+            attempt = self.store.get_attempt(task_id)
+            state = str((attempt or {}).get("status") or "")
+            if state != "manual_required":
+                return False
+        if not self._reconcile_attempt_outputs(task_id, attempt):
+            return False
+        if state == "cancelled" or (state != "succeeded" and result_state not in {"failed", "partial_failure"}):
+            result = None
+        projected = {"succeeded": "completed", "cancelled": "cancelled"}.get(state, "failed")
+        projector = getattr(self.scene_repository, "project_deferred_terminal", None)
+        if not callable(projector):
+            return False  # No durable binding/terminal projection proof.
+        try:
+            return bool(projector(task_id, projected, result))
+        except Exception:
+            logger.exception("Deferred partition projection failed for task %s", task_id)
+            return False
 
     def _reconcile_ray_job_attempt(self, task_id: str, ray_job_id: str) -> None:
         try:
@@ -1578,6 +1729,14 @@ def _attach_partition_timing(result: PartitionDatasetResult) -> PartitionDataset
     if timing is None:
         return result
     return result.model_copy(update={"timings": {**result.timings, "partition": timing}})
+
+
+def _has_durable_payload(payload: Any) -> bool:
+    return isinstance(payload, dict) and payload.get(DURABLE_DISPATCH_PAYLOAD_KEY) is True
+
+
+def _is_durable_attempt(attempt: dict[str, Any] | None) -> bool:
+    return _has_durable_payload((attempt or {}).get("payload"))
 
 
 def _safe_dataset_error(exc: Exception | str) -> str:

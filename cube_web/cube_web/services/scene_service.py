@@ -23,7 +23,11 @@ from cube_web.services.scene_contracts import (
     ScenePartitionRunRequest,
     reload_selection_band_unit_ids,
 )
-from cube_web.services.scene_repository import PartitionRunInProgressError
+from cube_web.services.scene_repository import (
+    PartitionRunClaimLost,
+    PartitionRunDurableMergeUnavailable,
+    PartitionRunInProgressError,
+)
 
 logger = logging.getLogger(__name__)
 
@@ -62,7 +66,9 @@ class SceneRepository(Protocol):
 
     def materialize_partition_datasets(self, request: ScenePartitionRunRequest) -> tuple[DatasetInput, ...]: ...
 
-    def create_partition_run(self, request: ScenePartitionRunRequest, *, requested_by: str = "system") -> dict[str, Any]: ...
+    def create_partition_run(
+        self, request: ScenePartitionRunRequest, *, requested_by: str = "system", dispatch_initial_only: bool = False,
+    ) -> dict[str, Any]: ...
 
     def bind_partition_task(self, partition_run_id: str, task_id: str) -> None: ...
 
@@ -74,7 +80,9 @@ class SceneRepository(Protocol):
         band_unit_ids: tuple[str, ...] | None = None,
     ) -> str | None: ...
 
-    def fail_partition_run(self, partition_run_id: str, error_message: str) -> None: ...
+    def fail_partition_run(
+        self, partition_run_id: str, error_message: str, *, expected_claim_token: str | None = None,
+    ) -> None: ...
 
     def update_partition_task(self, task_id: str, status: str, result: dict[str, Any] | None = None) -> str | None: ...
 
@@ -365,8 +373,20 @@ class SceneDomainService:
         }
 
     def submit_partition_run(self, request: ScenePartitionRunRequest, *, requested_by: str = "system") -> dict[str, Any]:
+        enable_deferred = getattr(self.workflow, "deferred_admission_enabled", None)
+        durable = bool(callable(enable_deferred) and enable_deferred())
+        bind_in_transaction = getattr(self.repository, "bind_initial_partition_task_in_transaction", None)
+        if durable and not callable(bind_in_transaction):
+            raise HTTPException(status_code=503, detail="Transactional scene binding is not configured")
         try:
-            run = self.repository.create_partition_run(request, requested_by=requested_by)
+            if durable:
+                run = self.repository.create_partition_run(
+                    request, requested_by=requested_by, dispatch_initial_only=True,
+                )
+            else:
+                run = self.repository.create_partition_run(request, requested_by=requested_by)
+        except PartitionRunDurableMergeUnavailable as exc:
+            raise HTTPException(status_code=409, detail=str(exc)) from exc
         except PartitionRunInProgressError as exc:
             raise HTTPException(
                 status_code=409,
@@ -398,6 +418,12 @@ class SceneDomainService:
             )
         partition_run_id = str(run.get("partition_run_id") or request.partition_run_id)
         merged = bool(run.get("merged"))
+        attrs = run.get("attributes") or {}
+        claim_token = attrs.get("claim_token") if durable else None
+        if not durable and attrs.get("durable_admission") is True:
+            raise HTTPException(status_code=409, detail="This provisional request requires durable partition admission")
+        if durable and (not isinstance(claim_token, str) or not claim_token):
+            raise HTTPException(status_code=409, detail="Partition run has no valid binding claim")
         try:
             # A merged submission must execute under the record's own id: otherwise
             # the attempts land in a throwaway batch keyed by the client's new run id
@@ -410,29 +436,46 @@ class SceneDomainService:
             datasets = self.repository.materialize_partition_datasets(execution_request)
             strict_request = build_partition_execution_request(execution_request, datasets)
             data_types = {dataset.data_type for dataset in datasets}
-            resubmit_kwargs = {"resubmit": True} if merged else {}
+            submission_kwargs: dict[str, Any] = {"resubmit": True} if merged else {}
+            if durable:
+                def bind(cursor: Any, task_id: str) -> None:
+                    bind_in_transaction(cursor, partition_run_id, task_id, expected_claim_token=claim_token)
+
+                submission_kwargs["bind_dispatch_attempt"] = bind
+                submission_kwargs["requested_by"] = requested_by
             if len(data_types) > 1:
-                task = self.workflow.submit_mixed(strict_request, **resubmit_kwargs)
+                task = self.workflow.submit_mixed(strict_request, **submission_kwargs)
             else:
-                task = self.workflow.submit_strict(next(iter(data_types)), strict_request, **resubmit_kwargs)
-            self.repository.bind_partition_task(partition_run_id, task.task_id)
+                task = self.workflow.submit_strict(next(iter(data_types)), strict_request, **submission_kwargs)
+            if not durable:
+                self.repository.bind_partition_task(partition_run_id, task.task_id)
         except Exception as exc:
             safe_error = _safe_dataset_error(exc)
             try:
-                self.repository.fail_partition_run(partition_run_id, safe_error)
+                if durable:
+                    self.repository.fail_partition_run(
+                        partition_run_id, safe_error, expected_claim_token=claim_token,
+                    )
+                else:
+                    self.repository.fail_partition_run(partition_run_id, safe_error)
             except Exception:
                 logger.exception("Failed to persist partition run failure %s", partition_run_id)
+            if isinstance(exc, PartitionRunClaimLost):
+                raise HTTPException(status_code=409, detail=str(exc)) from exc
             raise
-        try:
-            current = self.workflow.get_task(task.task_id).to_dict()
-        except Exception:
-            current = None
-        if current is not None and str(current.get("status") or "") != "queued":
-            self.repository.update_partition_task(
-                task.task_id,
-                str(current.get("status") or "queued"),
-                current.get("result") if isinstance(current.get("result"), dict) else None,
-            )
+        if not durable:
+            # Legacy Ray Jobs can start before binding. Durable tasks are already
+            # bound and their only terminal projector is the dispatcher.
+            try:
+                current = self.workflow.get_task(task.task_id).to_dict()
+            except Exception:
+                current = None
+            if current is not None and str(current.get("status") or "") != "queued":
+                self.repository.update_partition_task(
+                    task.task_id,
+                    str(current.get("status") or "queued"),
+                    current.get("result") if isinstance(current.get("result"), dict) else None,
+                )
         task_value = task.to_dict()
         return {
             "partition_run_id": partition_run_id,

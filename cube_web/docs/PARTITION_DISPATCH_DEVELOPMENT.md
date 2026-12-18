@@ -49,3 +49,37 @@ Web 接入前需把 attempt 受理与场景记录绑定纳入可靠事务/接管
 检查 Jobs API 响应解析。预期提交回执丢失和重复 ID 不生成第二个执行身份，取消不提前释放
 预算，失去代次后不能写入回执。验证完成后停止临时数据库即可；没有 Web 开关或持久集群改动
 需要回退。实际 openGauss 的 SQL 兼容性、Ray Jobs 回执异常、场景绑定及生产容量都不由该测试证明。
+
+## 隔离 Web 原型：首次受理与任务恢复
+
+默认关闭，原有 Web 直接提交 Ray Job 的行为不变。当前只为隔离验收提供
+`CUBE_WEB_DURABLE_PARTITION_ADMISSION=1`，并要求同一隔离数据库的 Ray Jobs 执行模式
+（`CUBE_WEB_PARTITION_EXECUTOR=ray_job`）。`CUBE_WEB_DISPATCH_ADMISSION_LIMIT` 默认 50，
+计算未结算请求，不等同于 Driver 活跃名额。**不要仅靠打开此开关接生产流量。** 隔离环境使用明确启动的
+[独立调度进程](PARTITION_DISPATCH_LOCAL_PROCESS.md)。自动化测试注入假的 Ray 及可控 dispatcher 步进。
+
+- 首次受理的 SceneRun 绑定、attempt 和调度意图同事务提交。Web 停在提交前时旧 claim
+  过期可接手；旧进程不能覆盖新 claim。提交后重试原请求标识返回同一任务。过载返回
+  HTTP 429 与 Retry-After，原标识可重试，不重复保存 attempt。
+- Web 重启、无 Ray Job ID 时仍能看到已受理任务。排队未领取可取消且无远端作业；
+  提交不明确时保留取消请求和队列预算，直到对账确认 Ray 作业终态。
+- 当前隔离模式拒绝走旧的同目标合并重跑和手工/质检重试，也不释放未对账的存储；
+  尚需补上这些业务联动、共享资源预算及真实 OpenGauss/KubeRay 故障门禁。
+
+```bash
+CUBE_TEST_DISPATCH_DATABASE_DSN='<isolated test database DSN>' \
+  PYTHONPATH=cube_encoder:cube_split:cube_web \
+  python3.11 -m pytest -q cube_web/tests/test_deferred_scene_admission.py \
+    cube_web/tests/test_partition_dispatch_store.py
+```
+
+预计首次 API 受理走 HTTP 202；重启后同一任务仍 queued；单次模拟执行只有一份成果；
+429 重试、事务绑定失败、排队取消和不明提交取消均有回归。测试退出后关掉本地 Web 客户端
+和临时数据库即可。若在后续真实隔离部署中回退，先停新开请求并排空/对账，再关开关；不要
+借关开关或删除行直接跳过已受理任务或不明的 Ray 作业。
+
+隔离环境也不能混用新旧 Web 剖分提交器：启用原型前先确认旧入口已停止接新任务，旧任务已
+排空。首次请求 ID 撞到旧批次时返回 409，不回送或接管旧任务。尚未绑定且没有持久化 attempt
+的失败请求标记可以由同一目标的新 ID 安全替换；旧 ID 会被拒绝，不能再抢占目标。
+已经产生 attempt 的正常同目标重跑仍需后续专门接入。Ray Driver 只投影运行中状态；最终状态
+用已持久化的 attempt 对账，投影不一致或写入失败时不会提前释放名额。

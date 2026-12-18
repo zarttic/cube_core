@@ -8,9 +8,8 @@ from hashlib import sha256
 from typing import Any, Iterator
 from uuid import uuid4
 
-from psycopg.errors import UniqueViolation
-
 from cube_split.partition_timing import finish_partition_timing, partition_timing_from_workers
+from psycopg.errors import UniqueViolation
 
 from cube_web.services import dataset_identity
 from cube_web.services.partition_contracts import BandInput, DatasetInput, SourceAssetInput
@@ -26,6 +25,14 @@ from cube_web.services.scene_contracts import (
 logger = logging.getLogger(__name__)
 
 _TERMINAL_PARTITION_RUN_STATUSES = frozenset({"completed", "partial_failure", "failed", "cancelled"})
+
+
+class PartitionRunDurableMergeUnavailable(RuntimeError):
+    """Repeat execution has not been enabled in durable dispatch mode."""
+
+
+class PartitionRunClaimLost(RuntimeError):
+    """A stale Web request must not bind or overwrite someone else's run."""
 
 
 class PartitionRunInProgressError(RuntimeError):
@@ -1479,6 +1486,7 @@ class OpenGaussSceneRepository:
         request: ScenePartitionRunRequest,
         *,
         requested_by: str = "system",
+        dispatch_initial_only: bool = False,
     ) -> dict[str, Any]:
         """Create a partition record or append an attempt to its open record.
 
@@ -1502,6 +1510,7 @@ class OpenGaussSceneRepository:
                 fingerprint=fingerprint,
                 claim=claim,
                 requested_by=requested_by,
+                dispatch_initial_only=dispatch_initial_only,
             )
 
         try:
@@ -1521,6 +1530,7 @@ class OpenGaussSceneRepository:
         fingerprint: str,
         claim: dict[str, str],
         requested_by: str,
+        dispatch_initial_only: bool = False,
     ) -> dict[str, Any]:
         run_id = request.partition_run_id
         merged = False
@@ -1532,6 +1542,11 @@ class OpenGaussSceneRepository:
                     attributes = _json_object(existing.get("attributes"))
                     if attributes.get("request_fingerprint") != fingerprint:
                         raise ValueError(f"partition_run_id belongs to a different request: {run_id}")
+                    if (
+                        attributes.get("durable_admission") is True and not attributes.get("task_id")
+                        and existing.get("merge_state") == "closed"
+                    ):
+                        raise PartitionRunDurableMergeUnavailable("This unbound request ID was superseded; use the current request ID")
                     created = attributes.get("claim_token") == claim["claim_token"]
                     if not created:
                         cursor.execute(
@@ -1540,6 +1555,7 @@ class OpenGaussSceneRepository:
                             SET status = 'pending', error_message = NULL,
                                 completed_at = NULL, attributes = attributes || %s::jsonb
                             WHERE partition_run_id = %s AND (attributes ->> 'task_id') IS NULL
+                              AND (merge_state = 'open' OR attributes ->> 'durable_admission' IS DISTINCT FROM 'true')
                               AND (
                                 status = 'failed'
                                 OR (
@@ -1580,6 +1596,31 @@ class OpenGaussSceneRepository:
                         elif str(open_run["status"]) not in _TERMINAL_PARTITION_RUN_STATUSES:
                             connection.commit()
                             raise PartitionRunInProgressError(open_run_id, str(open_run["status"]))
+                    if dispatch_initial_only and open_run is not None:
+                        prior = _json_object(open_run.get("attributes"))
+                        if (
+                            open_run.get("status") == "failed" and prior.get("durable_admission") is True
+                            and not prior.get("task_id")
+                        ):
+                            cursor.execute(
+                                """
+                                SELECT 1 FROM partition_job_attempts WHERE batch_id = %s
+                                  AND payload ->> '_durable_dispatch' = 'true' LIMIT 1
+                                """,
+                                (open_run_id,),
+                            )
+                            if cursor.fetchone() is None:
+                                # The open target's row is locked. Retire only
+                                # the failed stub; its late binding is fenced.
+                                cursor.execute(
+                                    "UPDATE partition_runs SET merge_state='closed' WHERE partition_run_id=%s",
+                                    (open_run_id,),
+                                )
+                                open_run = None
+                        if open_run is not None:
+                            raise PartitionRunDurableMergeUnavailable(
+                                "A repeat submission for this target is not enabled in durable dispatch mode"
+                            )
                     if open_run is not None:
                         merged = True
                         run_id = str(open_run["partition_run_id"])
@@ -1619,7 +1660,10 @@ class OpenGaussSceneRepository:
                             (
                                 run_id,
                                 json.dumps(list(request.source_batch_ids)),
-                                json.dumps({"contract": "scene-domain-v1", "request_fingerprint": fingerprint, **claim}),
+                                json.dumps({
+                                    "contract": "scene-domain-v1", "request_fingerprint": fingerprint,
+                                    **({"durable_admission": True} if dispatch_initial_only else {}), **claim,
+                                }),
                                 merge_key,
                             ),
                         )
@@ -1897,39 +1941,95 @@ class OpenGaussSceneRepository:
     def bind_partition_task(self, partition_run_id: str, task_id: str) -> None:
         with self._connection() as connection:
             with connection.cursor() as cursor:
-                cursor.execute(
-                    """
-                    UPDATE partition_runs
-                    SET status = CASE WHEN status = 'pending' THEN 'queued' ELSE status END,
-                        attributes = (attributes - 'claim_token') || %s::jsonb
-                    WHERE partition_run_id = %s
-                    """,
-                    (json.dumps({"task_id": task_id}), partition_run_id),
-                )
-                cursor.execute(
-                    """
-                    UPDATE partition_run_scenes SET status = 'queued', updated_at = now()
-                    WHERE partition_run_id = %s AND status = 'pending'
-                    """,
-                    (partition_run_id,),
-                )
-                cursor.execute(
-                    "UPDATE partition_data_unit_grid_status SET partition_status='queued',error_message=NULL,updated_at=now() "
-                    "WHERE partition_run_id=%s AND partition_status='pending'",
-                    (partition_run_id,),
-                )
-                cursor.execute(
-                    """
-                    UPDATE partition_run_submissions
-                    SET task_ids = CASE WHEN task_ids ? %s THEN task_ids ELSE task_ids || %s::jsonb END,
-                        status='queued', error_message=NULL,
-                        started_at=COALESCE(started_at, now()), finished_at=NULL, updated_at=now()
-                    WHERE partition_run_id=%s
-                      AND attempt_no=(SELECT max(attempt_no) FROM partition_run_submissions WHERE partition_run_id=%s)
-                    """,
-                    (task_id, json.dumps([task_id]), partition_run_id, partition_run_id),
-                )
+                self.bind_initial_partition_task_in_transaction(cursor, partition_run_id, task_id)
             connection.commit()
+
+    def bind_initial_partition_task_in_transaction(
+        self, cursor: Any, partition_run_id: str, task_id: str, *, expected_claim_token: str | None = None,
+    ) -> None:
+        """Bind the scene projection before durable dispatch can see the attempt."""
+        where = "partition_run_id = %s"
+        args: tuple[Any, ...] = (json.dumps({"task_id": task_id}), partition_run_id)
+        if expected_claim_token is not None:
+            where += (
+                " AND status = 'pending' AND merge_state = 'open' AND attributes ->> 'claim_token' = %s"
+                " AND NULLIF(attributes ->> 'claim_expires_at', '')::timestamptz > clock_timestamp()"
+            )
+            args = (*args, expected_claim_token)
+        cursor.execute(
+            f"""
+            UPDATE partition_runs
+            SET status = CASE WHEN status = 'pending' THEN 'queued' ELSE status END,
+                attributes = (attributes - 'claim_token') || %s::jsonb
+            WHERE {where}
+            """,
+            args,
+        )
+        if expected_claim_token is not None and cursor.rowcount != 1:
+            raise PartitionRunClaimLost("Partition run claim expired or was replaced before binding")
+
+        cursor.execute(
+            """
+            UPDATE partition_run_scenes SET status = 'queued', updated_at = now()
+            WHERE partition_run_id = %s AND status = 'pending'
+            """,
+            (partition_run_id,),
+        )
+        cursor.execute(
+            "UPDATE partition_data_unit_grid_status SET partition_status='queued',error_message=NULL,updated_at=now() "
+            "WHERE partition_run_id=%s AND partition_status='pending'",
+            (partition_run_id,),
+        )
+        cursor.execute(
+            """
+            UPDATE partition_run_submissions
+            SET task_ids = CASE WHEN task_ids ? %s THEN task_ids ELSE task_ids || %s::jsonb END,
+                status='queued', error_message=NULL,
+                started_at=COALESCE(started_at, now()), finished_at=NULL, updated_at=now()
+            WHERE partition_run_id=%s
+              AND attempt_no=(SELECT max(attempt_no) FROM partition_run_submissions WHERE partition_run_id=%s)
+            """,
+            (task_id, json.dumps([task_id]), partition_run_id, partition_run_id),
+        )
+    def project_unclaimed_cancellation(
+        self, cursor: Any, task_id: str, partition_run_id: str,
+    ) -> bool:
+        """Project an initial cancellation in the transaction that frees the queue slot."""
+        cursor.execute(
+            """
+            UPDATE partition_runs SET status = 'cancelled', completed_at = now()
+            WHERE partition_run_id = %s AND attributes ->> 'task_id' = %s
+              AND status IN ('pending','queued')
+            """,
+            (partition_run_id, task_id),
+        )
+        if cursor.rowcount != 1:
+            return False
+        cursor.execute(
+            """
+            UPDATE partition_run_submissions SET status = 'cancelled',
+              finished_at = COALESCE(finished_at, now()), updated_at = now()
+            WHERE partition_run_id = %s AND task_ids ? %s
+            """,
+            (partition_run_id, task_id),
+        )
+        if cursor.rowcount != 1:
+            raise PartitionRunClaimLost("Partition submission disappeared before cancellation projection")
+        cursor.execute(
+            """
+            UPDATE partition_run_scenes SET status = 'cancelled', updated_at = now()
+            WHERE partition_run_id = %s AND status IN ('pending','queued')
+            """,
+            (partition_run_id,),
+        )
+        cursor.execute(
+            """
+            UPDATE partition_data_unit_grid_status SET partition_status = 'cancelled', updated_at = now()
+            WHERE partition_run_id = %s AND partition_status IN ('pending','queued')
+            """,
+            (partition_run_id,),
+        )
+        return True
 
     def rebind_partition_task(
         self,
@@ -2007,17 +2107,24 @@ class OpenGaussSceneRepository:
             connection.commit()
         return partition_run_id
 
-    def fail_partition_run(self, partition_run_id: str, error_message: str) -> None:
+    def fail_partition_run(
+        self, partition_run_id: str, error_message: str, *, expected_claim_token: str | None = None,
+    ) -> None:
         with self._connection() as connection:
             with connection.cursor() as cursor:
+                claim_filter = "" if expected_claim_token is None else " AND attributes ->> 'claim_token' = %s"
+                claim_params = () if expected_claim_token is None else (expected_claim_token,)
                 cursor.execute(
-                    """
+                    f"""
                     UPDATE partition_runs SET status = 'failed', error_message = %s,
                       attributes = attributes - 'claim_token', completed_at = now()
-                    WHERE partition_run_id = %s AND status IN ('pending','queued')
+                    WHERE partition_run_id = %s AND status IN ('pending','queued'){claim_filter}
                     """,
-                    (error_message, partition_run_id),
+                    (error_message, partition_run_id, *claim_params),
                 )
+                if expected_claim_token is not None and cursor.rowcount != 1:
+                    connection.commit()
+                    return
                 cursor.execute(
                     "UPDATE partition_data_unit_grid_status SET partition_status='failed',error_message=%s,"
                     "attempt_no=attempt_no+1,updated_at=now() WHERE partition_run_id=%s "
@@ -2043,28 +2150,37 @@ class OpenGaussSceneRepository:
                 )
             connection.commit()
 
-    def update_partition_task(self, task_id: str, status: str, result: dict[str, Any] | None = None) -> str | None:
+    def update_partition_task(
+        self, task_id: str, status: str, result: dict[str, Any] | None = None, *, require_binding: bool = False,
+    ) -> str | None:
         run_status = _partition_run_status(status, result)
         outcomes = {
             str(item.get("selection_id") or item.get("dataset_id")): item
             for item in (result or {}).get("datasets", [])
             if isinstance(item, dict) and item.get("dataset_id")
         }
-        with self._connection() as connection:
-            with connection.cursor() as cursor:
-                cursor.execute(
-                    """
-                    SELECT pr.partition_run_id
-                    FROM partition_runs pr
-                    WHERE pr.attributes ->> 'task_id' = %s
+        binding = "pr.attributes ->> 'task_id' = %s"
+        lookup_params = (task_id,)
+        if not require_binding:
+            # Preserve the late-binding fallback for legacy attempts only.
+            binding += """
                        OR pr.partition_run_id = (
                            SELECT attempt.batch_id
                            FROM partition_job_attempts attempt
                            WHERE attempt.task_id = %s
                        )
+            """
+            lookup_params = (task_id, task_id)
+        with self._connection() as connection:
+            with connection.cursor() as cursor:
+                cursor.execute(
+                    f"""
+                    SELECT pr.partition_run_id
+                    FROM partition_runs pr
+                    WHERE {binding}
                     FOR UPDATE
                     """,
-                    (task_id, task_id),
+                    lookup_params,
                 )
                 row = cursor.fetchone()
                 if row is None:
@@ -2214,6 +2330,17 @@ class OpenGaussSceneRepository:
                 )
             connection.commit()
         return partition_run_id
+
+    def project_deferred_terminal(self, task_id: str, status: str, result: dict[str, Any] | None) -> bool:
+        """Require the latest persisted SceneRun to agree before releasing a reservation."""
+        run_id = self.update_partition_task(task_id, status, result, require_binding=True)
+        if run_id is None:
+            return False
+        rows = self._read(
+            "SELECT status FROM partition_runs WHERE partition_run_id=%s AND attributes ->> 'task_id' = %s",
+            (run_id, task_id),
+        )
+        return bool(rows and rows[0]["status"] == _partition_run_status(status, result))
 
     def _read(self, sql: str, params: tuple[Any, ...]) -> list[dict[str, Any]]:
         with self._connection() as connection:

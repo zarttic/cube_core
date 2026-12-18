@@ -12,6 +12,8 @@ from typing import TYPE_CHECKING, Any
 if TYPE_CHECKING:
     from cube_web.services.partition_job_store import PostgresPartitionJobStore
 
+DURABLE_DISPATCH_PAYLOAD_KEY = "_durable_dispatch"
+
 _TERMINAL_RAY_STATUSES = frozenset({"SUCCEEDED", "FAILED", "STOPPED"})
 
 

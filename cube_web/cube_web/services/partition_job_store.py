@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import copy
 import json
+from collections.abc import Callable
 from datetime import datetime, timezone
 from threading import Lock
 from typing import Any
@@ -1324,10 +1325,16 @@ class PostgresPartitionJobStore(PartitionJobStore):
         retry_strategy: str | None = None,
         failure_reason: str | None = None,
         dispatch_admission_limit: int | None = None,
+        bind_dispatch_attempt: Callable[[Any, str], None] | None = None,
     ) -> dict[str, Any]:
         self.ensure_schema()
+        if bind_dispatch_attempt is not None and dispatch_admission_limit is None:
+            raise ValueError("transactional binding is only available for durable dispatch")
         if dispatch_admission_limit is not None:
+            from cube_web.services.partition_dispatch_store import DURABLE_DISPATCH_PAYLOAD_KEY
+
             self.ensure_dispatch_schema()
+            payload = {**payload, DURABLE_DISPATCH_PAYLOAD_KEY: True}
         with self._connect() as conn:
             with conn.cursor() as cur:
                 batch_status = "retrying" if "retry" in operation else "queued"
@@ -1388,6 +1395,8 @@ class PostgresPartitionJobStore(PartitionJobStore):
                     from cube_web.services.partition_dispatch_store import enqueue
 
                     enqueue(cur, task_id=task_id, max_outstanding=dispatch_admission_limit)
+                    if bind_dispatch_attempt is not None:
+                        bind_dispatch_attempt(cur, task_id)
             conn.commit()
         return attempt
 
@@ -1535,6 +1544,69 @@ class PostgresPartitionJobStore(PartitionJobStore):
                     (ray_job_id, task_id),
                 )
             conn.commit()
+
+    def request_deferred_cancel(
+        self, task_id: str, *, project_cancel: Callable[[Any, str, str], bool] | None = None,
+    ) -> dict[str, Any] | None:
+        """Cancel a managed attempt without pretending an uncertain Ray job stopped."""
+        self.ensure_dispatch_schema()
+        with self._connect() as conn, conn.cursor() as cur:
+            # Order with claim/submit-intent writers: dispatch row, then attempt.
+            cur.execute(
+                """
+                SELECT reserved_at, submission_started_at, ray_job_confirmed FROM partition_dispatch_queue
+                WHERE task_id = %s FOR UPDATE
+                """,
+                (task_id,),
+            )
+            dispatch = cur.fetchone()
+            cur.execute(
+                "SELECT status, batch_id, asset_ids FROM partition_job_attempts WHERE task_id = %s FOR UPDATE",
+                (task_id,),
+            )
+            row = cur.fetchone()
+            if row is None:
+                conn.commit()
+                return None
+            status, batch_id, asset_ids = row
+            if status in {"queued", "running", "retrying", "cancel_requested"}:
+                if dispatch is None:
+                    raise RuntimeError("Active attempt has no durable dispatch row")
+                reserved_at, submission_started_at, confirmed = dispatch
+                # Before recording intent a POST cannot have happened. Even if
+                # already claimed, its right to POST is fenced by this transaction.
+                unsubmitted = status == "queued" and submission_started_at is None and not confirmed
+                next_status = "cancelled" if unsubmitted else "cancel_requested"
+                cur.execute(
+                    """
+                    UPDATE partition_job_attempts SET status = %s, updated_at = now(),
+                      finished_at = CASE WHEN %s = 'cancelled' THEN now() ELSE finished_at END
+                    WHERE task_id = %s
+                    """,
+                    (next_status, next_status, task_id),
+                )
+                cur.execute(
+                    """
+                    UPDATE partition_batches SET status = %s, updated_at = now()
+                    WHERE batch_id = %s AND last_task_id = %s
+                    """,
+                    (next_status, batch_id, task_id),
+                )
+                if unsubmitted:
+                    self._update_assets(cur, batch_id, asset_ids, "cancelled")
+                    if reserved_at is None and project_cancel is not None and project_cancel(cur, task_id, batch_id):
+                        cur.execute(
+                            """
+                            UPDATE partition_dispatch_queue
+                            SET released_at = clock_timestamp(), terminal_reason = 'CANCELLED_BEFORE_CLAIM'
+                            WHERE task_id = %s AND released_at IS NULL
+                            """,
+                            (task_id,),
+                        )
+            cur.execute("SELECT * FROM partition_job_attempts WHERE task_id = %s", (task_id,))
+            attempt = _dict_row(cur)
+            conn.commit()
+            return attempt
 
     def request_cancel(self, task_id: str) -> dict[str, Any] | None:
         self.ensure_schema()
