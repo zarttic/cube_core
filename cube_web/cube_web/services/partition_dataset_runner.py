@@ -111,6 +111,61 @@ def _entity_block_windows(window: Any, max_pixels: int) -> list[Any]:
     return blocks
 
 
+def _entity_tile_profile(source: Any, dest_window: Any, profile: dict[str, Any]) -> dict[str, Any]:
+    dest_profile = profile.copy()
+    dest_profile.update(
+        driver="GTiff",
+        count=1,
+        width=int(dest_window.width),
+        height=int(dest_window.height),
+        transform=source.window_transform(dest_window),
+    )
+    return dest_profile
+
+
+def _write_entity_tile_band(
+    destination: Any,
+    *,
+    source: Any,
+    geometry: dict[str, Any],
+    dest_window: Any,
+    source_band_index: int,
+    block_pixels: int,
+) -> None:
+    """Write one entity band with its combined source and geometry mask.
+
+    The output mask is the intersection of the source validity mask (nodata
+    and/or an internal mask band) and the grid-cell geometry, so valid zero
+    values stay readable while pixels outside the cell or invalid in the source
+    remain masked. Reading and writing one block at a time keeps peak memory
+    bounded by ``block_pixels``.
+    """
+    import numpy as np
+    from rasterio.features import geometry_mask
+    from rasterio.windows import Window
+
+    fill = source.nodata if source.nodata is not None else 0
+    for block in _entity_block_windows(dest_window, block_pixels):
+        source_window = Window(
+            dest_window.col_off + block.col_off,
+            dest_window.row_off + block.row_off,
+            block.width,
+            block.height,
+        )
+        data = source.read(indexes=[source_band_index], window=source_window)
+        source_mask = source.read_masks(source_band_index, window=source_window)
+        inside = geometry_mask(
+            [geometry],
+            out_shape=data.shape[1:],
+            transform=source.window_transform(source_window),
+            invert=True,
+        )
+        valid = inside & (source_mask != 0)
+        data = np.where(valid, data, np.asarray(fill, dtype=data.dtype))
+        destination.write(data, window=block)
+        destination.write_mask(np.where(valid, 255, 0).astype("uint8"), window=block)
+
+
 def _stream_entity_tile(
     *,
     source: Any,
@@ -125,48 +180,63 @@ def _stream_entity_tile(
 
     A coarse cell window can cover a whole scene (500+ Mpx); reading it with a
     single ``rasterio.mask.mask`` call is what pushed worker pods over their
-    memory limit. Read one block at a time, apply the cell mask per block and
-    write straight into a temporary GeoTIFF, so peak memory follows the block
-    budget instead of the cell size. This trades wall-clock for memory and
-    keeps full resolution.
+    memory limit. Read one block at a time, apply the combined source/geometry
+    mask per block and write straight into a temporary GeoTIFF with an internal
+    mask band (never an external ``.msk`` sidecar), so peak memory follows the
+    block budget instead of the cell size while the tile stays single-file.
     """
-    import numpy as np
     import rasterio
-    from rasterio.features import geometry_mask
-    from rasterio.windows import Window
 
-    dest_profile = profile.copy()
-    dest_profile.update(
-        driver="GTiff",
-        count=1,
-        width=int(dest_window.width),
-        height=int(dest_window.height),
-        transform=source.window_transform(dest_window),
-    )
-    fill = source.nodata if source.nodata is not None else 0
+    dest_profile = _entity_tile_profile(source, dest_window, profile)
     path.parent.mkdir(parents=True, exist_ok=True)
     try:
-        with rasterio.open(path, "w", **dest_profile) as destination:
-            for block in _entity_block_windows(dest_window, block_pixels):
-                source_window = Window(
-                    dest_window.col_off + block.col_off,
-                    dest_window.row_off + block.row_off,
-                    block.width,
-                    block.height,
+        with rasterio.Env(GDAL_TIFF_INTERNAL_MASK="YES"):
+            with rasterio.open(path, "w", **dest_profile) as destination:
+                _write_entity_tile_band(
+                    destination,
+                    source=source,
+                    geometry=geometry,
+                    dest_window=dest_window,
+                    source_band_index=source_band_index,
+                    block_pixels=block_pixels,
                 )
-                data = source.read(indexes=[source_band_index], window=source_window)
-                inside = geometry_mask(
-                    [geometry],
-                    out_shape=data.shape[1:],
-                    transform=source.window_transform(source_window),
-                    invert=True,
-                )
-                data = np.where(inside, data, np.asarray(fill, dtype=data.dtype))
-                destination.write(data, window=block)
     except OSError as exc:
         path.unlink(missing_ok=True)
         raise RuntimeError(f"entity tile streaming write failed for {path.name}: {exc}") from None
     return path
+
+
+def _encode_entity_tile(
+    *,
+    source: Any,
+    geometry: dict[str, Any],
+    dest_window: Any,
+    source_band_index: int,
+    profile: dict[str, Any],
+    block_pixels: int,
+) -> bytes:
+    """Encode one small entity tile band as a single-file in-memory GeoTIFF."""
+    import rasterio
+    from rasterio.io import MemoryFile
+
+    dest_profile = _entity_tile_profile(source, dest_window, profile)
+    try:
+        with rasterio.Env(GDAL_TIFF_INTERNAL_MASK="YES"):
+            with MemoryFile() as memory:
+                with memory.open(**dest_profile) as destination:
+                    _write_entity_tile_band(
+                        destination,
+                        source=source,
+                        geometry=geometry,
+                        dest_window=dest_window,
+                        source_band_index=source_band_index,
+                        block_pixels=block_pixels,
+                    )
+                return memory.read()
+    except OSError as exc:
+        raise RuntimeError(f"entity tile encode failed: {exc}") from None
+
+
 _ENTITY_COVER_CACHE: dict[tuple[str, int, str, tuple[float, ...]], list[dict[str, Any]]] = {}
 _ENTITY_COVER_CACHE_LOCK = Lock()
 _RAY_INIT_LOCK = Lock()
@@ -841,7 +911,6 @@ def _run_dataset_on_ray(
         from time import perf_counter
 
         import rasterio
-        import rasterio.mask
         from cube_split import runtime_config as worker_runtime_config
         from cube_split.jobs.ray_partition_core import cache_source_cog
         from grid_core.app.core.enums import BoundaryType
@@ -850,7 +919,6 @@ def _run_dataset_on_ray(
         from grid_core.sdk import CubeEncoderSDK
         from minio import Minio
         from rasterio.errors import WindowError
-        from rasterio.io import MemoryFile
         from rasterio.mask import geometry_window
         from rasterio.warp import transform_bounds, transform_geom
         from rasterio.windows import Window, from_bounds, intersection
@@ -1086,16 +1154,8 @@ def _run_dataset_on_ray(
                         stream_tile = int(dest_window.width) * int(dest_window.height) > block_pixels
                         if stream_tile:
                             timing.add_counter("entity_tile_stream_count")
-                        else:
-                            with timing.phase("entity.tile_mask"):
-                                data, tile_transform = rasterio.mask.mask(
-                                    source,
-                                    [geometry],
-                                    crop=True,
-                                    indexes=[source_band_index for _, source_band_index in asset_bands],
-                                )
                         pending_tile_uploads: list[tuple[dict[str, Any], dict[str, Any], bytes | Path, str, str, int, int]] = []
-                        for band_position, (band, source_band_index, tile, index) in enumerate(band_records):
+                        for band, source_band_index, tile, index in band_records:
                             object_key = f"partition/{dataset['dataset_id']}/versions/{value['output_version']}/tiles/{tile['output_id']}.tif"
                             payload: bytes | Path
                             if stream_tile:
@@ -1113,19 +1173,18 @@ def _run_dataset_on_ray(
                                     checksum, _byte_size = _sha256_file(payload)
                                 width, height = int(dest_window.width), int(dest_window.height)
                             else:
-                                band_data = data[band_position:band_position + 1]
                                 with timing.phase("entity.tile_write"):
-                                    profile = source.profile.copy()
-                                    profile.update(
-                                        driver="GTiff", count=1, width=band_data.shape[2], height=band_data.shape[1], transform=tile_transform
+                                    payload = _encode_entity_tile(
+                                        source=source,
+                                        geometry=geometry,
+                                        dest_window=dest_window,
+                                        source_band_index=source_band_index,
+                                        profile=source.profile,
+                                        block_pixels=block_pixels,
                                     )
-                                    with MemoryFile() as memory:
-                                        with memory.open(**profile) as destination:
-                                            destination.write(band_data)
-                                        payload = memory.read()
                                 with timing.phase("entity.tile_checksum"):
                                     checksum = sha256(payload).hexdigest()
-                                width, height = band_data.shape[2], band_data.shape[1]
+                                width, height = int(dest_window.width), int(dest_window.height)
                             pending_tile_uploads.append(
                                 (tile, index, payload, checksum, object_key, width, height)
                             )
