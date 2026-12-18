@@ -112,3 +112,38 @@ def test_worker_binds_same_explicit_stores_and_strict_terminal_callback(monkeypa
     assert ray.address == "http://127.0.0.1:8265" and seen["ray_job_submitter"] is ray
     assert config["reconcile_terminal"]("task", "STOPPED")
     assert not config["reconcile_terminal"]("task", "RUNNING")
+
+
+def test_fair_policy_is_opt_in_validated_and_passed_with_resources(monkeypatch):
+    configured(monkeypatch)
+    monkeypatch.setenv("CUBE_WEB_POSTGRES_DSN", "postgresql://isolated@127.0.0.1/local")
+    monkeypatch.setenv("CUBE_WEB_RAY_ADDRESS", "auto")
+    for key, value in {
+        "ENDPOINT": "127.0.0.1:9000", "BUCKET": "isolated", "ACCESS_KEY": "fixture-key",
+        "SECRET_KEY": "fixture-secret",
+    }.items():
+        monkeypatch.setenv(f"CUBE_WEB_MINIO_{key}", value)
+    config_key = "CUBE_WEB_DISPATCH_FAIRNESS_POLICY"
+    monkeypatch.setenv(config_key, '{"per_owner_limit":true}')
+    with pytest.raises(DispatchConfigurationError, match=config_key):
+        build_dispatch_worker()
+    monkeypatch.setenv(config_key, (
+        '{"per_owner_limit":2,"class_limits":{"logical":4,"entity":3},'
+        '"class_soft_shares":{"logical":2},"promotion_seconds":60}'
+    ))
+    monkeypatch.delenv("CUBE_WEB_DISPATCH_RESOURCE_POLICY", raising=False)
+    with pytest.raises(DispatchConfigurationError, match="requires CUBE_WEB_DISPATCH_RESOURCE_POLICY"):
+        build_dispatch_worker()
+    monkeypatch.setenv("CUBE_WEB_DISPATCH_RESOURCE_POLICY", (
+        '{"capacity":{"cpu_millis":6000,"memory_mib":12288,"worker":6},'
+        '"per_slot":{"cpu_millis":1000,"memory_mib":2048,"worker":1},"max_slots_per_driver":2}'
+    ))
+    monkeypatch.setattr(
+        "cube_web.jobs.partition_dispatch_scheduler.PartitionDispatcher",
+        lambda _store, _ray, **kwargs: kwargs,
+    )
+    active = build_dispatch_worker()
+    assert active["fairness_policy"].per_owner_limit == 2
+    assert active["resource_policy"].max_slots_per_driver == 2
+    monkeypatch.delenv(config_key)
+    assert build_dispatch_worker()["fairness_policy"] is None

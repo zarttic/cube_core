@@ -6,9 +6,11 @@ The dispatcher must reconcile the same submission ID before it frees a slot.
 """
 from __future__ import annotations
 
+from collections import Counter
 from dataclasses import dataclass
 from typing import TYPE_CHECKING, Any
 
+from cube_web.services.dispatch_fairness import DispatchCandidate, DispatchFairnessPolicy, next_candidate
 from cube_web.services.dispatch_resource_budget import DispatchResourcePolicy, ResourceEnvelope, grant_slots, reservation_grant
 
 if TYPE_CHECKING:
@@ -37,10 +39,11 @@ class DispatchLease:
 def schema_ready(cursor: Any) -> bool:
     cursor.execute(
         """
-        SELECT count(*) = 4 FROM information_schema.columns WHERE table_schema = current_schema()
+        SELECT count(*) = 8 FROM information_schema.columns WHERE table_schema = current_schema()
           AND ((table_name = 'partition_dispatch_queue'
                 AND column_name IN ('submission_started_at','slot_grant','resource_reservation'))
-               OR (table_name = 'partition_dispatch_control' AND column_name = 'resource_policy'))
+               OR (table_name = 'partition_dispatch_control' AND column_name IN ('resource_policy','fairness_policy','last_lease_reconciled'))
+               OR (table_name = 'partition_dispatch_owner_turn' AND column_name IN ('owner','last_turn_at')))
         """
     )
     row = cursor.fetchone()
@@ -58,7 +61,9 @@ def apply_schema(cursor: Any) -> None:
         CREATE TABLE IF NOT EXISTS partition_dispatch_control (
           singleton BOOLEAN PRIMARY KEY CHECK (singleton),
           revision BIGINT NOT NULL DEFAULT 0,
-          resource_policy JSONB
+          resource_policy JSONB,
+          fairness_policy JSONB,
+          last_lease_reconciled BOOLEAN NOT NULL DEFAULT FALSE
         )
         """
     )
@@ -92,8 +97,18 @@ def apply_schema(cursor: Any) -> None:
         "ALTER TABLE partition_dispatch_queue ADD COLUMN IF NOT EXISTS slot_grant INTEGER CHECK (slot_grant BETWEEN 1 AND 64)",
         "ALTER TABLE partition_dispatch_queue ADD COLUMN IF NOT EXISTS resource_reservation JSONB",
         "ALTER TABLE partition_dispatch_control ADD COLUMN IF NOT EXISTS resource_policy JSONB",
+        "ALTER TABLE partition_dispatch_control ADD COLUMN IF NOT EXISTS fairness_policy JSONB",
+        "ALTER TABLE partition_dispatch_control ADD COLUMN IF NOT EXISTS last_lease_reconciled BOOLEAN NOT NULL DEFAULT FALSE",
     ):
         cursor.execute(statement)
+    cursor.execute(
+        """
+        CREATE TABLE IF NOT EXISTS partition_dispatch_owner_turn (
+          owner TEXT PRIMARY KEY CHECK (owner <> ''),
+          last_turn_at TIMESTAMPTZ NOT NULL
+        )
+        """
+    )
     cursor.execute(
         """
         CREATE INDEX IF NOT EXISTS idx_partition_dispatch_available
@@ -103,17 +118,20 @@ def apply_schema(cursor: Any) -> None:
     )
 
 
-def _lock_budget(cursor: Any) -> dict[str, Any] | None:
+def _lock_budget(cursor: Any) -> tuple[dict[str, Any] | None, dict[str, Any] | None, bool]:
     # Change the row, not just lock it. Under REPEATABLE READ a transaction
     # with a stale snapshot must fail with a serialization error instead of
     # counting an outdated queue behind an unchanged lock row.
     cursor.execute(
-        "UPDATE partition_dispatch_control SET revision = revision + 1 WHERE singleton = TRUE RETURNING resource_policy"
+        """
+        UPDATE partition_dispatch_control SET revision = revision + 1 WHERE singleton = TRUE
+        RETURNING resource_policy, fairness_policy, last_lease_reconciled
+        """
     )
     row = cursor.fetchone()
     if row is None:
         raise RuntimeError("partition dispatch budget is not initialized")
-    return row[0]
+    return row[0], row[1], row[2]
 
 
 def ray_submission_id(task_id: str) -> str:
@@ -135,19 +153,137 @@ def enqueue(cursor: Any, *, task_id: str, max_outstanding: int) -> None:
     )
 
 
+def _candidate_rows(cursor: Any, *, reserved: bool) -> list[tuple[Any, ...]]:
+    # dataset_partitions is written by the strict Workflow after resolving each
+    # dataset's execution contract. Fetch only those method names, not the full
+    # potentially large request payload, and never use a serialized user priority.
+    category = "IS NOT NULL" if reserved else "IS NULL"
+    ready = "" if reserved else """
+      AND q.next_check_at <= clock_timestamp()
+      AND (q.lease_expires_at IS NULL OR q.lease_expires_at <= clock_timestamp())
+    """
+    cursor.execute(
+        f"""
+        SELECT q.task_id, a.requested_by, q.created_at,
+            ARRAY(
+                SELECT DISTINCT part ->> 'partition_method'
+                FROM jsonb_array_elements(CASE
+                    WHEN a.payload ->> 'strict_partition_request' = 'true'
+                      AND jsonb_typeof(a.payload -> 'dataset_partitions') = 'array'
+                    THEN a.payload -> 'dataset_partitions'
+                    ELSE '[]'::jsonb END
+                ) AS ds_part(part)
+            ) AS methods
+        FROM partition_dispatch_queue q JOIN partition_job_attempts a ON a.task_id = q.task_id
+        WHERE q.released_at IS NULL AND q.reserved_at {category}
+        {ready}
+        ORDER BY q.created_at, q.task_id
+        """
+    )
+    return cursor.fetchall()
+
+
+def _select_fair_new(cursor: Any, policy: DispatchFairnessPolicy) -> DispatchCandidate | None:
+    cursor.execute("SELECT clock_timestamp()")
+    now = cursor.fetchone()[0]
+    owner_active: Counter[str] = Counter()
+    class_active: Counter[str] = Counter()
+    for task_id, owner, queued_at, methods in _candidate_rows(cursor, reserved=True):
+        try:
+            item = policy.candidate(task_id, owner, methods, queued_at)
+        except (TypeError, ValueError):
+            # Unclassifiable live jobs cannot lead to understated hard caps.
+            return None
+        owner_active[item.owner] += 1
+        class_active.update(item.required_classes)
+
+    candidates = []
+    for task_id, owner, queued_at, methods in _candidate_rows(cursor, reserved=False):
+        try:
+            candidates.append(policy.candidate(task_id, owner, methods, queued_at))
+        except (TypeError, ValueError):
+            continue  # No grant for an unverified owner/class outside the contract.
+    if not candidates:
+        return None
+    owners = sorted({item.owner for item in candidates})
+    cursor.execute(
+        "SELECT owner, last_turn_at FROM partition_dispatch_owner_turn WHERE owner = ANY(%s::text[])",
+        (owners,),
+    )
+    return next_candidate(
+        candidates,
+        now=now,
+        owner_active=owner_active,
+        class_active=class_active,
+        owner_last_turn=dict(cursor.fetchall()),
+        per_owner_limit=policy.per_owner_limit,
+        class_limits=dict(policy.class_limits),
+        class_soft_shares=dict(policy.class_soft_shares),
+        promotion_seconds=policy.promotion_seconds,
+    )
+
+
+def _advance_turn(cursor: Any, owner: str) -> None:
+    cursor.execute(
+        """
+        MERGE INTO partition_dispatch_owner_turn target
+        USING (SELECT %s::text AS owner, clock_timestamp() AS turn_at) source
+        ON (target.owner = source.owner)
+        WHEN MATCHED THEN UPDATE SET last_turn_at = source.turn_at
+        WHEN NOT MATCHED THEN INSERT (owner, last_turn_at) VALUES (source.owner, source.turn_at)
+        """,
+        (owner,),
+    )
+
+
+def _claim_ready_row(cursor: Any, *, allow_fresh: bool) -> tuple[str, Any] | None:
+    cursor.execute(
+        """
+        SELECT task_id, reserved_at FROM partition_dispatch_queue
+        WHERE released_at IS NULL AND next_check_at <= clock_timestamp()
+          AND (lease_expires_at IS NULL OR lease_expires_at <= clock_timestamp())
+          AND (reserved_at IS NOT NULL OR %s)
+        ORDER BY next_check_at, created_at, task_id
+        LIMIT 1 FOR UPDATE
+        """,
+        (allow_fresh,),
+    )
+    return cursor.fetchone()
+
+
+def _lock_fair_candidate(cursor: Any, chosen: DispatchCandidate | None) -> tuple[str, Any] | None:
+    if chosen is None:
+        return None
+    cursor.execute(
+        """
+        SELECT task_id, reserved_at FROM partition_dispatch_queue
+        WHERE task_id = %s AND reserved_at IS NULL AND released_at IS NULL
+          AND next_check_at <= clock_timestamp()
+          AND (lease_expires_at IS NULL OR lease_expires_at <= clock_timestamp())
+        FOR UPDATE
+        """,
+        (chosen.task_id,),
+    )
+    return cursor.fetchone()
+
+
 class PartitionDispatchStore:
     def __init__(self, attempt_store: PostgresPartitionJobStore) -> None:
         self._attempt_store = attempt_store
 
     def claim(
         self, *, max_active: int, lease_seconds: int, resource_policy: DispatchResourcePolicy | None = None,
+        fairness_policy: DispatchFairnessPolicy | None = None,
     ) -> DispatchLease | None:
         if max_active < 1 or lease_seconds < 1:
             raise ValueError("max_active and lease_seconds must be positive")
+        if fairness_policy is not None and resource_policy is None:
+            raise ValueError("fair dispatch requires a shared resource policy")
         self._attempt_store.ensure_dispatch_schema()
         with self._attempt_store._connect() as conn, conn.cursor() as cur:
             configured = resource_policy.snapshot(max_active_drivers=max_active) if resource_policy else None
-            existing_policy = _lock_budget(cur)
+            fair_policy = fairness_policy.snapshot() if fairness_policy else None
+            existing_policy, existing_fair_policy, last_reconciled = _lock_budget(cur)
             cur.execute(
                 "SELECT slot_grant, resource_reservation FROM partition_dispatch_queue "
                 "WHERE reserved_at IS NOT NULL AND released_at IS NULL"
@@ -156,7 +292,9 @@ class PartitionDispatchStore:
             # A policy change never drops or re-prices a live reservation.
             # Conflicting pollers may take over those exact reservations but
             # cannot admit new work until the old policy drains.
-            has_capacity = len(active) < max_active and (not active or configured == existing_policy)
+            has_capacity = len(active) < max_active and (
+                not active or (configured == existing_policy and fair_policy == existing_fair_policy)
+            )
             available_slots = None
             if has_capacity and resource_policy is not None:
                 if any(slot is None or not isinstance(vector, dict) for slot, vector in active):
@@ -175,18 +313,21 @@ class PartitionDispatchStore:
             elif has_capacity and resource_policy is None and any(slot is not None or vector is not None for slot, vector in active):
                 has_capacity = False
 
-            cur.execute(
-                """
-                SELECT task_id, reserved_at FROM partition_dispatch_queue
-                WHERE released_at IS NULL AND next_check_at <= clock_timestamp()
-                  AND (lease_expires_at IS NULL OR lease_expires_at <= clock_timestamp())
-                  AND (reserved_at IS NOT NULL OR %s)
-                ORDER BY next_check_at, created_at, task_id
-                LIMIT 1 FOR UPDATE
-                """,
-                (has_capacity,),
-            )
-            row = cur.fetchone()
+            chosen = None
+            if has_capacity and fairness_policy is not None:
+                # Alternate when both kinds are ready, persisted across poller
+                # restarts. Remote checks must not starve fresh eligible work
+                # (or vice versa during a large admission burst).
+                row = None if last_reconciled else _claim_ready_row(cur, allow_fresh=False)
+                if row is None:
+                    candidate = _select_fair_new(cur, fairness_policy)
+                    row = _lock_fair_candidate(cur, candidate)
+                    if row is not None:
+                        chosen = candidate
+                    elif last_reconciled:
+                        row = _claim_ready_row(cur, allow_fresh=False)
+            else:
+                row = _claim_ready_row(cur, allow_fresh=has_capacity and fairness_policy is None)
             if row is None:
                 conn.commit()
                 return None
@@ -195,11 +336,16 @@ class PartitionDispatchStore:
             chosen_slots = None
             chosen_vector = None
             if reserved_at is None:
-                if configured != existing_policy:
+                if configured != existing_policy or fair_policy != existing_fair_policy:
                     cur.execute(
-                        "UPDATE partition_dispatch_control SET resource_policy = %s WHERE singleton = TRUE",
-                        (self._attempt_store._jsonb(configured) if configured is not None else None,),
+                        "UPDATE partition_dispatch_control SET resource_policy = %s, fairness_policy = %s WHERE singleton = TRUE",
+                        (
+                            self._attempt_store._jsonb(configured) if configured is not None else None,
+                            self._attempt_store._jsonb(fair_policy) if fair_policy is not None else None,
+                        ),
                     )
+                if chosen is not None:
+                    _advance_turn(cur, chosen.owner)
                 if resource_policy is not None:
                     if available_slots is None or available_slots < 1:
                         raise RuntimeError("No resource envelope available for a fresh partition reservation")
@@ -210,6 +356,12 @@ class PartitionDispatchStore:
                     requested = attempt[0].get("worker_container_limit") if isinstance(attempt[0], dict) else None
                     chosen_slots = min(available_slots, requested) if type(requested) is int and requested > 0 else available_slots
                     chosen_vector = self._attempt_store._jsonb(resource_policy.per_slot.multiply(chosen_slots).totals())
+
+            if fair_policy is not None or existing_fair_policy is not None:
+                cur.execute(
+                    "UPDATE partition_dispatch_control SET last_lease_reconciled = %s WHERE singleton = TRUE",
+                    (reserved_at is not None,),
+                )
 
             cur.execute(
                 """

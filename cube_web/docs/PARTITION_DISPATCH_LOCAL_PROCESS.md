@@ -81,3 +81,5 @@ CUBE_TEST_DISPATCH_DATABASE_DSN='<isolated test database DSN>' \
 未改格网算法。若只验收调度路径，可在上述命令增加
 `-k "not (mgrs and (logical_cover_modes_match_whole_sdk_across_shards or minimal_compacts_parents_across_shards))"`，
 不要把它当成 MGRS 正确性或真实集群验收通过。
+
+如需按认证账号和剖分类目公平领取，参见 [#53 隔离启用和回退](PARTITION_DISPATCH_FAIRNESS.md)。

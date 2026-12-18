@@ -10,6 +10,7 @@ from collections.abc import Callable
 from dataclasses import dataclass
 from typing import Literal, Protocol
 
+from cube_web.services.dispatch_fairness import DispatchFairnessPolicy
 from cube_web.services.dispatch_resource_budget import DispatchResourcePolicy
 from cube_web.services.partition_dispatch_store import DispatchLease, PartitionDispatchStore
 from cube_web.services.partition_job_store import PostgresPartitionJobStore
@@ -60,6 +61,7 @@ class PartitionDispatcher:
         recheck_seconds: int,
         reconcile_terminal: Callable[[str, str], bool] | None = None,
         resource_policy: DispatchResourcePolicy | None = None,
+        fairness_policy: DispatchFairnessPolicy | None = None,
     ) -> None:
         if min(max_active, lease_seconds, recheck_seconds) < 1:
             raise ValueError("max_active, lease_seconds and recheck_seconds must be positive")
@@ -71,10 +73,12 @@ class PartitionDispatcher:
         self._recheck_seconds = recheck_seconds
         self._reconcile_terminal = reconcile_terminal
         self._resource_policy = resource_policy
+        self._fairness_policy = fairness_policy
 
     def step(self) -> DispatchStep | None:
         lease = self._queue.claim(
-            max_active=self._max_active, lease_seconds=self._lease_seconds, resource_policy=self._resource_policy,
+            max_active=self._max_active, lease_seconds=self._lease_seconds,
+            resource_policy=self._resource_policy, fairness_policy=self._fairness_policy,
         )
         if lease is None:
             return None

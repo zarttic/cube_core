@@ -16,6 +16,7 @@ from typing import Protocol
 from cube_split import runtime_config
 from cube_split.logging_config import configure_logging
 
+from cube_web.services.dispatch_fairness import DispatchFairnessPolicy
 from cube_web.services.dispatch_resource_budget import DispatchResourcePolicy
 from cube_web.services.partition_dispatcher import DispatchStep, PartitionDispatcher
 from cube_web.services.partition_domain_store import OpenGaussPartitionDomainStore
@@ -83,6 +84,13 @@ def build_dispatch_worker() -> PartitionDispatcher:
         resource_policy = DispatchResourcePolicy.from_mapping(json.loads(raw_policy)) if raw_policy else None
     except (ValueError, TypeError) as exc:
         raise DispatchConfigurationError(f"Invalid CUBE_WEB_DISPATCH_RESOURCE_POLICY: {exc}") from exc
+    raw_fairness = os.environ.get("CUBE_WEB_DISPATCH_FAIRNESS_POLICY", "").strip()
+    try:
+        fairness_policy = DispatchFairnessPolicy.from_mapping(json.loads(raw_fairness)) if raw_fairness else None
+    except (ValueError, TypeError) as exc:
+        raise DispatchConfigurationError(f"Invalid CUBE_WEB_DISPATCH_FAIRNESS_POLICY: {exc}") from exc
+    if fairness_policy is not None and resource_policy is None:
+        raise DispatchConfigurationError("Fair dispatch requires CUBE_WEB_DISPATCH_RESOURCE_POLICY")
     store = PostgresPartitionJobStore(dsn)
     ray = RayJobPartitionSubmitter(address=job_address)
     workflow = PartitionWorkflowService(
@@ -95,6 +103,7 @@ def build_dispatch_worker() -> PartitionDispatcher:
     return PartitionDispatcher(
         store, ray, max_active=capacity, lease_seconds=lease, recheck_seconds=recheck,
         reconcile_terminal=workflow.reconcile_deferred_terminal, resource_policy=resource_policy,
+        fairness_policy=fairness_policy,
     )
 
 
