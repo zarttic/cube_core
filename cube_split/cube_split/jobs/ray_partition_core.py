@@ -558,11 +558,7 @@ def _cover_codes(
             if cache_key in seen:
                 continue
             seen.add(cache_key)
-            bbox = bbox_cache.get(cache_key)
-            if bbox is None:
-                bbox = sdk.code_to_bbox(address=cell)
-                bbox_cache[cache_key] = bbox
-            covered.append((cell, bbox))
+            covered.append((cell, cell.bbox))
     return covered
 
 

@@ -5,6 +5,7 @@ import pytest
 from shapely.geometry import box, shape
 from shapely.ops import unary_union
 
+import grid_core.app.engines.geohash_engine as geohash_engine
 from grid_core.app.engines.geohash_engine import GeohashEngine
 from grid_core.app.models.grid_address import GridAddress
 
@@ -352,3 +353,131 @@ def test_invalid_base32_char_raises() -> None:
     engine = GeohashEngine()
     with pytest.raises(Exception):
         engine.code_to_geometry(GridAddress(grid_type="geohash", grid_level=5, space_code="aaaal"))  # 'l' is invalid
+
+
+# ---------------------------------------------------------------------------
+# Optimised cover paths
+# ---------------------------------------------------------------------------
+
+
+def _oracle_cover_codes(engine: GeohashEngine, geometry: dict, level: int, cover_mode: str) -> list[str]:
+    """Unbatched Shapely positive-area oracle preserving lattice order."""
+    from shapely.geometry import shape as shapely_shape
+
+    aoi = shapely_shape(geometry).intersection(box(-180.0, -90.0, 180.0, 90.0))
+    codes, boxes = geohash_engine._cells_and_boxes_for_bbox(
+        aoi.bounds[0], aoi.bounds[1], aoi.bounds[2], aoi.bounds[3], level
+    )
+    selected = []
+    for code, bbox in zip(codes, boxes):
+        cell = box(*bbox)
+        if cover_mode == "contain":
+            hit = aoi.covers(cell)
+        else:
+            hit = cell.intersection(aoi).area > 0.0
+        if hit:
+            selected.append(code)
+    return selected
+
+
+def test_rectangle_cover_uses_arithmetic_fast_path_and_matches_oracle(monkeypatch) -> None:
+    engine = GeohashEngine()
+    geom = box(10.0, 20.0, 10.5, 20.5).__geo_interface__
+
+    def _fail_shapely_conversion(_geometry):
+        raise AssertionError("rectangle cover must not build a Shapely AOI")
+
+    monkeypatch.setattr(geohash_engine, "_geom_to_shapely", _fail_shapely_conversion)
+    for level in (4, 5):
+        for mode in ("intersect", "contain"):
+            actual = engine._cover_codes(geom, level, mode, compact=True)
+            expected = _oracle_cover_codes(engine, geom, level, mode)
+            assert actual == expected
+        minimal = engine._cover_codes(geom, level, "minimal", compact=True)
+        aoi = shape(geom).intersection(box(-180.0, -90.0, 180.0, 90.0))
+        expected_minimal = engine._compact(
+            _oracle_cover_codes(engine, geom, level, "intersect"), aoi, level
+        )
+        assert sorted(minimal) == sorted(expected_minimal)
+
+
+def test_rectangle_boundary_semantics_are_positive_area() -> None:
+    engine = GeohashEngine()
+    addr = engine.locate_space_code(10.0, 20.0, 5)
+    lon_min, lat_min, lon_max, lat_max = engine.code_to_bbox(addr)
+
+    edge_geom = box(lon_max, lat_min, lon_max + 0.1, lat_max).__geo_interface__
+    vertex_geom = box(lon_max, lat_max, lon_max + 0.1, lat_max + 0.1).__geo_interface__
+    exact_geom = box(lon_min, lat_min, lon_max, lat_max).__geo_interface__
+
+    assert addr.space_code not in engine._cover_codes(edge_geom, 5, "intersect", compact=True)
+    assert addr.space_code not in engine._cover_codes(vertex_geom, 5, "intersect", compact=True)
+    assert engine._cover_codes(exact_geom, 5, "intersect", compact=True) == [addr.space_code]
+    assert engine._cover_codes(exact_geom, 5, "contain", compact=True) == [addr.space_code]
+
+
+def test_complex_polygon_batches_match_unbatched_oracle_and_order(monkeypatch) -> None:
+    engine = GeohashEngine()
+    geom = {
+        "type": "Polygon",
+        "coordinates": [[
+            [10.0, 20.0],
+            [10.8, 20.0],
+            [10.8, 20.3],
+            [10.3, 20.3],
+            [10.3, 21.0],
+            [10.0, 21.0],
+            [10.0, 20.0],
+        ]],
+    }
+    original_builder = geohash_engine._bboxes_to_shapely
+    batch_sizes: list[int] = []
+
+    def _recording_builder(bboxes):
+        batch_sizes.append(len(bboxes))
+        return original_builder(bboxes)
+
+    monkeypatch.setattr(geohash_engine, "_COVER_BATCH_SIZE", 7)
+    monkeypatch.setattr(geohash_engine, "_bboxes_to_shapely", _recording_builder)
+    for mode in ("intersect", "contain"):
+        batch_sizes.clear()
+        actual = engine._cover_codes(geom, 5, mode, compact=True)
+        assert actual == _oracle_cover_codes(engine, geom, 5, mode)
+        assert max(batch_sizes) <= 7
+        assert sum(batch_sizes) > 7
+
+    batch_sizes.clear()
+    minimal = engine._cover_codes(geom, 5, "minimal", compact=True)
+    assert max(batch_sizes) <= 7
+    aoi = geohash_engine._geom_to_shapely(geom)
+    expected_minimal = engine._compact(
+        _oracle_cover_codes(engine, geom, 5, "intersect"), aoi, 5
+    )
+    assert sorted(minimal) == sorted(expected_minimal)
+
+
+def test_minimal_fine_level_avoids_enumerating_all_children(monkeypatch) -> None:
+    engine = GeohashEngine()
+    addr = engine.locate_space_code(10.0, 20.0, 4)
+    lon_min, lat_min, lon_max, lat_max = engine.code_to_bbox(addr)
+    rect_geom = box(lon_min, lat_min, lon_max, lat_max).__geo_interface__
+    polygon_geom = {
+        "type": "Polygon",
+        "coordinates": [[
+            [lon_min, lat_min],
+            [(lon_min + lon_max) * 0.5, lat_min],
+            [lon_max, lat_min],
+            [lon_max, lat_max],
+            [lon_min, lat_max],
+            [lon_min, lat_min],
+        ]],
+    }
+
+    def _fail_enumeration(*_args, **_kwargs):
+        raise AssertionError("minimal must not enumerate the requested fine level")
+
+    monkeypatch.setattr(geohash_engine, "_cells_and_boxes_for_bbox", _fail_enumeration)
+    monkeypatch.setattr(geohash_engine, "_COVER_BATCH_SIZE", 64)
+    for geom in (rect_geom, polygon_geom):
+        covered = engine.cover_geometry_compact(geom, 9, "minimal")
+        assert [(cell.space_code, cell.grid_level) for cell in covered] == [(addr.space_code, 4)]

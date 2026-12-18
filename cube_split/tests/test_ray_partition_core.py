@@ -552,19 +552,23 @@ def test_bbox_intersection_handles_antimeridian_crossing() -> None:
 class _RecordingCoverSDK:
     def __init__(self) -> None:
         self.bboxes: list[list[float]] = []
+        self.code_to_bbox_calls = 0
 
     def cover_compact(self, **kwargs: object) -> list[SimpleNamespace]:
-        self.bboxes.append([float(value) for value in kwargs["bbox"]])
+        request_bbox = [float(value) for value in kwargs["bbox"]]
+        self.bboxes.append(request_bbox)
         return [
             SimpleNamespace(
                 grid_type=kwargs["grid_type"],
                 grid_level=kwargs["requested_grid_level"],
                 space_code=f"cell-{len(self.bboxes)}",
                 topology_code=None,
+                bbox=[request_bbox[0], request_bbox[1], request_bbox[2], request_bbox[3]],
             )
         ]
 
     def code_to_bbox(self, address: object) -> list[float]:
+        self.code_to_bbox_calls += 1
         return [0.0, 0.0, 1.0, 1.0]
 
 
@@ -577,6 +581,8 @@ def test_cover_codes_splits_antimeridian_bbox() -> None:
     assert sdk.bboxes[0] == pytest.approx([178.7, 0.0, 180.0, 9.0])
     assert sdk.bboxes[1] == pytest.approx([-180.0, 0.0, -177.7, 9.0])
     assert len(covered) == 2
+    assert sdk.code_to_bbox_calls == 0
+    assert [bbox for _, bbox in covered] == sdk.bboxes
 
 
 def _write_unit_grid_tif(path: Path) -> None:

@@ -14,6 +14,7 @@ from grid_core.app.engines.geohash_engine import (
     _cells_for_bbox,
     _decode_bbox,
     _encode,
+    _iter_cell_batches,
     _neighbor_in_direction,
 )
 
@@ -152,3 +153,22 @@ def test_arithmetic_bboxes_are_bit_identical_to_the_bisection_decoder() -> None:
             assert _decode_bbox(code) == candidate_box
             checked += 1
     assert checked > 10_000
+
+
+def test_iter_cell_batches_matches_full_enumeration_and_respects_batch_size() -> None:
+    for lon_min, lat_min, lon_max, lat_max, precision in (
+        (116.0, 39.5, 117.0, 40.5, 5),
+        (179.9, -1.0, 180.0, 1.0, 6),
+        (-180.0, -90.0, 180.0, 90.0, 2),
+    ):
+        expected_codes, expected_boxes = _cells_and_boxes_for_bbox(
+            lon_min, lat_min, lon_max, lat_max, precision
+        )
+        batches = list(
+            _iter_cell_batches(lon_min, lat_min, lon_max, lat_max, precision, batch_size=17)
+        )
+        assert all(len(codes) <= 17 for codes, _ in batches)
+        actual_codes = [code for codes, _ in batches for code in codes]
+        actual_boxes = [bbox for _, boxes in batches for bbox in boxes]
+        assert actual_codes == expected_codes
+        assert actual_boxes == expected_boxes
