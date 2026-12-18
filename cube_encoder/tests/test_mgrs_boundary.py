@@ -4,12 +4,14 @@ from __future__ import annotations
 from itertools import combinations
 
 import pytest
-from shapely.geometry import box, shape
+from shapely.geometry import MultiPolygon, box, shape
+from shapely.ops import unary_union
 from shapely.strtree import STRtree
 
 from grid_core.app.engines.mgrs.domain import domain_for_point
 from grid_core.app.engines.mgrs.geometry import _projected_ring_to_wgs84
 from grid_core.app.engines.mgrs_engine import MGRSEngine
+from grid_core.app.utils.geometry import bbox_to_polygon
 
 # ---------------------------------------------------------------------------
 # Antimeridian
@@ -280,3 +282,80 @@ def test_cover_ups_south_polygon() -> None:
     assert len(cells) > 0
     for cell in cells:
         assert cell.topology_code is None
+
+
+@pytest.mark.parametrize(
+    ("lon", "lat"),
+    [
+        (123.0, 43.352855),   # UTM zone 51
+        (10.0, 52.0),         # UTM zone 32
+        (-179.95, 50.02),     # zone 1 at the antimeridian
+        (179.95, 50.02),      # zone 60 at the antimeridian
+        (0.0, 88.0),          # UPS north
+        (0.0, -88.0),         # UPS south
+    ],
+)
+@pytest.mark.parametrize("level", [0, 1, 2])
+def test_parent_and_children_share_identical_geometry(
+    lon: float, lat: float, level: int
+) -> None:
+    engine = MGRSEngine()
+    parent = engine.locate_space_code(lon, lat, level)
+    parent_geom = shape(engine.code_to_geometry(parent))
+    children = engine.children(parent, level + 1)
+
+    assert children
+    children_union = unary_union(
+        [shape(engine.code_to_geometry(child)) for child in children]
+    )
+    assert parent_geom.symmetric_difference(children_union).area <= 1e-12
+
+
+def test_minimal_cover_across_antimeridian_is_seamless() -> None:
+    engine = MGRSEngine()
+    target = bbox_to_polygon([179.5, 50.0, -179.5, 51.0])
+
+    cells = engine.cover_geometry(target.__geo_interface__, 1, "minimal")
+
+    codes = {cell.space_code for cell in cells}
+    assert any(code.startswith("01") for code in codes)
+    assert any(code.startswith("60") for code in codes)
+    covered = unary_union([shape(engine.code_to_geometry(cell)) for cell in cells])
+    assert target.difference(covered).area <= 1e-12
+    assert all(cell.bbox[2] - cell.bbox[0] < 180.0 for cell in cells)
+
+
+def test_multipolygon_cover_matches_independent_locate_samples() -> None:
+    engine = MGRSEngine()
+    target = MultiPolygon(
+        [box(116.0, 39.0, 116.2, 39.2), box(-1.0, 50.0, 0.0, 50.5)]
+    )
+    cells = engine.cover_geometry(target.__geo_interface__, 1, "intersect")
+    codes = {cell.space_code for cell in cells}
+    covered = unary_union([shape(engine.code_to_geometry(cell)) for cell in cells])
+
+    assert target.difference(covered).area <= 1e-12
+    for x in (116.03, 116.1, 116.17, -0.97, -0.5, -0.03):
+        for y in (39.03, 39.1, 39.17, 50.03, 50.2, 50.47):
+            if target.contains(box(x, y, x + 0.001, y + 0.001)):
+                expected = engine.locate_space_code(x, y, 1).space_code
+                assert expected in codes
+
+
+def test_cover_special_utm_zones_and_utm_ups_transition_are_covered() -> None:
+    engine = MGRSEngine()
+    cases = [
+        (box(5.5, 59.5, 6.5, 60.5), "32"),
+        (box(14.5, 74.5, 15.5, 75.5), "33"),
+        (box(0.0, 83.5, 1.0, 84.5), None),
+    ]
+    for target, zone_prefix in cases:
+        cells = engine.cover_geometry(target.__geo_interface__, 1, "minimal")
+        assert cells
+        if zone_prefix is not None:
+            assert all(cell.space_code.startswith(zone_prefix) for cell in cells)
+        else:
+            assert any(cell.space_code[0].isdigit() for cell in cells)
+            assert any(cell.space_code[0] in "YZ" for cell in cells)
+        covered = unary_union([shape(engine.code_to_geometry(cell)) for cell in cells])
+        assert target.difference(covered).area <= 1e-12

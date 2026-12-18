@@ -4,6 +4,8 @@ from __future__ import annotations
 from collections import deque
 
 import mgrs as mgrs_lib
+from mgrs.core import MGRSError
+from pyproj.exceptions import ProjError
 from shapely.geometry import MultiPolygon, Polygon
 from shapely.validation import make_valid
 
@@ -14,6 +16,7 @@ from grid_core.app.engines.mgrs.domain import (
     GridDomain,
 )
 from grid_core.app.engines.mgrs.geometry import (
+    InvalidCellGeometryError,
     cell_bbox,
     cell_geometry_clipped,
     decode_utm,
@@ -61,12 +64,10 @@ def cover_geometry(
             continue
         visited.add(code)
 
-        # Determine domain for this candidate
-        try:
-            domain = _domain_for_address(code)
-            clipped = cell_geometry_clipped(code, precision, domain)
-        except ValidationError:
-            continue
+        # Seed and validated neighbor codes must be convertible; a failure here
+        # would silently drop a valid cell, so it is not swallowed.
+        domain = _domain_for_address(code)
+        clipped = cell_geometry_clipped(code, precision, domain)
 
         # Check intersection with AOI (handle antimeridian variants)
         intersects = any(clipped.intersects(v) for v in aoi_variants)
@@ -149,8 +150,10 @@ def _try_add_code(lon: float, lat: float, precision: int, out: set[str]) -> None
     try:
         code = _converter.toMGRS(lat, lon, MGRSPrecision=precision)
         out.add(code.replace(" ", "").upper())
-    except Exception:
-        pass
+    except MGRSError:
+        # A sampling point outside the MGRS latitude/longitude domain is not a
+        # seed candidate; other failures must not be hidden.
+        return
 
 
 def _neighbor_codes(code: str, precision: int, domain: GridDomain) -> list[str]:
@@ -163,7 +166,7 @@ def _neighbor_codes(code: str, precision: int, domain: GridDomain) -> list[str]:
     if domain.kind == "utm":
         try:
             zone, hemisphere, easting, northing = decode_utm(code)
-        except ValidationError:
+        except InvalidCellGeometryError:
             return []
 
         # MGRS latitude-band letters are part of the cell identity. At an
@@ -185,9 +188,9 @@ def _neighbor_codes(code: str, precision: int, domain: GridDomain) -> list[str]:
                         northing + dy * size_m,
                         MGRSPrecision=precision,
                     )
-                    _add_valid_neighbor(cand, precision, candidates)
-                except Exception:
-                    pass
+                except MGRSError:
+                    continue
+                _add_valid_neighbor(cand, precision, candidates)
 
         # Cross-zone: also try via lat/lon
         fwd = projected_to_wgs84(domain)
@@ -200,35 +203,41 @@ def _neighbor_codes(code: str, precision: int, domain: GridDomain) -> list[str]:
                         easting + dx * size_m + size_m / 2,
                         northing + dy * size_m + size_m / 2,
                     )
-                    if -90.0 < lat < 90.0:
+                except ProjError:
+                    continue
+                if -90.0 < lat < 90.0:
+                    try:
                         cand = _converter.toMGRS(lat, lon, MGRSPrecision=precision)
-                        _add_valid_neighbor(cand, precision, candidates)
-                except Exception:
-                    pass
+                    except MGRSError:
+                        continue
+                    _add_valid_neighbor(cand, precision, candidates)
     else:
         # UPS: offset via polar projection
         from grid_core.app.engines.mgrs.projection import wgs84_to_projected
         try:
             lat, lon = _converter.toLatLon(code)
-        except Exception:
-            return []
+        except MGRSError as exc:
+            raise ValidationError(f"Cannot decode UPS MGRS code: {code!r}") from exc
         try:
             inv = wgs84_to_projected(domain)
             fwd = projected_to_wgs84(domain)
             cx, cy = inv.transform(lon, lat)
-        except Exception:
-            return []
+        except ProjError as exc:
+            raise ValidationError(f"Cannot project UPS cell {code!r}") from exc
         for dx in (-1, 0, 1):
             for dy in (-1, 0, 1):
                 if dx == 0 and dy == 0:
                     continue
                 try:
                     cand_lon, cand_lat = fwd.transform(cx + dx * size_m, cy + dy * size_m)
-                    if -90.0 <= cand_lat <= 90.0:
+                except ProjError:
+                    continue
+                if -90.0 <= cand_lat <= 90.0:
+                    try:
                         cand = _converter.toMGRS(cand_lat, cand_lon, MGRSPrecision=precision)
-                        _add_valid_neighbor(cand, precision, candidates)
-                except Exception:
-                    pass
+                    except MGRSError:
+                        continue
+                    _add_valid_neighbor(cand, precision, candidates)
 
     return list(candidates)
 
@@ -260,7 +269,7 @@ def _add_valid_neighbor(code: str, precision: int, out: set[str]) -> None:
     try:
         domain = _domain_for_address(canonical)
         cell_geometry_clipped(canonical, precision, domain)
-    except ValidationError:
+    except InvalidCellGeometryError:
         return
     out.add(canonical)
 
@@ -300,7 +309,7 @@ def _coarsen_minimal(
                         continue
                     cell_geometry_clipped(candidate, parent_level + 1, candidate_domain)
                     valid_child_codes.add(candidate)
-                except ValidationError:
+                except InvalidCellGeometryError:
                     continue
             if child_codes != valid_child_codes:
                 continue
@@ -310,7 +319,7 @@ def _coarsen_minimal(
                 if parent_domain.token != domain_token:
                     continue
                 parent_clipped = cell_geometry_clipped(parent_code, parent_level, parent_domain)
-            except ValidationError:
+            except InvalidCellGeometryError:
                 continue
 
             # Verify parent is actually covered by AOI

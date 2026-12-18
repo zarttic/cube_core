@@ -8,7 +8,9 @@ from functools import lru_cache
 
 import mgrs as mgrs_lib
 from mgrs import core as _mgrs_core
+from mgrs.core import MGRSError
 from pyproj import Transformer
+from shapely import affinity
 from shapely.geometry import MultiPolygon, Polygon, box, mapping
 from shapely.ops import unary_union
 from shapely.validation import make_valid
@@ -19,6 +21,14 @@ from grid_core.app.engines.mgrs.projection import cell_size_metres, projected_to
 from grid_core.app.utils.geometry import normalize_ring_longitudes
 
 _converter = mgrs_lib.MGRS()
+
+
+class InvalidCellGeometryError(ValidationError):
+    """A code is outside its MGRS domain or has no area in that domain.
+
+    Distinct from unexpected conversion/projection failures: callers may skip
+    candidates that raise this error, but must not hide other exceptions.
+    """
 
 
 def _bit_mask(bits) -> int:
@@ -59,8 +69,11 @@ except Exception:  # noqa: BLE001 - library layout is third-party, so keep a fal
 # Only used by the fallback path, which has to serialise the warnings-filter window.
 _WARNINGS_LOCK = threading.Lock()
 
-# Number of densification segments per projected edge (controls inverse-projection accuracy)
-_EDGE_SEGMENTS = 8
+# Densification is anchored to a fixed projected spacing rather than a fixed
+# per-cell segment count.  Neighbouring levels (100 km, 10 km, 1 km cells) then
+# sample a shared projected boundary at the same vertices, so parent polygons
+# and their children's union have identical edges.
+_EDGE_STEP_METRES = 100.0
 _UTM_BANDS = "CDEFGHJKLMNPQRSTUVWX"
 
 
@@ -86,9 +99,9 @@ def decode_utm(code: str) -> tuple[int, str, float, float]:
         )
         # Same precedence as the library: hard errors first, then the latitude warning.
         if status & _MGRS_ERROR_BITS:
-            raise ValidationError(f"Cannot decode UTM MGRS code: {code!r}")
+            raise InvalidCellGeometryError(f"Cannot decode UTM MGRS code: {code!r}")
         if status & _MGRS_WARNING_BITS:
-            raise ValidationError(f"UTM MGRS code has an invalid latitude band: {code!r}")
+            raise InvalidCellGeometryError(f"UTM MGRS code has an invalid latitude band: {code!r}")
         return (zone.value, hemisphere.value.decode("utf-8"), easting.value, northing.value)
 
     with _WARNINGS_LOCK, warnings.catch_warnings():
@@ -100,9 +113,9 @@ def decode_utm(code: str) -> tuple[int, str, float, float]:
         try:
             decoded = _converter.MGRSToUTM(code)
         except RuntimeWarning as exc:  # latitude band mismatch reported by the C extension
-            raise ValidationError(f"UTM MGRS code has an invalid latitude band: {code!r}") from exc
-        except Exception as exc:
-            raise ValidationError(f"Cannot decode UTM MGRS code: {code!r}") from exc
+            raise InvalidCellGeometryError(f"UTM MGRS code has an invalid latitude band: {code!r}") from exc
+        except MGRSError as exc:
+            raise InvalidCellGeometryError(f"Cannot decode UTM MGRS code: {code!r}") from exc
     return decoded
 
 
@@ -112,7 +125,7 @@ def _utm_band_letter(code: str) -> str:
     zone_digits = 2 if len(canonical) > 1 and canonical[1].isdigit() else 1
     band = canonical[zone_digits : zone_digits + 1]
     if band not in _UTM_BANDS:
-        raise ValidationError(f"Cannot determine UTM latitude band from MGRS code: {code!r}")
+        raise InvalidCellGeometryError(f"Cannot determine UTM latitude band from MGRS code: {code!r}")
     return band
 
 
@@ -122,7 +135,7 @@ def _band_polygon(band: str) -> Polygon:
     try:
         band_index = _UTM_BANDS.index(band)
     except ValueError as exc:
-        raise ValidationError(f"Cannot determine UTM latitude band: {band!r}") from exc
+        raise InvalidCellGeometryError(f"Cannot determine UTM latitude band: {band!r}") from exc
     south = -80.0 + band_index * 8.0
     north = 84.0 if band == "X" else south + 8.0
     return box(-180.0, south, 180.0, north)
@@ -171,9 +184,11 @@ def _build_cell_projected_ring(
     easting: float,
     northing: float,
     size_m: float,
-    segments: int = _EDGE_SEGMENTS,
+    segments: int | None = None,
 ) -> list[tuple[float, float]]:
     """Build a densified projected ring for one MGRS cell square (closed ring)."""
+    if segments is None:
+        segments = max(1, int(round(size_m / _EDGE_STEP_METRES)))
     corners = [
         (easting, northing),
         (easting + size_m, northing),
@@ -224,7 +239,7 @@ def _ups_raw_geometry(code: str, precision: int) -> Polygon:
     elif first_char in ("A", "B"):
         hemisphere = "s"
     else:
-        raise ValidationError(f"Cannot determine UPS hemisphere from code: {code!r}")
+        raise InvalidCellGeometryError(f"Cannot determine UPS hemisphere from code: {code!r}")
 
     domain = GridDomain(kind="ups", zone=None, hemisphere=hemisphere)  # type: ignore[arg-type]
     transformer_proj = projected_to_wgs84(domain)
@@ -232,17 +247,45 @@ def _ups_raw_geometry(code: str, precision: int) -> Polygon:
 
     try:
         lat, lon = _converter.toLatLon(code)
-    except Exception as exc:
-        raise ValidationError(f"Cannot decode UPS MGRS code: {code!r}") from exc
+    except MGRSError as exc:
+        raise InvalidCellGeometryError(f"Cannot decode UPS MGRS code: {code!r}") from exc
 
     easting, northing = transformer_inv.transform(lon, lat)
     size_m = cell_size_metres(precision)
+    # ``toLatLon`` round-trips through the MGRS library's own UPS formula,
+    # which leaves a few millimetres of error at polar coordinates.  MGRS cell
+    # origins are exact multiples of the cell size on the projected lattice;
+    # snapping them keeps parent and child boundaries bit-identical.
+    easting = round(easting / size_m) * size_m
+    northing = round(northing / size_m) * size_m
     ring_xy = _build_cell_projected_ring(easting, northing, size_m)
     wgs_ring = _projected_ring_to_wgs84(ring_xy, transformer_proj)
     poly = _ring_to_shapely(wgs_ring)
     if not poly.is_valid:
         poly = make_valid(poly)
     return poly
+
+
+def _clip_to_domain(raw, valid_domain):
+    """Clip raw cell geometry to its domain, aligning longitude wrapping.
+
+    ``pyproj`` returns longitudes in [-180, 180], so a UTM zone-1 cell that
+    touches the antimeridian can be normalized to the +180 side while its
+    domain polygon sits on the -180 side (and vice versa).  Intersect the
+    longitude-shifted variants and keep the representative piece.
+    """
+    best = None
+    best_area = 0.0
+    for shift in (0.0, -360.0, 360.0):
+        candidate = raw if shift == 0.0 else affinity.translate(raw, xoff=shift)
+        clipped = candidate.intersection(valid_domain)
+        if clipped.is_empty:
+            continue
+        area = clipped.area
+        if best is None or area > best_area:
+            best = clipped
+            best_area = area
+    return best if best is not None else raw.intersection(valid_domain)
 
 
 @lru_cache(maxsize=8192)
@@ -261,9 +304,9 @@ def cell_geometry_clipped(
         raw = _ups_raw_geometry(code, precision)
         valid_domain = domain_polygon(domain)
 
-    clipped = raw.intersection(valid_domain)
+    clipped = _clip_to_domain(raw, valid_domain)
     if clipped.is_empty:
-        raise ValidationError(
+        raise InvalidCellGeometryError(
             f"MGRS cell {code!r} has no area within domain {domain.token!r}"
         )
     if not clipped.is_valid:
@@ -279,7 +322,7 @@ def cell_geometry_clipped(
         if isinstance(g, (Polygon, MultiPolygon)) and not g.is_empty
     ]
     if not polys:
-        raise ValidationError(
+        raise InvalidCellGeometryError(
             f"MGRS cell {code!r} clips to empty geometry in domain {domain.token!r}"
         )
     return unary_union(polys)

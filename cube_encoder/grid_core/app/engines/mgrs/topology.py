@@ -4,6 +4,8 @@ from __future__ import annotations
 from functools import lru_cache
 
 import mgrs as mgrs_lib
+from mgrs.core import MGRSError
+from pyproj.exceptions import ProjError
 
 from grid_core.app.core.exceptions import ValidationError
 from grid_core.app.engines.mgrs.address import (
@@ -14,6 +16,7 @@ from grid_core.app.engines.mgrs.address import (
 )
 from grid_core.app.engines.mgrs.domain import GridDomain
 from grid_core.app.engines.mgrs.geometry import (
+    InvalidCellGeometryError,
     cell_geometry_clipped,
     decode_utm,
 )
@@ -48,11 +51,7 @@ def neighbors_for_address(address: GridAddress, k: int = 1) -> list[GridAddress]
     precision = address.grid_level
     code = address.space_code
     domain = _domain_for_address(code)
-
-    try:
-        source_geom = cell_geometry_clipped(code, precision, domain)
-    except ValidationError:
-        return []
+    source_geom = cell_geometry_clipped(code, precision, domain)
 
     size_m = cell_size_metres(precision)
     nominal_edge_m = size_m
@@ -72,7 +71,7 @@ def neighbors_for_address(address: GridAddress, k: int = 1) -> list[GridAddress]
         try:
             cand_domain = _domain_for_address(cand_code)
             cand_geom = cell_geometry_clipped(cand_code, precision, cand_domain)
-        except ValidationError:
+        except InvalidCellGeometryError:
             continue
 
         shared = source_geom.intersection(cand_geom)
@@ -101,10 +100,7 @@ def _collect_utm_candidates(
         _collect_ups_candidates(code, precision, domain, k, out)
         return
 
-    try:
-        zone, hemisphere, easting, northing = decode_utm(code)
-    except ValidationError:
-        return
+    zone, hemisphere, easting, northing = decode_utm(code)
 
     size_m = cell_size_metres(precision)
     for dx in range(-k, k + 1):
@@ -124,10 +120,10 @@ def _collect_utm_candidates(
                             cand_n,
                             MGRSPrecision=precision,
                         )
-                        if precision_from_code(cand_code) == precision:
-                            _add_valid_candidate(cand_code, precision, out)
-                    except Exception:
-                        pass
+                    except MGRSError:
+                        continue
+                    if precision_from_code(cand_code) == precision:
+                        _add_valid_candidate(cand_code, precision, out)
 
     # Also try the k=1 grid in adjacent UTM zones via lon/lat conversion
     transformer = projected_to_wgs84(domain)
@@ -137,12 +133,15 @@ def _collect_utm_candidates(
             cand_n = northing + dy * size_m + size_m / 2
             try:
                 lon, lat = transformer.transform(cand_e, cand_n)
-                if -90.0 < lat < 90.0:
+            except ProjError:
+                continue
+            if -90.0 < lat < 90.0:
+                try:
                     mgrs_code = _converter.toMGRS(lat, lon, MGRSPrecision=precision)
-                    canonical = mgrs_code.replace(" ", "").upper()
-                    _add_valid_candidate(canonical, precision, out)
-            except Exception:
-                pass
+                except MGRSError:
+                    continue
+                canonical = mgrs_code.replace(" ", "").upper()
+                _add_valid_candidate(canonical, precision, out)
 
 
 def _collect_ups_candidates(
@@ -157,8 +156,8 @@ def _collect_ups_candidates(
 
     try:
         lat, lon = _converter.toLatLon(code)
-    except Exception:
-        return
+    except MGRSError as exc:
+        raise ValidationError(f"Cannot decode UPS MGRS code: {code!r}") from exc
 
     transformer_inv = wgs84_to_projected(domain)
     transformer_fwd = projected_to_wgs84(domain)
@@ -166,8 +165,8 @@ def _collect_ups_candidates(
 
     try:
         cx, cy = transformer_inv.transform(lon, lat)
-    except Exception:
-        return
+    except ProjError as exc:
+        raise ValidationError(f"Cannot project UPS cell {code!r}") from exc
 
     for dx in range(-k, k + 1):
         for dy in range(-k, k + 1):
@@ -177,12 +176,15 @@ def _collect_ups_candidates(
                 cand_x = cx + dx * size_m
                 cand_y = cy + dy * size_m
                 cand_lon, cand_lat = transformer_fwd.transform(cand_x, cand_y)
-                if -90.0 <= cand_lat <= 90.0:
+            except ProjError:
+                continue
+            if -90.0 <= cand_lat <= 90.0:
+                try:
                     cand_code = _converter.toMGRS(cand_lat, cand_lon, MGRSPrecision=precision)
-                    canonical = cand_code.replace(" ", "").upper()
-                    _add_valid_candidate(canonical, precision, out)
-            except Exception:
-                pass
+                except MGRSError:
+                    continue
+                canonical = cand_code.replace(" ", "").upper()
+                _add_valid_candidate(canonical, precision, out)
 
 
 def _candidate_zones(zone: int, dx: int) -> list[int]:
@@ -205,7 +207,7 @@ def _add_valid_candidate(code: str, precision: int, out: set[str]) -> None:
     try:
         domain = _domain_for_address(code)
         cell_geometry_clipped(code, precision, domain)
-    except ValidationError:
+    except InvalidCellGeometryError:
         return
     out.add(code)
 
@@ -260,7 +262,7 @@ def children_addresses(address: GridAddress, target_level: int) -> list[GridAddr
             domain = _domain_for_address(code)
             cell_geometry_clipped(code, target_level, domain)
             result.append(address_for_code(code, domain))
-        except ValidationError:
+        except InvalidCellGeometryError:
             pass
     return result
 
@@ -277,5 +279,5 @@ def _domain_for_address(code: str) -> GridDomain:
     try:
         zone, hemisphere, _, _ = decode_utm(canonical)
         return GridDomain(kind="utm", zone=zone, hemisphere=hemisphere.lower())  # type: ignore[arg-type]
-    except ValidationError as exc:
-        raise ValidationError(f"Cannot determine domain for MGRS code: {code!r}") from exc
+    except InvalidCellGeometryError as exc:
+        raise InvalidCellGeometryError(f"Cannot determine domain for MGRS code: {code!r}") from exc

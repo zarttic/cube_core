@@ -5,6 +5,7 @@ import re
 from dataclasses import dataclass
 
 import mgrs as mgrs_lib
+from mgrs.core import MGRSError
 
 from grid_core.app.core.exceptions import ValidationError
 
@@ -24,7 +25,7 @@ def canonicalize_mgrs(code: str) -> str:
     # Verify it's valid by round-tripping; UPS codes will fail MGRSToUTM but toLatLon works
     try:
         _converter.toLatLon(stripped)
-    except Exception as exc:
+    except MGRSError as exc:
         raise ValidationError(f"Invalid MGRS code: {code!r}") from exc
     return stripped
 

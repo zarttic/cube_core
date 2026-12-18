@@ -1,11 +1,14 @@
 from __future__ import annotations
 
 import pytest
-from shapely.geometry import box
+from shapely.geometry import box, shape
+from shapely.ops import unary_union
 
+from grid_core.app.core.enums import BoundaryType, GridType
 from grid_core.app.core.exceptions import ValidationError
 from grid_core.app.engines.mgrs import cover as mgrs_cover
 from grid_core.app.engines.mgrs_engine import MGRSEngine
+from grid_core.app.services.grid_service import GridService
 
 
 def _expand_mgrs_to_level(engine: MGRSEngine, addresses: list, target_level: int) -> set:
@@ -204,3 +207,57 @@ def test_mgrs_cover_geometry_compact_matches_full_cover():
     assert {cell.space_code: cell.bbox for cell in compact} == {
         cell.space_code: cell.bbox for cell in full
     }
+
+
+def test_mgrs_minimal_cover_compression_is_seamless_for_real_bbox():
+    """Regression for the 8 slivers in the L1 minimal cover."""
+    engine = MGRSEngine()
+    bbox = [122.40742498030322, 42.10167250558361, 125.31500652302742, 44.2443516523754]
+    target = box(*bbox)
+
+    intersect_cells = engine.cover_geometry(target.__geo_interface__, 1, "intersect")
+    intersect_union = unary_union(
+        [shape(engine.code_to_geometry(cell)) for cell in intersect_cells]
+    )
+    assert len(intersect_cells) == 590
+    assert target.difference(intersect_union).area <= 1e-12
+
+    minimal_cells = engine.cover_geometry(target.__geo_interface__, 1, "minimal")
+    assert len(minimal_cells) == 491
+    assert {cell.grid_level for cell in minimal_cells} == {0, 1}
+    assert any(cell.space_code == "51TWH" for cell in minimal_cells)
+
+    minimal_union = unary_union(
+        [shape(engine.code_to_geometry(cell)) for cell in minimal_cells]
+    )
+    assert target.difference(minimal_union).area <= 1e-12
+
+
+def test_mgrs_native_center_and_bbox_center_contract():
+    service = GridService()
+    point = [116.01, 39.01]
+    located = service.locate(GridType.MGRS, 1, point)
+
+    bbox_cells = service.cover(
+        GridType.MGRS, 1, None, [116.0, 39.0, 116.02, 39.02],
+        "intersect", BoundaryType.BBOX, "EPSG:4326",
+    )
+    bbox_cell = next(cell for cell in bbox_cells if cell.space_code == located.space_code)
+    assert bbox_cell.geometry is None
+    assert bbox_cell.center == pytest.approx(
+        [
+            (bbox_cell.bbox[0] + bbox_cell.bbox[2]) / 2.0,
+            (bbox_cell.bbox[1] + bbox_cell.bbox[3]) / 2.0,
+        ]
+    )
+
+    polygon_cells = service.cover(
+        GridType.MGRS, 1, None, [116.0, 39.0, 116.02, 39.02],
+        "intersect", BoundaryType.POLYGON, "EPSG:4326",
+    )
+    polygon_cell = next(cell for cell in polygon_cells if cell.space_code == located.space_code)
+    assert polygon_cell.geometry is not None
+    assert polygon_cell.center == pytest.approx(located.center)
+    assert located.center == pytest.approx(
+        MGRSEngine().code_to_center(located)
+    )

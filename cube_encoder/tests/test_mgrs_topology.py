@@ -2,10 +2,15 @@
 from __future__ import annotations
 
 import pytest
+from mgrs.core import MGRSError
 from shapely.geometry import box, shape
 from shapely.ops import unary_union
 
 from grid_core.app.core.exceptions import ValidationError
+from grid_core.app.engines import mgrs_engine as mgrs_engine_module
+from grid_core.app.engines.mgrs import cover as mgrs_cover
+from grid_core.app.engines.mgrs import geometry as mgrs_geometry
+from grid_core.app.engines.mgrs import topology as mgrs_topology
 from grid_core.app.engines.mgrs.address import parent_space_code
 from grid_core.app.engines.mgrs.domain import GridDomain
 from grid_core.app.engines.mgrs.geometry import cell_geometry_clipped
@@ -262,3 +267,86 @@ def test_cover_intersect_excludes_boundary_only_contact() -> None:
     cells = engine.cover_geometry(geometry, 3, "intersect")
     # A tiny polygon must select the single containing cell (and only that cell)
     assert len(cells) == 1
+
+
+# ---------------------------------------------------------------------------
+# Conversion failures: expected invalid candidates vs unexpected errors
+# ---------------------------------------------------------------------------
+
+
+def test_expected_mgrs_conversion_failure_skips_only_the_candidate(monkeypatch) -> None:
+    class InvalidNeighborConverter:
+        def UTMToMGRS(self, *args, **kwargs):
+            raise MGRSError("out of domain")
+
+        def toMGRS(self, *args, **kwargs):
+            raise MGRSError("out of domain")
+
+    addr = MGRSEngine().locate_space_code(10.0, 52.0, 2)
+    monkeypatch.setattr(mgrs_topology, "_converter", InvalidNeighborConverter())
+
+    assert MGRSEngine().neighbors(addr, 1) == []
+
+
+def test_unexpected_neighbor_conversion_error_is_not_swallowed(monkeypatch) -> None:
+    class BrokenNeighborConverter:
+        def UTMToMGRS(self, *args, **kwargs):
+            raise RuntimeError("neighbor conversion exploded")
+
+    addr = MGRSEngine().locate_space_code(10.0, 52.0, 2)
+    monkeypatch.setattr(mgrs_topology, "_converter", BrokenNeighborConverter())
+
+    with pytest.raises(RuntimeError, match="neighbor conversion exploded"):
+        MGRSEngine().neighbors(addr, 1)
+
+
+def test_unexpected_cover_seed_conversion_error_is_not_swallowed(monkeypatch) -> None:
+    class BrokenCoverConverter:
+        def toMGRS(self, *args, **kwargs):
+            raise RuntimeError("seed conversion exploded")
+
+    monkeypatch.setattr(mgrs_cover, "_converter", BrokenCoverConverter())
+
+    with pytest.raises(RuntimeError, match="seed conversion exploded"):
+        MGRSEngine().cover_geometry(box(116.38, 39.90, 116.40, 39.92).__geo_interface__, 2, "intersect")
+
+
+def test_locate_converts_mgrs_library_error_and_propagates_unexpected_errors(monkeypatch) -> None:
+    class BrokenEncoder:
+        def __init__(self, exc):
+            self.exc = exc
+
+        def toMGRS(self, *args, **kwargs):
+            raise self.exc
+
+    monkeypatch.setattr(mgrs_engine_module, "_converter", BrokenEncoder(MGRSError("bad point")))
+    with pytest.raises(ValidationError, match="Cannot encode"):
+        MGRSEngine().locate_space_code(10.0, 52.0, 2)
+
+    monkeypatch.setattr(mgrs_engine_module, "_converter", BrokenEncoder(RuntimeError("boom")))
+    with pytest.raises(RuntimeError, match="boom"):
+        MGRSEngine().locate_space_code(10.0, 52.0, 2)
+
+
+@pytest.mark.parametrize(
+    "lon_lat",
+    [(200.0, 0.0), (0.0, 95.0), (float("nan"), 0.0), (0.0, float("inf"))],
+)
+def test_locate_rejects_out_of_range_coordinates(lon_lat: tuple[float, float]) -> None:
+    with pytest.raises(ValidationError):
+        MGRSEngine().locate_space_code(lon_lat[0], lon_lat[1], 2)
+
+
+def test_ups_decode_failure_is_validation_error_but_unexpected_error_propagates(monkeypatch) -> None:
+    def fail_with(exc):
+        def converter(*args, **kwargs):
+            raise exc
+        return converter
+
+    monkeypatch.setattr(mgrs_geometry._converter, "toLatLon", fail_with(MGRSError("bad ups code")))
+    with pytest.raises(ValidationError, match="Cannot decode UPS MGRS code"):
+        mgrs_geometry._ups_raw_geometry("ZAE00", 1)
+
+    monkeypatch.setattr(mgrs_geometry._converter, "toLatLon", fail_with(RuntimeError("ups boom")))
+    with pytest.raises(RuntimeError, match="ups boom"):
+        mgrs_geometry._ups_raw_geometry("ZAE00", 1)

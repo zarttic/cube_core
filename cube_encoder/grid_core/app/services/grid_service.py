@@ -80,6 +80,10 @@ class GridService:
             raise ValidationError("Either geometry or bbox must be provided")
 
         if boundary_type == BoundaryType.BBOX:
+            # BBOX response contract: lightweight cells omit geometry and expose
+            # the bbox midpoint as center.  POLYGON responses (and locate) use
+            # each engine's native representative center.  Spatial ownership in
+            # the split jobs is decided from cell geometry/bbox, not this field.
             compact_cells = engine.cover_geometry_compact(
                 geometry=target_geometry, requested_grid_level=requested_grid_level, cover_mode=cover_mode
             )

@@ -1,7 +1,10 @@
 """MGRS UTM/UPS grid engine: implements BaseGridEngine with GridAddress protocol."""
 from __future__ import annotations
 
+import math
+
 import mgrs as mgrs_lib
+from mgrs.core import MGRSError
 
 from grid_core.app.core.exceptions import ValidationError
 from grid_core.app.engines.base import BaseGridEngine
@@ -54,9 +57,13 @@ class MGRSEngine(BaseGridEngine):
 
     def locate_space_code(self, lon: float, lat: float, requested_grid_level: int) -> GridAddress:
         precision = self._validate_precision(requested_grid_level)
+        if not math.isfinite(lon) or not -180.0 <= lon <= 180.0:
+            raise ValidationError(f"Cannot encode ({lon}, {lat}): longitude must be in [-180, 180]")
+        if not math.isfinite(lat) or not -90.0 <= lat <= 90.0:
+            raise ValidationError(f"Cannot encode ({lon}, {lat}): latitude must be in [-90, 90]")
         try:
             code = _converter.toMGRS(lat, lon, MGRSPrecision=precision)
-        except Exception as exc:
+        except MGRSError as exc:
             raise ValidationError(f"Cannot encode ({lon}, {lat}) at precision {precision}") from exc
         canonical = canonicalize_mgrs(code)
         return GridAddress(
