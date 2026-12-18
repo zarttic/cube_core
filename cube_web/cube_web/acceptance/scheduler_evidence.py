@@ -1,0 +1,320 @@
+"""Evaluate recorded #56 evidence offline without connecting to cluster services."""
+
+from __future__ import annotations
+
+import json
+import math
+from pathlib import Path
+from typing import Any
+
+TERMINAL = {"succeeded", "failed", "cancelled"}
+GRID_METHOD = {"geohash": "logical", "mgrs": "logical", "isea4h": "entity"}
+
+
+class EvidenceError(ValueError):
+    """Input is incomplete or not a valid comparable measurement."""
+
+
+def _seconds(value: Any, field: str) -> float:
+    if isinstance(value, bool) or not isinstance(value, (int, float)):
+        raise EvidenceError(f"{field} must be finite nonnegative seconds")
+    try:
+        seconds = float(value)
+    except OverflowError as exc:
+        raise EvidenceError(f"{field} is too large") from exc
+    if not math.isfinite(seconds) or seconds < 0:
+        raise EvidenceError(f"{field} must be finite nonnegative seconds")
+    return seconds
+
+
+def _integer(value: Any, field: str) -> int:
+    if isinstance(value, bool) or not isinstance(value, int) or value < 0:
+        raise EvidenceError(f"{field} must be a nonnegative integer")
+    return value
+
+
+def _label(value: Any, field: str) -> str:
+    if not isinstance(value, str) or not value.strip():
+        raise EvidenceError(f"{field} must be nonempty text")
+    return value.strip()
+
+
+def _rows(value: Any, field: str) -> list[dict[str, Any]]:
+    if not isinstance(value, list) or not value or not all(isinstance(row, dict) for row in value):
+        raise EvidenceError(f"{field} must be a nonempty object array")
+    return value
+
+
+def _elapsed(row: dict[str, Any], start: str, end: str, *, allow_equal: bool = True) -> float:
+    begin = _seconds(row.get(start), start)
+    finish = _seconds(row.get(end), end)
+    if finish < begin or (not allow_equal and finish == begin):
+        raise EvidenceError(f"{end} must follow {start}")
+    return finish - begin
+
+
+def _p95(samples: list[float]) -> float | None:
+    return sorted(samples)[math.ceil(0.95 * len(samples)) - 1] if samples else None
+
+
+def _load_report(trace: dict[str, Any]) -> dict[str, Any]:
+    tasks = _rows(trace.get("tasks"), "tasks")
+    samples = _rows(trace.get("snapshots"), "snapshots")
+    count = _integer(trace.get("target_scenes"), "target_scenes")
+    if count not in {10, 50, 100}:
+        raise EvidenceError("target_scenes must be one of 10, 50, 100")
+    task_ids = [_label(row.get("task_id"), "task_id") for row in tasks]
+    if len(set(task_ids)) != len(task_ids):
+        raise EvidenceError("task_id cannot repeat; record retries on the same task")
+    scene_keys = {
+        _label(row.get("source_fingerprint"), "source_fingerprint")
+        for row in tasks if row.get("kind") == "main"
+    }
+    main_count = sum(row.get("kind") == "main" for row in tasks)
+    if main_count != count:
+        raise EvidenceError("expected exactly target_scenes main inputs; record small jobs separately")
+
+    observed_at = _seconds(trace.get("observed_at"), "observed_at")
+    waits: list[float] = []
+    end_to_end: list[float] = []
+    starts: list[float] = []
+    small_starts: list[tuple[str, float]] = []
+    main_owners: set[str] = set()
+    main_tasks: list[dict[str, Any]] = []
+    main_succeeded = 0
+    finishes: list[float] = []
+    succeeded = failed = cancelled = 0
+    for row in tasks:
+        if row.get("kind") not in ("main", "small"):
+            raise EvidenceError("task kind must be main or small")
+        owner = _label(row.get("owner_key"), "owner_key")
+        if row["kind"] == "main":
+            main_owners.add(owner)
+            main_tasks.append(row)
+        submit = _seconds(row.get("submitted_at"), "submitted_at")
+        if submit > observed_at:
+            raise EvidenceError("submitted_at exceeds observed_at")
+        starts.append(submit)
+        state = row.get("status")
+        if not isinstance(state, str) or state not in (*TERMINAL, "queued", "running"):
+            raise EvidenceError("unknown task status")
+        started = row.get("worker_started_at") is not None
+        if (state in {"running", "succeeded"} and not started) or (state == "queued" and started):
+            raise EvidenceError("task status conflicts with worker_started_at evidence")
+        if started:
+            waits.append(_elapsed(row, "submitted_at", "worker_started_at"))
+            if row["worker_started_at"] > observed_at:
+                raise EvidenceError("worker_started_at exceeds observed_at")
+            if row["kind"] == "small":
+                small_starts.append((owner, row["worker_started_at"]))
+        if state in TERMINAL:
+            end_to_end.append(_elapsed(row, "submitted_at", "terminal_at"))
+            if row["terminal_at"] > observed_at:
+                raise EvidenceError("terminal_at exceeds observed_at")
+            if row.get("worker_started_at") is not None and row["worker_started_at"] > row["terminal_at"]:
+                raise EvidenceError("worker_started_at exceeds terminal_at")
+            if row["kind"] == "main":
+                finishes.append(row["terminal_at"])
+                main_succeeded += state == "succeeded"
+            succeeded += state == "succeeded"
+            failed += state == "failed"
+            cancelled += state == "cancelled"
+        elif row.get("terminal_at") is not None:
+            raise EvidenceError("nonterminal task cannot have terminal_at")
+    if observed_at <= min(starts):
+        raise EvidenceError("observation span must be positive")
+
+    worker_counts: list[int] = []
+    snapshot_times: list[float] = []
+    queue_counts: list[int] = []
+    earliest_worker_ids: set[str] = set()
+    seen_backlog = False
+    new_worker_jobs: set[str] = set()
+    previous = -1.0
+    max_wait = 0.0
+    for i, row in enumerate(samples):
+        at = _seconds(row.get("at"), "snapshot.at")
+        if at <= previous or at > observed_at:
+            raise EvidenceError("snapshots must be strictly ordered and within observation")
+        ids = row.get("active_worker_ids")
+        busy = row.get("busy_worker_ids")
+        if not isinstance(ids, list) or not isinstance(busy, list):
+            raise EvidenceError("snapshots require active_worker_ids and busy_worker_ids")
+        active = {_label(x, "worker_id") for x in ids}
+        assigned = {_label(x, "busy_worker_id") for x in busy}
+        if not assigned <= active:
+            raise EvidenceError("busy_worker_ids must be among active_worker_ids")
+        queued = _integer(row.get("queued"), "snapshot.queued")
+        if i == 0:
+            if at > min(starts) or queued:
+                raise EvidenceError("initial snapshot must precede submission and have an empty queue")
+            earliest_worker_ids = active
+        seen_backlog = seen_backlog or queued > 0
+        if seen_backlog and any(
+            task["submitted_at"] <= at and (task.get("terminal_at") is None or at < task["terminal_at"])
+            for task in tasks
+        ):
+            new_worker_jobs.update(assigned - earliest_worker_ids)
+        snapshot_times.append(at)
+        worker_counts.append(len(active))
+        queue_counts.append(queued)
+        max_wait = max(max_wait, _seconds(row.get("oldest_wait_seconds"), "snapshot.oldest_wait_seconds"))
+        previous = at
+
+    baseline = worker_counts[0]
+    peak = max(worker_counts)
+    unfinished = len(tasks) - succeeded - failed - cancelled
+    distinct_scenes = len(scene_keys)
+    load_start = min(starts)
+    observed_span = observed_at - load_start
+    accepted_per_second = len(tasks) / observed_span
+    succeeded_per_second = succeeded / observed_span
+    expanded = peak > baseline
+    last_terminal = max(
+        (row["terminal_at"] for row in tasks if row["status"] in TERMINAL), default=observed_at
+    )
+    drained = queue_counts[-1] == 0 and unfinished == 0 and previous >= last_terminal
+    drain_index = next(
+        (i for i, at in enumerate(snapshot_times) if at >= last_terminal and queue_counts[i] == 0), None
+    ) if drained else None
+    contracted = (
+        expanded and drain_index is not None and worker_counts[-1] <= baseline
+        and any(workers > baseline for workers in worker_counts[drain_index:-1])
+    )
+    other_user_started_during_backlog = any(
+        owner not in main_owners and any(
+            row["submitted_at"] <= at < row["terminal_at"]
+            and (row.get("worker_started_at") is None or at < row["worker_started_at"])
+            for row in main_tasks
+        )
+        for owner, at in small_starts
+    ) if len(finishes) == main_count else False
+    return {
+        "target_scenes": count,
+        "distinct_sources": distinct_scenes,
+        "repeated_main_inputs": main_count - distinct_scenes,
+        "total_tasks": len(tasks),
+        "succeeded": succeeded,
+        "main_succeeded": main_succeeded,
+        "failed": failed,
+        "cancelled": cancelled,
+        "unfinished": unfinished,
+        "failure_rate": failed / len(tasks),
+        "observed_seconds": observed_span,
+        "accepted_per_observed_second": accepted_per_second,
+        "succeeded_per_observed_second": succeeded_per_second,
+        "queue_peak": max(queue_counts),
+        "oldest_wait_seconds_peak": max_wait,
+        "queue_wait_p95_seconds": _p95(waits),
+        "terminal_p95_seconds": _p95(end_to_end),
+        "worker_counts": {"initial": baseline, "peak": peak, "final": worker_counts[-1]},
+        "expanded": expanded,
+        "new_workers_did_work": len(new_worker_jobs),
+        "drained": drained,
+        "contracted_after_drain": contracted,
+        "other_user_small_started_during_backlog": other_user_started_during_backlog,
+    }
+
+
+def _single_report(row: dict[str, Any]) -> dict[str, Any]:
+    grid = _label(row.get("grid"), "grid").lower()
+    if grid not in GRID_METHOD:
+        raise EvidenceError("unsupported grid")
+    if _integer(row.get("bands"), "bands") != 4:
+        raise EvidenceError("independent tests require the same four-band scene")
+    source = _label(row.get("source_fingerprint"), "source_fingerprint")
+    state = row.get("partition_status")
+    visible = row.get("output_visible_at")
+    if not isinstance(state, str) or state not in TERMINAL:
+        raise EvidenceError("independent partition must be terminal")
+    if state == "succeeded" and visible is None:
+        raise EvidenceError("succeeded partition requires output visibility evidence")
+    if state != "succeeded" and visible is not None:
+        raise EvidenceError("failed/cancelled partition cannot supply successful visibility evidence")
+    end_to_end = _elapsed(row, "submitted_at", "output_visible_at") if visible is not None else None
+    if state == "succeeded" and any(row.get(k) is None for k in ("first_worker_started_at", "last_worker_finished_at")):
+        raise EvidenceError("succeeded partition requires both worker window timestamps")
+    workers = (
+        _elapsed(row, "first_worker_started_at", "last_worker_finished_at")
+        if state == "succeeded" else None
+    )
+    if workers is not None and not (
+        row["submitted_at"] <= row["first_worker_started_at"] <= row["last_worker_finished_at"] <= visible
+    ):
+        raise EvidenceError("worker and output evidences must share a consistent clock")
+    if not isinstance(row.get("ingested"), bool) or not isinstance(row.get("published"), bool):
+        raise EvidenceError("ingested and published must be true or false")
+    ingested = row["ingested"]
+    published = row["published"]
+    if (published and not ingested) or (ingested and state != "succeeded"):
+        raise EvidenceError("publication requires successful ingest of a successful partition")
+    quality = row.get("quality")
+    unique_grid_count = 0
+    quality_seconds = rate = None
+    quality_pass = False
+    if quality is not None or state == "succeeded":
+        if not isinstance(quality, dict):
+            raise EvidenceError("successful partition requires quality evidence")
+        if visible is None or _seconds(quality.get("submitted_at"), "quality.submitted_at") < visible:
+            raise EvidenceError("quality cannot run before partition output is visible")
+        identifiers = quality.get("unique_grid_ids")
+        if not isinstance(identifiers, list):
+            raise EvidenceError("quality.unique_grid_ids must be an array of canonical grid identifiers")
+        unique_grid_count = len({_label(x, "quality grid id") for x in identifiers})
+        quality_seconds = _elapsed(quality, "submitted_at", "persisted_at", allow_equal=False)
+        rate = unique_grid_count / quality_seconds
+        quality_status = quality.get("status")
+        if quality_status not in ("pass", "warn", "fail", "error", "cancelled"):
+            raise EvidenceError("quality status must be terminal")
+        quality_pass = rate >= 2 and quality_status in ("pass", "warn")
+    return {
+        "grid": grid,
+        "partition_method": GRID_METHOD[grid],
+        "source_fingerprint": source,
+        "partition_status": state,
+        "end_to_end_seconds": end_to_end,
+        "worker_window_seconds": workers,
+        "end_to_end_at_most_10_seconds": end_to_end is not None and end_to_end <= 10,
+        "worker_window_at_most_10_seconds": workers is not None and workers <= 10,
+        "quality_unique_grid_count": unique_grid_count,
+        "quality_seconds": quality_seconds,
+        "quality_grids_per_second": rate,
+        "quality_at_least_2_grids_per_second": quality_pass,
+        "ingested": ingested,
+        "published": published,
+    }
+
+
+def assess_evidence(document: Any) -> dict[str, Any]:
+    if not isinstance(document, dict) or type(document.get("schema_version")) is not int or document["schema_version"] != 1:
+        raise EvidenceError("scheduler evidence schema_version must be 1")
+    loads = [_load_report(row) for row in _rows(document.get("load_runs"), "load_runs")]
+    if {r["target_scenes"] for r in loads} != {10, 50, 100} or len(loads) != 3:
+        raise EvidenceError("exactly one trace is required for each load: 10, 50, 100")
+    singles = [_single_report(row) for row in _rows(document.get("independent_runs"), "independent_runs")]
+    if {r["grid"] for r in singles} != set(GRID_METHOD) or len(singles) != 3:
+        raise EvidenceError("exactly one independent result is required for each production grid")
+    if len({r["source_fingerprint"] for r in singles}) != 1:
+        raise EvidenceError("independent runs must share the same source fingerprint")
+    return {
+        "schema_version": 1,
+        "load_runs": sorted(loads, key=lambda row: row["target_scenes"]),
+        "independent_runs": singles,
+        "observed_load_gates_pass": all(
+            r["expanded"] and r["new_workers_did_work"] > 0 and r["contracted_after_drain"]
+            and r["succeeded"] == r["total_tasks"] and r["main_succeeded"] == r["target_scenes"]
+            and r["other_user_small_started_during_backlog"]
+            for r in loads
+        ),
+        "observed_independent_gates_pass": all(
+            r["end_to_end_at_most_10_seconds"] and r["worker_window_at_most_10_seconds"]
+            and r["quality_at_least_2_grids_per_second"] and r["ingested"] and r["published"]
+            for r in singles
+        ),
+        # This report alone cannot establish failure recovery or data integrity.
+        "unverified_by_report": ["fault_recovery", "grid_and_pixel_parity", "isolation", "clock_sync", "resource_peaks"],
+    }
+
+
+def read_evidence(path: Path) -> dict[str, Any]:
+    return assess_evidence(json.loads(path.read_text(encoding="utf-8")))
