@@ -330,19 +330,27 @@ def _time_bucket_consistency(context: RuleContext) -> Iterable[QualityFinding]:
 
 
 def _asset_readability(context: RuleContext) -> Iterable[QualityFinding]:
-    for row in _rows(
+    rows = _rows(
         context,
         "SELECT source_asset_id, cog_uri, source_uri, source_format, checksum "
         "FROM partition_dataset_assets a WHERE dataset_id = %s AND EXISTS ("
         "SELECT 1 FROM partition_indexes i WHERE i.dataset_id = a.dataset_id "
         "AND i.output_version = %s AND i.source_asset_id = a.source_asset_id)",
-    ):
+    )
+    yield from evaluate_asset_readability_rows(rows, data_type=context.data_type, object_reader=context.object_reader)
+
+
+def evaluate_asset_readability_rows(
+    rows: Iterable[Mapping[str, Any]], *, data_type: str, object_reader: Any,
+) -> Iterable[QualityFinding]:
+    """Compute source checks from version-scoped rows; no database access."""
+    for row in rows:
         source_asset_id = row["source_asset_id"]
         source_uri = str(row.get("source_uri") or "")
         source_format = str(row.get("source_format") or "")
-        object_uri = source_uri if context.data_type == "carbon" else str(row.get("cog_uri") or source_uri)
+        object_uri = source_uri if data_type == "carbon" else str(row.get("cog_uri") or source_uri)
         source_contract_valid = True
-        if context.data_type == "carbon":
+        if data_type == "carbon":
             allowed = {
                 "netcdf": (".nc", ".nc4"),
                 "hdf5": (".h5", ".hdf", ".hdf5"),
@@ -378,7 +386,7 @@ def _asset_readability(context: RuleContext) -> Iterable[QualityFinding]:
                 field="checksum",
             )
         if source_contract_valid and checksum_valid:
-            if context.object_reader is None:
+            if object_reader is None:
                 yield QualityFinding(
                     "object_reader_unavailable",
                     "quality object reader is unavailable",
@@ -387,7 +395,7 @@ def _asset_readability(context: RuleContext) -> Iterable[QualityFinding]:
                 )
                 continue
             try:
-                context.object_reader.inspect(object_uri, source_format, expected_checksum=checksum)
+                object_reader.inspect(object_uri, source_format, expected_checksum=checksum)
             except Exception as exc:
                 yield QualityFinding(
                     "source_object_unreadable",

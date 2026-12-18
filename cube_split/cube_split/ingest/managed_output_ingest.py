@@ -198,7 +198,19 @@ def _geometry(row: dict[str, Any]) -> dict[str, Any]:
     return value
 
 
-def _ingest_raster(conn: Any, snapshot: dict[str, Any], version: str, job_id: str, *, entity: bool) -> ManagedIngestResult:
+@dataclass(frozen=True)
+class ManagedRasterRows:
+    dataset_id: str
+    sensor: str
+    raw: list[RawAssetRecord]
+    cube: list[CubeFactRecord]
+    entity_tiles: list[dict[str, Any]]
+
+
+def prepare_managed_raster_rows(
+    snapshot: dict[str, Any], version: str, job_id: str, *, entity: bool,
+) -> ManagedRasterRows:
+    """Plan all winners and rows for one immutable output without SQL writes."""
     asset_scenes = _asset_scene_map(snapshot)
     dataset = snapshot["dataset"]
     dataset_attributes = dataset.get("attributes") or {}
@@ -264,18 +276,22 @@ def _ingest_raster(conn: Any, snapshot: dict[str, Any], version: str, job_id: st
             json.dumps({"winner_scene_id": str(winner_scene["scene_id"]), "candidate_scene_ids": candidate_scene_ids, "rule": "quality_approved_output"}),
             "quality_approved_output", version, job_id,
         ))
+    return ManagedRasterRows(dataset["dataset_id"], sensor, list(raw.values()), facts, entity_rows)
+
+
+def _ingest_raster(conn: Any, snapshot: dict[str, Any], version: str, job_id: str, *, entity: bool) -> ManagedIngestResult:
+    rows = prepare_managed_raster_rows(snapshot, version, job_id, entity=entity)
     ensure_tables_postgres(conn)
-    upsert_raw_assets_postgres(conn, list(raw.values()))
-    upsert_cube_facts_postgres(conn, facts)
+    upsert_raw_assets_postgres(conn, rows.raw)
+    upsert_cube_facts_postgres(conn, rows.cube)
     targets = ["rs_raw_scene_asset", "rs_cube_cell_fact"]
-    counts = {"rs_raw_scene_asset": len(raw), "rs_cube_cell_fact": len(facts)}
+    counts = {"rs_raw_scene_asset": len(rows.raw), "rs_cube_cell_fact": len(rows.cube)}
     if entity:
         _ensure_entity_tables_postgres(conn)
-        _upsert_entity_tiles_postgres(conn, entity_rows, dataset["dataset_id"], sensor, version, job_id)
+        _upsert_entity_tiles_postgres(conn, rows.entity_tiles, rows.dataset_id, rows.sensor, version, job_id)
         targets.append("rs_entity_tile_asset")
-        counts["rs_entity_tile_asset"] = len(entity_rows)
+        counts["rs_entity_tile_asset"] = len(rows.entity_tiles)
     return ManagedIngestResult(tuple(targets), counts)
-
 
 def _ingest_product(conn: Any, snapshot: dict[str, Any], version: str, job_id: str) -> ManagedIngestResult:
     asset_scenes = _asset_scene_map(snapshot)

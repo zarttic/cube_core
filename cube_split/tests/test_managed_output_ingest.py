@@ -383,3 +383,111 @@ def test_load_snapshot_rejects_index_without_grid_cell() -> None:
 
     with pytest.raises(RuntimeError, match="has no grid cell"):
         _load_snapshot(FakeConn(), "ds", "ds", "v1", ("S1",))
+
+
+
+def _entity_snapshot():
+    geometry = {
+        "type": "Polygon",
+        "coordinates": [[[116.0, 39.0], [116.1, 39.0], [116.15, 39.05], [116.1, 39.1],
+                         [116.0, 39.1], [115.95, 39.05], [116.0, 39.0]]],
+    }
+    snapshot = _snapshot("radar", "entity", geometry)
+    snapshot["output"].update(dataset_id="partition-output-a", output_version="version-a", status="completed")
+    snapshot["indexes"][0].update(dataset_id="partition-output-a", output_version="version-a")
+    return snapshot
+
+
+def test_remote_raster_preparation_matches_local_winners_and_strips_unneeded_payload(monkeypatch):
+    from cube_split.ingest import ray_ingest_prepare as remote
+
+    snapshot = _entity_snapshot()
+    snapshot["indexes"][0]["private_attribute"] = "not used"
+    later = dict(snapshot["indexes"][0], source_asset_id="asset-b", acquisition_time="2026-01-03T00:00:00Z",
+                 value_ref_uri="s3://cube/tile-b.tif")
+    snapshot["indexes"].append(later)
+    snapshot["scene_assets"].append({
+        "asset_id": "asset-b", "scene_id": "scene-b", "acquisition_time": "2026-01-03T00:00:00Z",
+    })
+
+    def complete(_ray, worker, payloads, **args):
+        assert args["granted_slots"] == 1
+        assert args["worker_resource"] == "isolated_slot"
+        assert len(payloads) == 1
+        assert "private_attribute" not in payloads[0].snapshot["indexes"][0]
+        return [worker(payloads[0])]
+
+    monkeypatch.setattr(remote, "run_read_only_shards", complete)
+    actual = remote.prepare_raster_on_ray(
+        object(), snapshot, dataset_id="dataset-a", output_dataset_id="partition-output-a",
+        output_version="version-a", job_id="job-a", scene_ids=("scene-a", "scene-b"), entity=True,
+        worker_resource="isolated_slot", granted_slots=1, lease_alive=lambda: True, timeout_seconds=3,
+    )
+    expected = managed.prepare_managed_raster_rows(snapshot, "version-a", "job-a", entity=True)
+    assert actual == expected
+    assert len(actual.cube) == 1
+    assert len(actual.entity_tiles) == 2
+
+
+def test_remote_raster_preparation_refuses_wrong_result_identity(monkeypatch):
+    from cube_split.ingest import ray_ingest_prepare as remote
+
+    snapshot = _entity_snapshot()
+    expected = managed.prepare_managed_raster_rows(snapshot, "version-a", "job-a", entity=True)
+    monkeypatch.setattr(remote, "run_read_only_shards", lambda *_a, **_kw: [
+        ("dataset-a", "partition-output-a", "other-version", "job-a", expected),
+    ])
+    with pytest.raises(RuntimeError, match="different output identity"):
+        remote.prepare_raster_on_ray(
+            object(), snapshot, dataset_id="dataset-a", output_dataset_id="partition-output-a",
+        output_version="version-a", job_id="job-a", scene_ids=("scene-a", "scene-b"), entity=True,
+            worker_resource="isolated_slot", granted_slots=1, lease_alive=lambda: True, timeout_seconds=3,
+        )
+
+@pytest.mark.parametrize("mutation", [
+    lambda s: s["output"].update(output_version="old"),
+    lambda s: s["output"].update(status="running"),
+    lambda s: s["indexes"][0].update(dataset_id="another-output"),
+    lambda s: s["indexes"][0].update(output_version="old"),
+    lambda s: s["dataset"].update(data_type="carbon"),
+    lambda s: s["dataset"].update(attributes={"sensor": {"not": "text"}}),
+    lambda s: s["output"].update(dataset_id="different-output-dataset"),
+])
+def test_remote_raster_preparation_rejects_unbound_or_unsupported_snapshot(monkeypatch, mutation):
+    from cube_split.ingest import ray_ingest_prepare as remote
+
+    snapshot = _entity_snapshot()
+    mutation(snapshot)
+    monkeypatch.setattr(remote, "run_read_only_shards", lambda *_a, **_kw: pytest.fail("no Ray submission permitted"))
+    with pytest.raises(ValueError, match="selected output|selected completed|not eligible"):
+        remote.prepare_raster_on_ray(
+            object(), snapshot, dataset_id="dataset-a", output_dataset_id="partition-output-a",
+        output_version="version-a", job_id="job-a", scene_ids=("scene-a", "scene-b"), entity=True,
+            worker_resource="isolated_slot", granted_slots=1, lease_alive=lambda: True, timeout_seconds=3,
+        )
+
+
+def test_remote_raster_rejects_secret_fragment_and_preserves_normal_window(monkeypatch):
+    from cube_split.ingest import ray_ingest_prepare as remote
+
+    snapshot = _snapshot()
+    snapshot["output"].update(dataset_id="output", output_version="v", status="completed")
+    snapshot["indexes"][0].update(dataset_id="output", output_version="v")
+    calls = []
+
+    def complete(_ray, worker, payloads, **_kw):
+        calls.append(len(payloads))
+        return [worker(payloads[0])]
+
+    monkeypatch.setattr(remote, "run_read_only_shards", complete)
+    arguments = dict(
+        dataset_id="dataset-a", output_dataset_id="output", output_version="v",
+        job_id="job", scene_ids=("scene-a",), entity=False, worker_resource="slot", granted_slots=1,
+        lease_alive=lambda: True, timeout_seconds=1,
+    )
+    expected = managed.prepare_managed_raster_rows(snapshot, "v", "job", entity=False)
+    assert remote.prepare_raster_on_ray(object(), snapshot, **arguments) == expected
+    snapshot["indexes"][0]["value_ref_uri"] = "s3://cube/source.tif#token=example"
+    with pytest.raises(ValueError, match="not eligible"):
+        remote.prepare_raster_on_ray(object(), snapshot, **arguments)
+    assert calls == [1]
