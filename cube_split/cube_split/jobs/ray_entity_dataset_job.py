@@ -443,10 +443,15 @@ def _write_entity_tile_band(
             transform=source.window_transform(source_window),
             invert=True,
         )
-        valid = inside & (source_mask != 0)
-        data = np.where(valid, data, np.asarray(fill, dtype=data.dtype))
+        # Both masks and the data block are owned by this read. Reuse them
+        # instead of allocating another data block and an int64 mask.
+        np.logical_and(inside, source_mask, out=inside)
+        source_mask.fill(0)
+        source_mask[inside] = 255
+        np.logical_not(inside, out=inside)
+        data[0, inside] = fill
         destination.write(data, window=block)
-        destination.write_mask(np.where(valid, 255, 0).astype("uint8"), window=block)
+        destination.write_mask(source_mask, window=block)
 
 
 def _stream_entity_tile(
@@ -1722,6 +1727,19 @@ def run_entity_dataset_jobs(
     exhausted = False
     peak_in_flight = 0
     planning_elapsed = 0.0
+    # Bound lookahead to the initial dispatch window. Prioritize large
+    # tiles across bands, preserving task_index for deterministic merging.
+    if adaptive_enabled and asset_parallelism > 1 and len(groups) > 1:
+        from itertools import chain, islice
+
+        planning_started = perf_counter()
+        first_wave = sorted(
+            islice(task_iterator, max_in_flight),
+            key=lambda item: item[1]["estimated_pixels"],
+            reverse=True,
+        )
+        task_iterator = chain(first_wave, task_iterator)
+        planning_elapsed += perf_counter() - planning_started
     execution_started: float | None = None
     wait_timeout = _entity_wait_timeout()
     try:
