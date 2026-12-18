@@ -405,8 +405,9 @@ class OpenGaussIngestRepository:
                 if invalid:
                     raise IngestConflict(f"scenes do not belong to dataset {request.dataset_id}: {sorted(invalid)}")
                 cur.execute(
-                    "INSERT INTO ingest_runs (ingest_run_id,partition_run_id,dataset_id,status,requested_by) VALUES (%s,%s,%s,'queued',%s) ON CONFLICT (ingest_run_id) DO NOTHING",
-                    (ingest_run_id, request.partition_run_id, request.dataset_id, request.requested_by),
+                    "INSERT INTO ingest_runs (ingest_run_id,partition_run_id,dataset_id,status,requested_by) "
+                    "SELECT %s,%s,%s,'queued',%s WHERE NOT EXISTS (SELECT 1 FROM ingest_runs WHERE ingest_run_id = %s)",
+                    (ingest_run_id, request.partition_run_id, request.dataset_id, request.requested_by, ingest_run_id),
                 )
                 if cur.rowcount != 1:
                     raise IngestConflict(f"ingest run {ingest_run_id} already exists")
