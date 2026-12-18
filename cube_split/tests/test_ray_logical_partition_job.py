@@ -1,8 +1,11 @@
 from __future__ import annotations
 
+import gzip
 import json
 import sys
+import time
 from argparse import Namespace
+from datetime import UTC, datetime
 from pathlib import Path
 from types import SimpleNamespace
 
@@ -14,11 +17,14 @@ from cube_web.services.partition_contracts import OutputIdentity, make_output_id
 
 import cube_split.jobs.ray_logical_chunk_job as logical_chunk_job
 from cube_split.jobs.cancellation import shutdown_ray_if_needed
-from cube_split.jobs.logical_chunk_codec import compress_logical_chunk, logical_chunk_id, serialize_logical_chunk_rows
+from cube_split.jobs.logical_chunk_checkpoint import build_checkpoint_record, chunk_input_fingerprint
+from cube_split.jobs.logical_chunk_codec import compress_logical_chunk, logical_chunk_id, logical_chunk_id_for_value, serialize_logical_chunk_rows
 from cube_split.jobs.ray_logical_chunk_job import (
+    _parse_utc_timestamp,
     _persist_chunk_rows,
     _plan_logical_chunk,
     _time_bucket,
+    _worker_timing,
     logical_output_id,
     run_logical_chunk_jobs,
 )
@@ -222,6 +228,116 @@ def test_logical_chunk_scheduler_respects_worker_container_limit(monkeypatch):
     assert len(outcomes[0]["result"]["chunks"]) == 5
 
 
+class _RetryingLogicalChunkRemote:
+    def __init__(self, func, ray):
+        self._func = func
+        self._ray = ray
+
+    def options(self, **kwargs):
+        return self
+
+    def remote(self, value):
+        self._ray.events.append(("submit", value["name"]))
+        return _FakeObjectRef(self._func(value))
+
+
+class _RetryingLogicalChunkRay(_FakeRay):
+    def __init__(self, fail_names):
+        super().__init__()
+        self.fail_names = set(fail_names)
+        self.failed: set[str] = set()
+        self.events: list[tuple[str, str]] = []
+        self.get_calls: list[str] = []
+
+    def remote(self, func):
+        return _RetryingLogicalChunkRemote(func, self)
+
+    def wait(self, pending, num_returns=1, timeout=1.0):
+        return pending[:num_returns], pending[num_returns:]
+
+    def get(self, ref):
+        value = ref.value
+        self.get_calls.append(value["name"])
+        if value["name"] in self.fail_names and value["name"] not in self.failed:
+            self.failed.add(value["name"])
+            raise RuntimeError("transient logical receipt failure")
+        return value
+
+
+def test_logical_batch_driver_reports_budget_peak_completed_and_retries_once(monkeypatch):
+    monkeypatch.setenv("CUBE_LOGICAL_CHUNK_MAX_RETRIES", "1")
+    fake_ray = _RetryingLogicalChunkRay({"dataset-a:1"})
+    monkeypatch.setitem(sys.modules, "ray", fake_ray)
+
+    def logical_values(payload):
+        dataset_id = payload["dataset"]["dataset_id"]
+        for index in range(3):
+            yield {"name": f"{dataset_id}:{index}"}
+
+    worker_timing = {
+        "scope": "logical_worker", "started_at": "2026-07-21T00:00:00Z",
+        "finished_at": "2026-07-21T00:10:00Z", "elapsed_sec": 600.0,
+        "phases": {}, "counters": {}, "attributes": {"partition_method": "logical"},
+    }
+
+    def plan(value):
+        return {
+            "chunk_id": value["name"],
+            "timing": {**worker_timing, "attributes": dict(worker_timing["attributes"])},
+        }
+
+    monkeypatch.setattr("cube_split.jobs.ray_logical_chunk_job._logical_task_values", logical_values)
+    monkeypatch.setattr("cube_split.jobs.ray_logical_chunk_job._plan_logical_chunk", plan)
+
+    outcomes = run_logical_chunk_jobs([
+        {
+            "dataset": {"dataset_id": dataset_id},
+            "task_id": f"task-{dataset_id}",
+            "output_version": "v1",
+            "grid_type": "geohash",
+            "requested_grid_level": 5,
+            "worker_container_limit": 2,
+            "ray_address": "auto",
+        }
+        for dataset_id in ("dataset-a", "dataset-b")
+    ], runtime_env=None)
+
+    assert [len(outcome["result"]["chunks"]) for outcome in outcomes] == [3, 3]
+    driver_records = [
+        outcome["result"]["timings"]["driver"]
+        for outcome in outcomes if "driver" in outcome["result"]["timings"]
+    ]
+    assert len(driver_records) == 1
+    driver = driver_records[0]
+    assert driver["scope"] == "logical_batch_driver"
+    assert driver["attributes"]["partition_method"] == "logical"
+    assert driver["attributes"]["max_in_flight"] == 2
+    assert driver["attributes"]["in_flight_budget"] == 2
+    assert driver["attributes"]["in_flight_peak"] == 2
+    assert driver["attributes"]["worker_container_limit"] == 2
+    assert driver["counters"]["ray_task_submit_count"] == 7
+    assert driver["counters"]["ray_task_completed_count"] == 6
+    assert driver["counters"]["ray_task_retry_count"] == 1
+    assert driver["counters"]["ray_wait_batch_count"] == 7
+    assert driver["counters"]["ray_ready_ref_count"] == 7
+    # Driver wall time comes from its own monotonic clock; huge worker timings
+    # must not be summed into it, and the driver record is emitted once per batch.
+    assert driver["elapsed_sec"] < 600.0
+    assert driver["elapsed_sec"] >= 0.0
+    for outcome in outcomes:
+        for worker in outcome["result"]["timings"]["workers"]:
+            assert worker["scope"] == "logical_worker"
+        assert "batch_driver" not in outcome["result"]["timings"]
+
+
+def test_logical_worker_timing_marks_partition_method():
+    timing = _worker_timing({"shard_id": "asset-a:0", "asset": {"source_asset_id": "asset-a"}}).finish()
+    assert timing["scope"] == "logical_worker"
+    assert timing["attributes"]["partition_method"] == "logical"
+    assert timing["attributes"]["shard_id"] == "asset-a:0"
+    assert timing["attributes"]["source_asset_id"] == "asset-a"
+
+
 def test_chunk_task_groups_by_actor_keeps_asset_groups_together():
     groups = [
         [{"asset_path": "/source/a.tif", "space_code": "35f4"}],
@@ -310,6 +426,39 @@ def test_logical_chunk_time_bucket_uses_utc_date():
     assert _time_bucket("2026-07-21T07:15:25+08:00", "day") == "20260720"
 
 
+def test_logical_chunk_time_bucket_boundaries_treat_naive_as_utc():
+    assert _time_bucket("2026-07-21T00:15:25+08:00", "hour") == "2026072016"
+    assert _time_bucket("2026-07-21T23:30:00-05:00", "day") == "20260722"
+    assert _time_bucket("2026-07-31T23:59:59-01:00", "month") == "202608"
+    assert _time_bucket("2026-07-21T23:59:59", "second") == "20260721235959"
+    assert _time_bucket("2026-07-21T23:30:00Z", "day") == "20260721"
+    assert _time_bucket("2026-07-21T23:30:00", "day") == "20260721"
+    assert _parse_utc_timestamp("2026-07-21T07:15:25+08:00") == datetime(2026, 7, 20, 23, 15, 25, tzinfo=UTC)
+    parsed = _parse_utc_timestamp("2026-07-21T07:15:25")
+    assert parsed.tzinfo is UTC
+    assert parsed == datetime(2026, 7, 21, 7, 15, 25, tzinfo=UTC)
+
+
+def test_logical_chunk_naive_time_does_not_depend_on_machine_timezone():
+    assert _time_bucket("2026-07-21T23:30:00", "day") == "20260721"
+    if not hasattr(time, "tzset"):
+        return
+    import os
+
+    previous = os.environ.get("TZ")
+    os.environ["TZ"] = "Pacific/Kiritimati"
+    time.tzset()
+    try:
+        assert _time_bucket("2026-07-21T00:30:00", "day") == "20260721"
+        assert _parse_utc_timestamp("2026-07-21T00:30:00").hour == 0
+    finally:
+        if previous is None:
+            os.environ.pop("TZ", None)
+        else:
+            os.environ["TZ"] = previous
+        time.tzset()
+
+
 def test_logical_chunk_compression_is_deterministic():
     content = b'{"kind":"indexes","row":{"output_id":"output-1"}}\n'
     compressed = compress_logical_chunk(content)
@@ -357,6 +506,7 @@ class _CountingStCodeSDK:
     def __init__(self, cells: list[_FakeStCodeCell]) -> None:
         self._cells = cells
         self.st_code_calls: list[str] = []
+        self.st_code_args: list[tuple[object, object, object]] = []
 
     def cover(self, **kwargs):
         return list(self._cells)
@@ -366,6 +516,7 @@ class _CountingStCodeSDK:
 
     def generate_st_code(self, *, address, timestamp, time_granularity):
         self.st_code_calls.append(address.space_code)
+        self.st_code_args.append((address, timestamp, time_granularity))
         return _FakeStCodeValue(f"st:{address.space_code}")
 
 
@@ -436,6 +587,193 @@ def test_plan_logical_chunk_computes_st_code_once_per_cell(monkeypatch):
         st_codes_by_cell.setdefault(row["space_code"], set()).add(row["st_code"])
     assert st_codes_by_cell == {"wzz00001": {"st:wzz00001"}, "wzz00002": {"st:wzz00002"}}
     assert len(index_rows) == len(cells) * len(bands)
+
+
+def _install_fake_logical_plan_io(monkeypatch, sdk) -> dict[str, bytes]:
+    monkeypatch.setattr("cube_split.runtime_config.postgres_dsn", lambda: "")
+    uploaded: dict[str, bytes] = {}
+
+    class _MissingObject(Exception):
+        code = "NoSuchKey"
+
+    class _FakeMinio:
+        def __init__(self, *args, **kwargs) -> None:
+            pass
+
+        def stat_object(self, bucket, key):
+            raise _MissingObject(key)
+
+        def put_object(self, bucket, key, data, length, content_type=None, metadata=None):
+            uploaded[key] = data.getvalue()
+
+    monkeypatch.setattr("grid_core.sdk.CubeEncoderSDK", lambda: sdk)
+    monkeypatch.setattr("minio.Minio", _FakeMinio)
+    monkeypatch.setattr(
+        "cube_split.runtime_config.minio_settings",
+        lambda: SimpleNamespace(endpoint="localhost:9000", access_key="key", secret_key="secret", secure=False, bucket="cube"),
+    )
+    monkeypatch.setattr(
+        "cube_split.jobs.ray_logical_chunk_job._persist_chunk_rows",
+        lambda **kwargs: {"grid_cells": 0, "tiles": 0, "indexes": 0},
+        raising=False,
+    )
+    monkeypatch.setattr(
+        "cube_split.jobs.ray_logical_chunk_job._stage_chunk_rows",
+        lambda **kwargs: None,
+        raising=False,
+    )
+    return uploaded
+
+
+def _logical_plan_value(
+    *, time_start: str, cover_mode: str = "intersect", requested_grid_level: int = 4,
+    bbox: tuple[float, float, float, float] = (114.0, 33.0, 114.2, 33.2),
+) -> dict:
+    bands = [
+        {"source_asset_id": "asset-a", "band_code": "B01", "attributes": {"band_unit_id": "unit-1"}},
+        {"source_asset_id": "asset-a", "band_code": "B02", "attributes": {"band_unit_id": "unit-2"}},
+    ]
+    return {
+        "dataset": {"dataset_id": "dataset-a", "bands": bands},
+        "asset": {
+            "source_asset_id": "asset-a", "bbox": list(bbox),
+            "time_start": time_start, "cog_uri": "s3://cube/cube/x.tif",
+        },
+        "output_version": "version-a",
+        "grid_type": "geohash",
+        "requested_grid_level": requested_grid_level,
+        "cover_mode": cover_mode,
+        "time_granularity": "day",
+        "shard_id": "asset-a:0",
+        "shards": [list(bbox)],
+    }
+
+
+def _decode_uploaded_rows(uploaded: dict[str, bytes]) -> list[dict]:
+    assert len(uploaded) == 1
+    content = gzip.decompress(next(iter(uploaded.values()))).decode("utf-8")
+    return [json.loads(line) for line in content.splitlines()]
+
+
+def test_plan_logical_chunk_parses_time_once_and_preserves_raw_acquisition_time(monkeypatch):
+    cells = [_FakeStCodeCell("wzz00001"), _FakeStCodeCell("wzz00002")]
+    sdk = _CountingStCodeSDK(cells)
+    uploaded = _install_fake_logical_plan_io(monkeypatch, sdk)
+    parses: list[str] = []
+    original_parse = logical_chunk_job._parse_utc_timestamp
+
+    def counting_parse(value: str) -> datetime:
+        parses.append(value)
+        return original_parse(value)
+
+    monkeypatch.setattr(logical_chunk_job, "_parse_utc_timestamp", counting_parse)
+    raw_time = "2026-07-21T07:15:25+08:00"
+
+    _plan_logical_chunk(_logical_plan_value(time_start=raw_time))
+
+    assert parses == [raw_time]
+    assert len(sdk.st_code_args) == len(cells)
+    for _address, timestamp, granularity in sdk.st_code_args:
+        assert timestamp == datetime(2026, 7, 20, 23, 15, 25, tzinfo=UTC)
+        assert timestamp.tzinfo is UTC
+        assert granularity == "day"
+    rows = _decode_uploaded_rows(uploaded)
+    tiles = [record["row"] for record in rows if record["kind"] == "tiles"]
+    indexes = [record["row"] for record in rows if record["kind"] == "indexes"]
+    assert tiles and indexes
+    assert all(row["time_bucket"] == "20260720" for row in tiles + indexes)
+    assert all(row["acquisition_time"] == raw_time for row in indexes)
+
+
+def test_logical_task_values_cache_one_parse_per_asset_and_preserve_identity(monkeypatch):
+    monkeypatch.setenv("CUBE_LOGICAL_SHARDS_PER_TASK", "1")
+    payload = {
+        "dataset": {
+            "dataset_id": "dataset-a",
+            "assets": [{
+                "source_asset_id": "asset-a",
+                "bbox": [114.0, 33.0, 122.0, 41.0],
+                "time_start": "2026-07-21T00:30:00",
+                "cog_uri": "s3://cube/cube/x.tif",
+            }],
+            "bands": [
+                {"source_asset_id": "asset-a", "band_code": "B01", "attributes": {"band_unit_id": "unit-1"}},
+                {"source_asset_id": "asset-a", "band_code": "B02", "attributes": {"band_unit_id": "unit-2"}},
+            ],
+        },
+        "task_id": "task-a",
+        "output_version": "version-a",
+        "grid_type": "geohash",
+        "requested_grid_level": 4,
+        "cover_mode": "intersect",
+        "time_granularity": "day",
+    }
+    parses: list[str] = []
+    original_parse = logical_chunk_job._parse_utc_timestamp
+
+    def counting_parse(value: str) -> datetime:
+        parses.append(value)
+        return original_parse(value)
+
+    monkeypatch.setattr(logical_chunk_job, "_parse_utc_timestamp", counting_parse)
+    values = list(logical_chunk_job._logical_task_values(payload))
+
+    assert len(values) >= 2
+    assert parses == ["2026-07-21T00:30:00"]
+    for value in values:
+        assert value["asset_time_utc"] == datetime(2026, 7, 21, 0, 30, tzinfo=UTC)
+        stripped = {key: item for key, item in value.items() if key != "asset_time_utc"}
+        assert logical_chunk_id_for_value(value) == logical_chunk_id_for_value(stripped)
+        assert chunk_input_fingerprint(value) == chunk_input_fingerprint(stripped)
+        record = build_checkpoint_record(
+            value=value, chunk_id=logical_chunk_id_for_value(value),
+            checksum="0" * 64, byte_size=1, counts={},
+        )
+        assert record["chunk_id"] == logical_chunk_id_for_value(stripped)
+
+    cells = [_FakeStCodeCell("wzz00001")]
+    sdk = _CountingStCodeSDK(cells)
+    uploaded = _install_fake_logical_plan_io(monkeypatch, sdk)
+    parses.clear()
+    _plan_logical_chunk(values[0])
+    assert parses == []
+    index_rows = [record["row"] for record in _decode_uploaded_rows(uploaded) if record["kind"] == "indexes"]
+    assert index_rows
+    assert all(row["acquisition_time"] == "2026-07-21T00:30:00" for row in index_rows)
+    assert all(row["time_bucket"] == "20260721" for row in index_rows)
+
+
+def test_plan_logical_chunk_st_uses_real_cell_level(monkeypatch):
+    cells = [
+        _FakeStCodeCell("35f04", grid_level=2),
+        _FakeStCodeCell("35f05", grid_level=2),
+    ]
+    sdk = _CountingStCodeSDK(cells)
+    uploaded = _install_fake_logical_plan_io(monkeypatch, sdk)
+    raw_time = "2026-07-21T23:30:00"
+    value = _logical_plan_value(
+        time_start=raw_time, cover_mode="minimal", requested_grid_level=5,
+        bbox=(114.0, 33.0, 114.2, 33.2),
+    )
+
+    _plan_logical_chunk(value)
+
+    assert len(sdk.st_code_args) == len(cells)
+    for address, timestamp, granularity in sdk.st_code_args:
+        assert address.grid_level == 2
+        assert timestamp.tzinfo is UTC
+        assert timestamp == datetime(2026, 7, 21, 23, 30, tzinfo=UTC)
+        assert granularity == "day"
+    rows = _decode_uploaded_rows(uploaded)
+    index_rows = [record["row"] for record in rows if record["kind"] == "indexes"]
+    assert index_rows
+    assert all(int(row["grid_level"]) == 2 for row in index_rows)
+    assert all(row["time_bucket"] == "20260721" for row in index_rows)
+    assert all(row["acquisition_time"] == raw_time for row in index_rows)
+    st_by_cell: dict[str, set[str]] = {}
+    for row in index_rows:
+        st_by_cell.setdefault(row["space_code"], set()).add(row["st_code"])
+    assert st_by_cell == {"35f04": {"st:35f04"}, "35f05": {"st:35f05"}}
 
 
 def test_parse_args_allows_mgrs_grid_type(monkeypatch):

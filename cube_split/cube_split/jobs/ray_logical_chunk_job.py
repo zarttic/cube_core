@@ -122,10 +122,51 @@ def logical_output_id(
     return sha256(json.dumps(identity, separators=(",", ":"), ensure_ascii=False).encode()).hexdigest()
 
 
+_TIME_BUCKET_FORMATS = {
+    "second": "%Y%m%d%H%M%S",
+    "minute": "%Y%m%d%H%M",
+    "hour": "%Y%m%d%H",
+    "day": "%Y%m%d",
+    "month": "%Y%m",
+}
+
+
+def _parse_utc_timestamp(value: str) -> datetime:
+    """Parse an ISO timestamp as UTC; naive values are UTC, never machine-local."""
+    text = str(value).strip()
+    if text.endswith(("Z", "z")):
+        text = f"{text[:-1]}+00:00"
+    parsed = datetime.fromisoformat(text)
+    if parsed.tzinfo is None:
+        return parsed.replace(tzinfo=UTC)
+    return parsed.astimezone(UTC)
+
+
+def _time_bucket_for_timestamp(timestamp: datetime, granularity: str) -> str:
+    if timestamp.tzinfo is None:
+        timestamp = timestamp.replace(tzinfo=UTC)
+    return timestamp.astimezone(UTC).strftime(_TIME_BUCKET_FORMATS[granularity])
+
+
 def _time_bucket(value: str, granularity: str) -> str:
-    return datetime.fromisoformat(value.replace("Z", "+00:00")).astimezone(UTC).strftime(
-        {"second": "%Y%m%d%H%M%S", "minute": "%Y%m%d%H%M", "hour": "%Y%m%d%H", "day": "%Y%m%d", "month": "%Y%m"}[granularity]
-    )
+    return _time_bucket_for_timestamp(_parse_utc_timestamp(value), granularity)
+
+
+def _asset_timestamp_utc(value: dict[str, Any]) -> datetime:
+    """Resolve one asset's acquisition time to an aware UTC datetime once."""
+    cached = value.get("asset_time_utc")
+    if isinstance(cached, datetime):
+        if cached.tzinfo is None:
+            return cached.replace(tzinfo=UTC)
+        return cached.astimezone(UTC)
+    return _parse_utc_timestamp(asset_time_start(value))
+
+
+def asset_time_start(value: dict[str, Any]) -> str:
+    asset = value.get("asset")
+    if not isinstance(asset, dict):
+        raise KeyError("asset")
+    return str(asset["time_start"])
 
 
 def _iter_shards(
@@ -212,6 +253,15 @@ def _logical_task_values(payload: dict[str, Any]) -> Iterator[dict[str, Any]]:
     planner_sdk = CubeEncoderSDK()
     cover_mode = normalize_cover_mode(payload.get("cover_mode"))
     for asset in payload["dataset"]["assets"]:
+        asset_time_utc: list[datetime] = []
+
+        def with_asset_time(item: dict[str, Any]) -> dict[str, Any]:
+            if not asset_time_utc and asset.get("time_start") is not None:
+                asset_time_utc.append(_parse_utc_timestamp(str(asset["time_start"])))
+            if asset_time_utc:
+                item["asset_time_utc"] = asset_time_utc[0]
+            return item
+
         bands = [band for band in payload["dataset"]["bands"] if band["source_asset_id"] == asset["source_asset_id"]]
         plan = plan_logical_shards(
             sdk=planner_sdk,
@@ -235,7 +285,7 @@ def _logical_task_values(payload: dict[str, Any]) -> Iterator[dict[str, Any]]:
                 shards, cells, asset_bbox=asset_bbox, per_task=per_task,
             )
             for chunk_index, start in enumerate(range(0, len(shards), per_task)):
-                yield {
+                yield with_asset_time({
                     **payload,
                     "cover_mode": cover_mode,
                     "asset": asset,
@@ -243,7 +293,7 @@ def _logical_task_values(payload: dict[str, Any]) -> Iterator[dict[str, Any]]:
                     "shard_id": f"{asset['source_asset_id']}:{chunk_index}",
                     "planned_cells": buckets.get(chunk_index, []),
                     "shard_plan": plan_summary,
-                }
+                })
             continue
         shards: list[tuple[float, float, float, float]] = []
         shard_number = 0
@@ -251,31 +301,32 @@ def _logical_task_values(payload: dict[str, Any]) -> Iterator[dict[str, Any]]:
             shards.append(shard)
             if len(shards) < per_task:
                 continue
-            yield {
+            yield with_asset_time({
                 **payload,
                 "cover_mode": cover_mode,
                 "asset": asset,
                 "shards": shards,
                 "shard_id": f"{asset['source_asset_id']}:{shard_number}",
                 "shard_plan": plan_summary,
-            }
+            })
             shard_number += 1
             shards = []
         if shards:
-            yield {
+            yield with_asset_time({
                 **payload,
                 "cover_mode": cover_mode,
                 "asset": asset,
                 "shards": shards,
                 "shard_id": f"{asset['source_asset_id']}:{shard_number}",
                 "shard_plan": plan_summary,
-            }
+            })
 
 
 def _worker_timing(value: dict[str, Any]) -> TimingRecorder:
     import socket
 
     timing = TimingRecorder("logical_worker")
+    timing.set_attribute("partition_method", "logical")
     timing.set_attribute("worker_hostname", socket.gethostname())
     timing.set_attribute("shard_id", value.get("shard_id"))
     asset = value.get("asset") if isinstance(value.get("asset"), dict) else {}
@@ -421,8 +472,6 @@ def _plan_logical_chunk(value: dict[str, Any]) -> dict[str, Any]:
     cover_mode = normalize_cover_mode(value.get("cover_mode"))
     asset_bbox = asset_bbox_for_value(value)
     asset_poly = asset_polygon(asset_bbox)
-    bucket = _time_bucket(asset["time_start"], value["time_granularity"])
-    timestamp = datetime.fromisoformat(asset["time_start"].replace("Z", "+00:00"))
     bands = [band for band in dataset["bands"] if band["source_asset_id"] == asset["source_asset_id"]]
     cells: dict[tuple[str, int, str | None], dict[str, Any]] = {}
     rows: list[dict[str, Any]] = []
@@ -517,8 +566,15 @@ def _plan_logical_chunk(value: dict[str, Any]) -> dict[str, Any]:
                     continue
                 remember_cell(cell)
     with timing.phase("logical.row_generation"):
+        timestamp = _asset_timestamp_utc(value) if cells and bands else None
+        bucket = (
+            _time_bucket_for_timestamp(timestamp, value["time_granularity"])
+            if timestamp is not None else None
+        )
         for cell_info in cells.values():
             timing.add_counter("grid_cell_count")
+            if timestamp is None or bucket is None:
+                continue
             cell_grid_level = int(cell_info["grid_level"])
             address = GridAddress(
                 grid_type=grid_type, grid_level=cell_grid_level,
@@ -527,6 +583,7 @@ def _plan_logical_chunk(value: dict[str, Any]) -> dict[str, Any]:
             # ST code is derived from (grid_type, grid_level, space_code, time_code) only, so all bands
             # of one cell share a single computation: 2 bands save 1/2 and 4 bands save 3/4 of the
             # segment (measured 4000 cells x 4 bands: 111ms -> 27ms; output bytes are unchanged).
+            # The address carries the cell's real level (minimal coverage can use parent cells).
             st_code = sdk.generate_st_code(
                 address=address, timestamp=timestamp, time_granularity=value["time_granularity"],
             ).st_code
@@ -656,6 +713,7 @@ def run_logical_chunk_jobs(
     import ray
 
     driver_timing = TimingRecorder("logical_batch_driver")
+    driver_timing.set_attribute("partition_method", "logical")
     driver_timing.set_attribute("ray_address", payloads[0]["ray_address"])
     driver_timing.set_attribute("payload_count", len(payloads))
     if not ray.is_initialized():
@@ -694,6 +752,7 @@ def run_logical_chunk_jobs(
         cancel_dataset(index)
 
     def submit(index: int, value: dict[str, Any], planned_id: str, ordinal: int, attempts: int) -> None:
+        nonlocal peak_in_flight
         while True:
             try:
                 with driver_timing.phase("ray.task_submit"):
@@ -708,6 +767,7 @@ def run_logical_chunk_jobs(
                 ):
                     check_cancelled()
                     attempts += 1
+                    driver_timing.add_counter("ray_task_retry_count")
                     continue
                 fail_dataset(index, str(exc))
                 return
@@ -718,6 +778,7 @@ def run_logical_chunk_jobs(
             "ordinal": ordinal,
             "attempts": attempts,
         }
+        peak_in_flight = max(peak_in_flight, len(pending))
         driver_timing.add_counter("ray_task_submit_count")
 
     def check_cancelled() -> None:
@@ -728,6 +789,10 @@ def run_logical_chunk_jobs(
 
     requested_limit = payloads[0].get("worker_container_limit")
     limit = _logical_task_limit(requested_limit) if requested_limit else _logical_task_limit()
+    driver_timing.set_attribute("max_in_flight", limit)
+    driver_timing.set_attribute("in_flight_budget", limit)
+    driver_timing.set_attribute("worker_container_limit", requested_limit)
+    peak_in_flight = 0
     while queued or pending:
         check_cancelled()
         while queued and len(pending) < limit:
@@ -761,6 +826,8 @@ def run_logical_chunk_jobs(
             continue
         with driver_timing.phase("ray.wait"):
             ready, _ = ray.wait(list(pending), num_returns=1, timeout=1.0)
+        driver_timing.add_counter("ray_wait_batch_count")
+        driver_timing.add_counter("ray_ready_ref_count", len(ready))
         check_cancelled()
         for ref in ready:
             state = pending.pop(ref, None)
@@ -776,6 +843,7 @@ def run_logical_chunk_jobs(
             except Exception as exc:  # noqa: BLE001
                 if _is_retryable_chunk_error(exc) and state["attempts"] < max_retries:
                     check_cancelled()
+                    driver_timing.add_counter("ray_task_retry_count")
                     submit(
                         index, state["value"], planned_id, state["ordinal"], state["attempts"] + 1,
                     )
@@ -797,6 +865,7 @@ def run_logical_chunk_jobs(
                 continue
             received_sets[index].add(actual_id)
             chunk_slots[index][state["ordinal"]] = receipt
+            driver_timing.add_counter("ray_task_completed_count")
     check_cancelled()
     for index in range(len(payloads)):
         if errors[index] is not None:
@@ -821,6 +890,7 @@ def run_logical_chunk_jobs(
                 continue
             worker_timings = [chunk["timing"] for chunk in chunks[index] if isinstance(chunk.get("timing"), dict)]
             result_payloads.append((payload, worker_timings))
+    driver_timing.set_attribute("in_flight_peak", peak_in_flight)
     driver_record = driver_timing.finish()
     first_success_index = next(
         (index for index, outcome in enumerate(result_payloads) if outcome is not None),
