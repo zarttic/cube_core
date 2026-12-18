@@ -1,6 +1,6 @@
 import { runtimeNavigation } from '@/config';
 
-export const portalHomeUrl = 'http://10.3.100.165:5176/#/home';
+export const portalHomeUrl = 'http://10.136.1.14:5176/#/home';
 
 const localNavPaths = {
   分析就绪数据剖分: '/partition',
@@ -33,12 +33,12 @@ const adminNavigationPermissions = [
 
 const defaultNavItems = [
   { label: '首页', kind: 'external', url: portalHomeUrl },
-  { label: 'ARD数据载入', kind: 'external', url: '/ard' },
+  { label: 'ARD数据载入', kind: 'external', url: 'http://10.136.1.14:5177/ard-system/ard' },
   { label: '分析就绪数据剖分', kind: 'admin', path: '/partition' },
-  { label: '剖分数据服务', kind: 'external', url: '/partition' },
-  { label: '资源调度', kind: 'external', url: '/dispatch' },
+  { label: '剖分数据服务', kind: 'external', url: 'http://10.136.1.14:5176/#/partition' },
+  { label: '资源调度', kind: 'external', url: 'http://10.136.1.14:5176/#/dispatch' },
   { label: '全球离散格网模型与编码', kind: 'internal', path: '/encoding' },
-  { label: '后台管理', kind: 'external', url: '/admin' },
+  { label: '后台管理', kind: 'external', url: 'http://10.136.1.14:5177/ard-system/admin' },
 ];
 
 const headerLabelOrder = [
