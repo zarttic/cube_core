@@ -80,12 +80,7 @@ def schema_statements() -> tuple[str, ...]:
           checksum CHAR(64) CHECK (checksum ~ '^[0-9a-f]{64}$'), bbox JSONB, crs TEXT,
           time_start TIMESTAMPTZ, time_end TIMESTAMPTZ, attributes JSONB NOT NULL DEFAULT '{}'::jsonb,
           created_at TIMESTAMPTZ NOT NULL DEFAULT now(), PRIMARY KEY (dataset_id, source_asset_id),
-          CHECK (time_end IS NULL OR time_start IS NULL OR time_end >= time_start),
-          CONSTRAINT partition_dataset_assets_source_format_check
-            CHECK (source_format IN ('cog','netcdf','hdf5','sif')),
-          CONSTRAINT partition_dataset_assets_source_contract_check
-            CHECK ((source_kind = 'cog' AND source_format = 'cog' AND cog_uri IS NOT NULL) OR
-                   (source_kind = 'raw' AND source_format IN ('netcdf','hdf5','sif')))
+          CHECK (time_end IS NULL OR time_start IS NULL OR time_end >= time_start)
         )""",
         """CREATE TABLE IF NOT EXISTS partition_dataset_bands (
           dataset_id TEXT NOT NULL, source_asset_id TEXT NOT NULL, band_code TEXT NOT NULL,

@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+from collections.abc import Iterable
 from hashlib import sha256
 from typing import Any, Literal
 
@@ -175,6 +176,49 @@ class PartitionDatasetResult(StrictModel):
     # only these descriptors in the result prevents the coordinator from
     # materialising a global grid in memory.
     chunks: tuple[dict[str, Any], ...] = ()
+    # Complete set of immutable chunks the Ray plan promised to produce.  A
+    # missing value marks a legacy result that predates chunk-plan validation.
+    planned_chunk_ids: tuple[str, ...] | None = None
+
+    @field_validator("planned_chunk_ids", mode="after")
+    @classmethod
+    def _validate_planned_chunk_ids(cls, value: tuple[str, ...] | None) -> tuple[str, ...] | None:
+        if value is None:
+            return None
+        if any(not isinstance(item, str) or not item.strip() for item in value):
+            raise ValueError("planned_chunk_ids entries must be non-empty strings")
+        if len(set(value)) != len(value):
+            raise ValueError("planned_chunk_ids must be unique")
+        return value
+
+
+def merge_planned_chunk_ids(results: Iterable[Any]) -> tuple[str, ...] | None:
+    """Combine planned chunk ids across merged scene/band results.
+
+    Legacy results carry ``None``.  Mixing a planned result with a legacy one
+    would silently skip part of the plan, so it is rejected instead; when every
+    result is legacy the merged result stays legacy as well.
+    """
+    items = list(results)
+    if not items:
+        return None
+    values = [getattr(item, "planned_chunk_ids", None) if not isinstance(item, dict) else item.get("planned_chunk_ids") for item in items]
+    if all(value is None for value in values):
+        return None
+    if any(value is None for value in values):
+        raise ValueError("planned_chunk_ids cannot mix present and missing results")
+    merged: list[str] = []
+    seen: set[str] = set()
+    for item in values:
+        for raw in item:
+            chunk_id = str(raw)
+            if not chunk_id:
+                raise ValueError("planned_chunk_ids entries must be non-empty strings")
+            if chunk_id in seen:
+                continue
+            seen.add(chunk_id)
+            merged.append(chunk_id)
+    return tuple(merged)
 
 
 def derive_partition_method(grid_type: GridType) -> PartitionMethod:

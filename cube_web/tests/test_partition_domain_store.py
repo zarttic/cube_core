@@ -590,6 +590,10 @@ def test_promote_logical_staging_still_merges_legacy_staging_rows(monkeypatch, i
     monkeypatch.setattr(store, "_assert_live_schema", lambda _connection: None)
 
     def fetchall(_connection, sql, _params=()):
+        if "FROM partition_output_versions" in sql:
+            return [{"status": "staging", "task_id": "task-a"}]
+        if "FROM partition_job_attempts" in sql:
+            return [{"status": "running"}]
         if "GROUP BY kind" in sql:
             return [
                 {"kind": "grid_cells", "count": 1},
@@ -665,6 +669,138 @@ def test_complete_output_fails_when_direct_rows_are_missing(monkeypatch) -> None
 
     with pytest.raises(RuntimeError, match="logical chunk rows are missing"):
         store.complete_output(result)
+
+
+def test_memory_record_output_chunks_enforces_planned_set() -> None:
+    from cube_web.services.partition_chunk_validation import LogicalChunkValidationError
+
+    store = InMemoryPartitionDomainStore()
+    request = _request()
+    version = store.start_output(request, request.datasets[0], "task-a")
+    result = _result(version)
+    result.planned_chunk_ids = ("chunk-a", "chunk-b")
+    result.chunks = ({"chunk_id": "chunk-a", "object_uri": "s3://cube/partition/dataset-a/versions/%s/logical-chunks/chunk-a.jsonl.gz" % version, "checksum": "a" * 64, "byte_size": 1},)
+
+    with pytest.raises(LogicalChunkValidationError, match="plan mismatch"):
+        store.record_output_chunks(result)
+
+    result.planned_chunk_ids = ("chunk-a",)
+    store.record_output_chunks(result)
+    assert ("dataset-a", version, "chunk-a") in store.chunks
+
+    result.planned_chunk_ids = ("chunk-b",)
+    with pytest.raises(LogicalChunkValidationError, match="plan mismatch"):
+        store.record_output_chunks(result)
+
+
+def test_memory_failed_or_cancelled_version_cannot_resurrect() -> None:
+    store = InMemoryPartitionDomainStore()
+    request = _request()
+    version = store.start_output(request, request.datasets[0], "task-failed")
+    store.fail_output("dataset-a", version, error_code="partition_cancelled", error_message="cancelled")
+    failed_result = _result(version)
+    failed_result.task_id = "task-failed"
+
+    with pytest.raises(RuntimeError, match="not staging"):
+        store.complete_output(failed_result)
+    with pytest.raises(RuntimeError, match="not staging"):
+        store.start_output(request, request.datasets[0], "task-failed")
+
+    cancelled_version = store.start_output(request, request.datasets[0], "task-cancelled")
+    store.attempts["task-cancelled"]["status"] = "cancel_requested"
+    cancelled_result = _result(cancelled_version)
+    cancelled_result.task_id = "task-cancelled"
+    with pytest.raises(RuntimeError, match="cancelled"):
+        store.complete_output(cancelled_result)
+
+
+def test_opengauss_complete_rejects_failed_output_even_with_active_attempt(monkeypatch) -> None:
+    connection = _RecordingConnection()
+    store = OpenGaussPartitionDomainStore(connection_factory=lambda: connection)
+    monkeypatch.setattr(store, "_assert_live_schema", lambda _connection: None)
+    monkeypatch.setattr(store, "_execute", lambda *_args, **_kwargs: None)
+
+    def fetchall(_connection, sql, _params=()):
+        if "FROM partition_output_versions" in sql:
+            return [{"task_id": "task-a", "status": "failed"}]
+        if "FROM partition_datasets" in sql:
+            return [{"dataset_id": "dataset-a", "batch_id": "batch-a"}]
+        if "FROM partition_job_attempts" in sql:
+            return [{
+                "task_id": "task-a",
+                "batch_id": "batch-a",
+                "status": "running",
+                "payload": {"strict_partition_request": True, "datasets": [{"dataset_id": "dataset-a"}]},
+            }]
+        return []
+
+    monkeypatch.setattr(store, "_fetchall", fetchall)
+
+    with pytest.raises(RuntimeError, match="not staging"):
+        store.complete_output(_result("version-a"))
+
+
+def test_opengauss_complete_rejects_cancelled_attempt(monkeypatch) -> None:
+    connection = _RecordingConnection()
+    store = OpenGaussPartitionDomainStore(connection_factory=lambda: connection)
+    monkeypatch.setattr(store, "_assert_live_schema", lambda _connection: None)
+    monkeypatch.setattr(store, "_execute", lambda *_args, **_kwargs: None)
+
+    def fetchall(_connection, sql, _params=()):
+        if "FROM partition_output_versions" in sql:
+            return [{"task_id": "task-a", "status": "staging"}]
+        if "FROM partition_datasets" in sql:
+            return [{"dataset_id": "dataset-a", "batch_id": "batch-a"}]
+        if "FROM partition_job_attempts" in sql:
+            return [{
+                "task_id": "task-a",
+                "batch_id": "batch-a",
+                "status": "cancel_requested",
+                "payload": {"strict_partition_request": True, "datasets": [{"dataset_id": "dataset-a"}]},
+            }]
+        return []
+
+    monkeypatch.setattr(store, "_fetchall", fetchall)
+
+    with pytest.raises(RuntimeError, match="cancelled"):
+        store.complete_output(_result("version-a"))
+
+
+def test_opengauss_staging_lock_rejects_failed_version(monkeypatch) -> None:
+    connection = _RecordingConnection()
+    store = OpenGaussPartitionDomainStore(connection_factory=lambda: connection)
+    monkeypatch.setattr(store, "_assert_live_schema", lambda _connection: None)
+
+    def fetchall(_connection, sql, _params=()):
+        if "FROM partition_output_versions" in sql:
+            assert "FOR SHARE" in sql
+            return [{"status": "failed", "task_id": "task-a"}]
+        return [{"status": "running"}]
+
+    monkeypatch.setattr(store, "_fetchall", fetchall)
+    with pytest.raises(RuntimeError, match="not staging"):
+        store._lock_active_attempt_and_staging_output(
+            connection, "dataset-a", "version-a", task_id="task-a"
+        )
+
+
+def test_opengauss_start_output_rejects_failed_existing_version(monkeypatch) -> None:
+    from cube_web.services.partition_contracts import make_output_version
+
+    connection = _RecordingConnection()
+    store = OpenGaussPartitionDomainStore(connection_factory=lambda: connection)
+    request = _request()
+    version = make_output_version("dataset-a", "task-a")
+    monkeypatch.setattr(store, "_assert_live_schema", lambda _connection: None)
+
+    def fetchall(_connection, sql, _params=()):
+        if "SELECT output_version,status" in sql:
+            return [{"output_version": version, "status": "failed"}]
+        return []
+
+    monkeypatch.setattr(store, "_fetchall", fetchall)
+    with pytest.raises(RuntimeError, match="not staging"):
+        store.start_output(request, request.datasets[0], "task-a")
 
 
 def test_complete_output_accepts_direct_rows_matching_counts(monkeypatch) -> None:

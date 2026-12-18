@@ -22,6 +22,7 @@ from cube_web.services.partition_contracts import (
     effective_dataset_request,
     group_datasets,
     make_output_version,
+    merge_planned_chunk_ids,
     resolve_dataset_partition,
 )
 from cube_web.services.partition_domain_store import get_partition_domain_store
@@ -1394,6 +1395,7 @@ def _combine_batch_unit_outcomes(item: dict[str, Any]) -> tuple[PartitionDataset
         "indexes": _merge_scene_rows(successful, "indexes"),
         "grid_cells": _merge_scene_rows(successful, "grid_cells"),
         "chunks": tuple(chunk for result in successful for chunk in result.chunks),
+        "planned_chunk_ids": merge_planned_chunk_ids(successful),
         "timings": {"units": [result.timings for result in successful if result.timings]},
     }), scene_outcomes
 
@@ -1483,6 +1485,7 @@ def _run_dataset_by_scene(runner: Any, *, dataset: Any, **kwargs: Any) -> tuple[
             "indexes": _merge_scene_rows(results, "indexes"),
             "grid_cells": _merge_scene_rows(results, "grid_cells"),
             "chunks": tuple(chunk for result in results for chunk in result.chunks),
+            "planned_chunk_ids": merge_planned_chunk_ids(results),
             "timings": {"units": [result.timings for result in results if result.timings]},
         }
     )

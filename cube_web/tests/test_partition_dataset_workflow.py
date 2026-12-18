@@ -15,6 +15,7 @@ from cube_web.services.partition_job_store import InMemoryPartitionJobStore, Par
 from cube_web.services.partition_service import PartitionService, PartitionTask
 from cube_web.services.partition_workflow import (
     PartitionWorkflowService,
+    _combine_batch_unit_outcomes,
     _failed_band_unit_ids,
     _filter_retry_datasets,
     _merge_scene_rows,
@@ -618,6 +619,93 @@ def test_same_dataset_tracks_scene_partial_failure_and_commits_successful_scene(
     ]
     assert "partition" not in result["datasets"][0]["timings"]
     assert domain_store.resolve_output_version("dataset-ok") == make_output_version("dataset-ok", "task-scenes")
+
+
+def _planned_result(planned, chunk_id: str, output_id: str) -> dict[str, Any]:
+    return {
+        "dataset_id": "dataset-a",
+        "task_id": "task-a",
+        "output_version": "v1",
+        "grid_type": "geohash",
+        "requested_grid_level": 5,
+        "partition_method": "logical",
+        "object_prefix": "",
+        "tiles": [{"output_id": output_id}],
+        "indexes": [],
+        "grid_cells": [],
+        "chunks": [{
+            "chunk_id": chunk_id,
+            "object_uri": f"s3://cube/partition/dataset-a/versions/v1/logical-chunks/{chunk_id}.jsonl.gz",
+            "checksum": "a" * 64,
+            "byte_size": 1,
+            "grid_cell_count": 0,
+            "tile_count": 1,
+            "index_count": 0,
+        }],
+        **({} if planned is None else {"planned_chunk_ids": planned}),
+    }
+
+
+def test_combine_batch_unit_outcomes_preserves_planned_chunk_ids() -> None:
+    item = {
+        "track_scenes": True,
+        "units": [
+            {
+                "scene_id": "scene-a",
+                "band_unit_id": "unit-a",
+                "outcome": {"result": _planned_result(("chunk-a",), "chunk-a", "tile-a")},
+            },
+            {
+                "scene_id": "scene-b",
+                "band_unit_id": "unit-b",
+                "outcome": {"result": _planned_result(("chunk-b",), "chunk-b", "tile-b")},
+            },
+        ],
+    }
+
+    result, outcomes = _combine_batch_unit_outcomes(item)
+
+    assert result.planned_chunk_ids == ("chunk-a", "chunk-b")
+    assert [chunk["chunk_id"] for chunk in result.chunks] == ["chunk-a", "chunk-b"]
+    assert outcomes is not None and all(outcome["status"] == "completed" for outcome in outcomes)
+
+
+def test_combine_batch_unit_outcomes_rejects_mixed_missing_planned_chunk_ids() -> None:
+    item = {
+        "track_scenes": True,
+        "units": [
+            {
+                "scene_id": "scene-a",
+                "band_unit_id": "unit-a",
+                "outcome": {"result": _planned_result(("chunk-a",), "chunk-a", "tile-a")},
+            },
+            {
+                "scene_id": "scene-b",
+                "band_unit_id": "unit-b",
+                "outcome": {"result": _planned_result(None, "chunk-b", "tile-b")},
+            },
+        ],
+    }
+
+    with pytest.raises(ValueError, match="cannot mix"):
+        _combine_batch_unit_outcomes(item)
+
+
+def test_combine_batch_unit_outcomes_keeps_legacy_missing_plan_absent() -> None:
+    item = {
+        "track_scenes": True,
+        "units": [
+            {
+                "scene_id": "scene-a",
+                "band_unit_id": "unit-a",
+                "outcome": {"result": _planned_result(None, "chunk-a", "tile-a")},
+            },
+        ],
+    }
+
+    result, _outcomes = _combine_batch_unit_outcomes(item)
+
+    assert result.planned_chunk_ids is None
 
 
 def test_scene_grid_cells_merge_by_database_natural_key() -> None:

@@ -9,7 +9,6 @@ behavioural surface while exposing a transaction context for quality and publica
 from __future__ import annotations
 
 import copy
-import gzip
 import hashlib
 import json
 import uuid
@@ -18,8 +17,20 @@ from contextlib import AbstractContextManager, nullcontext
 from datetime import UTC, datetime
 from threading import RLock
 from typing import TYPE_CHECKING, Any, Literal
-from urllib.parse import unquote, urlparse
 
+from cube_web.services.partition_chunk_validation import (
+    CHUNK_COUNT_FIELDS,
+    LOGICAL_CHUNK_KINDS,
+    TARGET_TABLES,
+    LogicalChunkValidationError,
+    chunk_row_digest,
+    descriptor_matches_manifest,
+    iter_chunk_records,
+    normalize_chunk_descriptors,
+    normalize_planned_chunk_ids,
+    validate_planned_chunk_descriptors,
+    verify_chunk_object,
+)
 from cube_web.services.partition_domain_schema import PARTITION_DOMAIN_SCHEMA_VERSION
 
 if TYPE_CHECKING:  # pragma: no cover
@@ -77,6 +88,23 @@ def _direct_write_counts(chunks: tuple[Any, ...]) -> dict[str, int] | None:
 
 
 _DIRECT_WRITE_KINDS = ("grid_cells", "tiles", "indexes")
+_INACTIVE_ATTEMPT_STATUSES = {"cancelled", "cancel_requested"}
+_FAILED_ATTEMPT_STATUSES = {"failed", "manual_required"}
+
+
+def _planned_and_descriptors(result: Any) -> tuple[tuple[str, ...] | None, list[dict[str, Any]]]:
+    planned = normalize_planned_chunk_ids(_field(result, "planned_chunk_ids", None))
+    descriptors = normalize_chunk_descriptors(_field(result, "chunks", ()))
+    validate_planned_chunk_descriptors(planned, descriptors)
+    return planned, descriptors
+
+
+def _attempt_is_cancelled(status: Any) -> bool:
+    return str(status or "") in _INACTIVE_ATTEMPT_STATUSES
+
+
+def _attempt_is_failed(status: Any) -> bool:
+    return str(status or "") in _FAILED_ATTEMPT_STATUSES
 
 
 def _timing_phase(timing: Any | None, name: str) -> AbstractContextManager[None]:
@@ -162,6 +190,9 @@ class PartitionDomainStore:
         raise NotImplementedError
 
     def verify_output_chunks(self, result: "PartitionDatasetResult") -> None:
+        raise NotImplementedError
+
+    def verify_planned_output(self, result: "PartitionDatasetResult") -> None:
         raise NotImplementedError
 
     def promote_logical_staging(self, result: "PartitionDatasetResult", timing: Any | None = None) -> None:
@@ -310,8 +341,22 @@ class InMemoryPartitionDomainStore(PartitionDomainStore):
             if existing is not None:
                 if existing["task_id"] != attempt_task_id:
                     raise ValueError("output version collides with a different task")
+                if existing.get("status") != "staging":
+                    raise RuntimeError(f"output version is not staging: {existing.get('status')}")
                 return version
             now = _now()
+            latest_output = max(
+                (
+                    str(candidate.get("created_at") or "")
+                    for candidate in self.outputs.values()
+                    if candidate.get("dataset_id") == dataset_id
+                ),
+                default="",
+            )
+            if latest_output and now <= latest_output:
+                from datetime import timedelta
+
+                now = (datetime.fromisoformat(latest_output) + timedelta(microseconds=1)).isoformat()
             req_grid = int(_field(request, "requested_grid_level", 0))
             grid_type = str(_field(request, "grid_type", "geohash"))
             method = str(_field(request, "partition_method", "logical"))
@@ -339,16 +384,36 @@ class InMemoryPartitionDomainStore(PartitionDomainStore):
             return version
 
     def record_output_chunks(self, result: "PartitionDatasetResult") -> None:
-        for raw in _field(result, "chunks", ()):
-            chunk = _value(raw)
+        planned, descriptors = _planned_and_descriptors(result)
+        output = self.outputs.get((str(_field(result, "dataset_id")), str(_field(result, "output_version"))))
+        if output is not None and output.get("status") != "staging":
+            raise RuntimeError(f"output version is not staging: {output.get('status')}")
+        for chunk in descriptors:
             chunk_id = str(chunk.get("chunk_id") or "")
             if not chunk_id:
                 raise ValueError("chunk descriptor is missing chunk_id")
-            self.chunks[(str(_field(result, "dataset_id")), str(_field(result, "output_version")), chunk_id)] = chunk
+            self.chunks[(str(_field(result, "dataset_id")), str(_field(result, "output_version")), chunk_id)] = _value(chunk)
 
     def verify_output_chunks(self, result: "PartitionDatasetResult") -> None:
-        if _field(result, "chunks", ()):
+        planned, descriptors = _planned_and_descriptors(result)
+        if descriptors:
             raise RuntimeError("in-memory store cannot verify persisted chunks")
+
+    def verify_planned_output(self, result: "PartitionDatasetResult") -> None:
+        planned, descriptors = _planned_and_descriptors(result)
+        if descriptors:
+            raise RuntimeError("in-memory store cannot verify persisted chunks")
+        output = self.outputs.get((str(_field(result, "dataset_id")), str(_field(result, "output_version"))))
+        if output is None:
+            raise ValueError("output version has not been started")
+        if output.get("status") != "staging":
+            raise RuntimeError(f"output version is not staging: {output.get('status')}")
+        if planned is not None:
+            for noun in ("tiles", "indexes", "grid_cells"):
+                if _field(result, noun, ()):
+                    raise LogicalChunkValidationError(
+                        f"logical chunk plan is empty but result contains {noun} rows"
+                    )
 
     def promote_logical_staging(self, result: "PartitionDatasetResult", timing: Any | None = None) -> None:
         return None
@@ -443,12 +508,21 @@ class InMemoryPartitionDomainStore(PartitionDomainStore):
                 if output["status"] == "completed":
                     return copy.deepcopy(output)
                 attempt = self.attempts.get(attempt_task_id, {})
-                if attempt.get("status") in {"cancelled", "cancel_requested"}:
+                if _attempt_is_cancelled(attempt.get("status")):
                     raise RuntimeError("partition attempt was cancelled")
+                if _attempt_is_failed(attempt.get("status")):
+                    raise RuntimeError("partition attempt is not active")
                 if output["task_id"] != attempt_task_id:
                     raise ValueError("output version task mismatch")
-                if _field(result, "chunks", ()):
+                if output.get("status") != "staging":
+                    raise RuntimeError(f"output version is not staging: {output.get('status')}")
+                planned, descriptors = _planned_and_descriptors(result)
+                if descriptors:
                     raise RuntimeError("in-memory store cannot materialize persisted chunks")
+                if planned is not None and (
+                    _field(result, "tiles", ()) or _field(result, "indexes", ()) or _field(result, "grid_cells", ())
+                ):
+                    raise LogicalChunkValidationError("logical chunk plan is empty but result contains rows")
                 rows = {
                     "tiles": _field(result, "tiles", ()),
                     "indexes": _field(result, "indexes", ()),
@@ -985,29 +1059,254 @@ class OpenGaussPartitionDomainStore(InMemoryPartitionDomainStore):
         if actual != SCHEMA_VERSION:
             raise RuntimeError(f"partition domain schema version {actual!r} does not match {SCHEMA_VERSION!r}")
 
+    def _lock_active_attempt_and_staging_output(
+        self,
+        connection: Any,
+        dataset_id: str,
+        version: str,
+        *,
+        task_id: Any,
+    ) -> dict[str, Any]:
+        """Share-lock the staging output row while validating/writing it.
+
+        Failed or cancelled attempts and non-staging (failed/superseded/completed)
+        output versions are rejected so a closed version can never be revived.
+        ``complete_output``/``fail_output`` take the exclusive row lock instead.
+        """
+        outputs = self._fetchall(
+            connection,
+            "SELECT status, task_id FROM partition_output_versions "
+            "WHERE dataset_id=%s AND output_version=%s FOR SHARE",
+            (dataset_id, version),
+        )
+        if not outputs:
+            raise ValueError("output version has not been started")
+        output = outputs[0]
+        status = str(output.get("status") or "")
+        if status != "staging":
+            raise RuntimeError(f"output version is not staging: {status}")
+        attempt_task_id = _attempt_task_id(str(task_id)) if task_id else ""
+        if attempt_task_id:
+            if str(output.get("task_id") or "") != attempt_task_id:
+                raise ValueError("output version task mismatch")
+            attempts = self._fetchall(
+                connection,
+                "SELECT status FROM partition_job_attempts WHERE task_id=%s",
+                (attempt_task_id,),
+            )
+            if not attempts:
+                raise RuntimeError("partition attempt is not active for this dataset")
+            attempt_status = attempts[0].get("status")
+            if _attempt_is_cancelled(attempt_status):
+                raise RuntimeError("partition attempt was cancelled")
+            if _attempt_is_failed(attempt_status):
+                raise RuntimeError("partition attempt is not active")
+        return output
+
+    def _copy_validation_rows(
+        self,
+        connection: Any,
+        table: str,
+        columns: tuple[str, ...],
+        rows: list[tuple[Any, ...]],
+    ) -> None:
+        if not rows:
+            return
+        cursor = connection.cursor()
+        try:
+            names = ", ".join(columns)
+            with cursor.copy(f"COPY {table} ({names}) FROM STDIN") as copy:
+                for row in rows:
+                    copy.write_row(row)
+        finally:
+            close = getattr(cursor, "close", None)
+            if callable(close):
+                try:
+                    close()
+                except Exception:
+                    pass
+
+    def _validate_planned_output(self, connection: Any, result: "PartitionDatasetResult") -> None:
+        """Read-only plan-set and row-set validation inside the caller's transaction.
+
+        Validation streams MinIO chunk bytes (recomputing SHA256), writes only to
+        a transaction-local TEMP table, and compares deduplicated output_id sets
+        with each normalized target table.  Shared boundary grid cells dedupe in
+        SQL; no business rows are created or changed.
+        """
+        planned, descriptors = _planned_and_descriptors(result)
+        if planned is None:
+            return
+        dataset_id = str(_field(result, "dataset_id"))
+        version = str(_field(result, "output_version"))
+        descriptor_map = {str(descriptor["chunk_id"]): descriptor for descriptor in descriptors}
+        rows = self._fetchall(
+            connection,
+            "SELECT chunk_id,object_uri,checksum,byte_size,grid_cell_count,tile_count,index_count,status "
+            "FROM partition_output_chunks WHERE dataset_id=%s AND output_version=%s ORDER BY chunk_id",
+            (dataset_id, version),
+        )
+        manifest = {str(row.get("chunk_id") or ""): row for row in rows}
+        expected = set(planned)
+        missing = sorted(expected - set(manifest))
+        extra = sorted(set(manifest) - expected)
+        if missing or extra:
+            raise LogicalChunkValidationError(
+                f"logical chunk manifest does not match planned ids: missing={missing[:5]} extra={extra[:5]}"
+            )
+        for chunk_id in planned:
+            manifest_row = manifest[chunk_id]
+            if not descriptor_matches_manifest(descriptor_map[chunk_id], manifest_row):
+                raise LogicalChunkValidationError(
+                    f"logical chunk manifest does not match result: {chunk_id}"
+                )
+            if str(manifest_row.get("status") or "") == "failed":
+                raise LogicalChunkValidationError(f"logical chunk is failed: {chunk_id}")
+
+        from cube_split import runtime_config
+        from minio import Minio
+
+        settings = runtime_config.minio_settings()
+        client = Minio(
+            settings.endpoint,
+            access_key=settings.access_key,
+            secret_key=settings.secret_key,
+            secure=settings.secure,
+        )
+        temp = f"tmp_plan_rows_{uuid.uuid4().hex[:12]}"
+        self._execute(
+            connection,
+            f"CREATE TEMP TABLE {temp} (kind TEXT NOT NULL, output_id TEXT NOT NULL, row_sha256 CHAR(64) NOT NULL)",
+        )
+        try:
+            pending: list[tuple[Any, ...]] = []
+
+            def flush() -> None:
+                if pending:
+                    self._copy_validation_rows(connection, temp, ("kind", "output_id", "row_sha256"), pending)
+                    pending.clear()
+
+            for chunk_id in planned:
+                manifest_row = manifest[chunk_id]
+                counts = {kind: 0 for kind in LOGICAL_CHUNK_KINDS}
+                for record in iter_chunk_records(
+                    client,
+                    manifest_row,
+                    bucket=settings.bucket,
+                    dataset_id=dataset_id,
+                    output_version=version,
+                ):
+                    kind = str(record["kind"])
+                    row = record["row"]
+                    pending.append((kind, str(row["output_id"]), chunk_row_digest(row)))
+                    counts[kind] += 1
+                    if len(pending) >= 5000:
+                        flush()
+                expected_counts = {
+                    kind: int(manifest_row.get(field) or 0)
+                    for kind, field in CHUNK_COUNT_FIELDS.items()
+                }
+                if counts != expected_counts:
+                    raise LogicalChunkValidationError(
+                        f"logical chunk row counts do not match manifest: {chunk_id}"
+                    )
+            flush()
+            conflicts = self._fetchall(
+                connection,
+                f"SELECT kind, output_id FROM {temp} GROUP BY kind, output_id "
+                "HAVING count(DISTINCT row_sha256) > 1 ORDER BY kind, output_id LIMIT 5",
+            )
+            if conflicts:
+                raise LogicalChunkValidationError(
+                    "logical chunk rows conflict for output_id: "
+                    + ", ".join(f"{row.get('kind')}:{row.get('output_id')}" for row in conflicts)
+                )
+            for kind, table in TARGET_TABLES.items():
+                missing_rows = self._fetchall(
+                    connection,
+                    f"SELECT output_id FROM (SELECT DISTINCT output_id FROM {temp} WHERE kind=%s "
+                    f"EXCEPT SELECT output_id FROM {table} WHERE dataset_id=%s AND output_version=%s) diff "
+                    "ORDER BY output_id LIMIT 5",
+                    (kind, dataset_id, version),
+                )
+                if missing_rows:
+                    raise LogicalChunkValidationError(
+                        f"logical chunk rows are missing from {table}: "
+                        + ", ".join(str(row.get("output_id")) for row in missing_rows)
+                    )
+                extra_rows = self._fetchall(
+                    connection,
+                    f"SELECT output_id FROM (SELECT output_id FROM {table} WHERE dataset_id=%s AND output_version=%s "
+                    f"EXCEPT SELECT DISTINCT output_id FROM {temp} WHERE kind=%s) diff "
+                    "ORDER BY output_id LIMIT 5",
+                    (dataset_id, version, kind),
+                )
+                if extra_rows:
+                    raise LogicalChunkValidationError(
+                        f"unexpected rows in {table}: "
+                        + ", ".join(str(row.get("output_id")) for row in extra_rows)
+                    )
+        finally:
+            try:
+                self._execute(connection, f"DROP TABLE IF EXISTS {temp}")
+            except Exception:
+                pass
+
+    def verify_planned_output(self, result: "PartitionDatasetResult") -> None:
+        """Validate a planned result against its immutable manifest, MinIO and DB."""
+        planned, _descriptors = _planned_and_descriptors(result)
+        if planned is None:
+            return
+        dataset_id = str(_field(result, "dataset_id"))
+        version = str(_field(result, "output_version"))
+        with self.transaction() as connection:
+            self._assert_live_schema(connection)
+            self._lock_active_attempt_and_staging_output(
+                connection,
+                dataset_id,
+                version,
+                task_id=_field(result, "task_id"),
+            )
+            self._validate_planned_output(connection, result)
+            if hasattr(connection, "commit"):
+                connection.commit()
+
     def record_output_chunks(self, result: "PartitionDatasetResult") -> None:
         """Register immutable logical-output chunks while the version is staging."""
         dataset_id = str(_field(result, "dataset_id"))
         version = str(_field(result, "output_version"))
-        chunks = tuple(_field(result, "chunks", ()))
-        if not chunks:
+        planned, descriptors = _planned_and_descriptors(result)
+        if not descriptors:
             return
         with self.transaction() as connection:
             self._assert_live_schema(connection)
-            outputs = self._fetchall(
+            self._lock_active_attempt_and_staging_output(
                 connection,
-                "SELECT status FROM partition_output_versions WHERE dataset_id=%s AND output_version=%s FOR UPDATE",
+                dataset_id,
+                version,
+                task_id=_field(result, "task_id"),
+            )
+            existing_rows = self._fetchall(
+                connection,
+                "SELECT chunk_id,object_uri,checksum,byte_size,grid_cell_count,tile_count,index_count "
+                "FROM partition_output_chunks WHERE dataset_id=%s AND output_version=%s ORDER BY chunk_id",
                 (dataset_id, version),
             )
-            if not outputs or outputs[0].get("status") != "staging":
-                raise RuntimeError("output version is not staging")
-            for raw in chunks:
-                chunk = _value(raw)
+            existing = {str(row.get("chunk_id") or ""): row for row in existing_rows}
+            if planned is not None:
+                extra_existing = sorted(set(existing) - set(planned))
+                if extra_existing:
+                    raise LogicalChunkValidationError(
+                        f"logical chunk manifest has unplanned chunks: {extra_existing[:5]}"
+                    )
+            for chunk in descriptors:
                 chunk_id = str(chunk.get("chunk_id") or "")
                 checksum = str(chunk.get("checksum") or "")
                 uri = str(chunk.get("object_uri") or "")
                 if not chunk_id or len(checksum) != 64 or not uri.startswith("s3://"):
                     raise ValueError("invalid logical chunk descriptor")
+                if chunk_id in existing and not descriptor_matches_manifest(chunk, existing[chunk_id]):
+                    raise ValueError(f"immutable logical chunk descriptor conflict: {chunk_id}")
                 self._merge_insert(
                     connection,
                     table="partition_output_chunks",
@@ -1026,65 +1325,78 @@ class OpenGaussPartitionDomainStore(InMemoryPartitionDomainStore):
         """Validate logical chunks concurrently before they enter normalized tables."""
         dataset_id = str(_field(result, "dataset_id"))
         version = str(_field(result, "output_version"))
-        expected_count = len(tuple(_field(result, "chunks", ())))
-        if not expected_count:
+        planned, descriptors = _planned_and_descriptors(result)
+        if not descriptors and planned is None:
             return
+        descriptor_map = {str(descriptor["chunk_id"]): descriptor for descriptor in descriptors}
         with self.transaction() as connection:
             self._assert_live_schema(connection)
-            descriptors = self._fetchall(
+            self._lock_active_attempt_and_staging_output(
+                connection,
+                dataset_id,
+                version,
+                task_id=_field(result, "task_id"),
+            )
+            manifest_rows = self._fetchall(
                 connection,
                 "SELECT chunk_id,object_uri,checksum,byte_size,grid_cell_count,tile_count,index_count "
                 "FROM partition_output_chunks WHERE dataset_id=%s AND output_version=%s ORDER BY chunk_id",
                 (dataset_id, version),
             )
-        if len(descriptors) != expected_count:
-            raise RuntimeError("logical chunk manifest is incomplete")
+        manifest = {str(row.get("chunk_id") or ""): row for row in manifest_rows}
+        missing = sorted(set(descriptor_map) - set(manifest))
+        extra = sorted(set(manifest) - set(descriptor_map))
+        if missing or extra:
+            raise LogicalChunkValidationError(
+                f"logical chunk manifest does not match result: missing={missing[:5]} extra={extra[:5]}"
+            )
+        for chunk_id, descriptor in descriptor_map.items():
+            if not descriptor_matches_manifest(descriptor, manifest[chunk_id]):
+                raise LogicalChunkValidationError(
+                    f"logical chunk manifest does not match result: {chunk_id}"
+                )
 
         from cube_split import runtime_config
         from minio import Minio
 
         settings = runtime_config.minio_settings()
-        prefix = f"s3://{settings.bucket}/partition/{dataset_id}/versions/{version}/logical-chunks/"
+        client = Minio(
+            settings.endpoint,
+            access_key=settings.access_key,
+            secret_key=settings.secret_key,
+            secure=settings.secure,
+        )
 
         def verify_one(descriptor: dict[str, Any]) -> str:
-            uri = str(descriptor["object_uri"])
-            parsed = urlparse(uri)
-            if not uri.startswith(prefix) or parsed.netloc != settings.bucket:
-                raise RuntimeError("logical chunk is outside the immutable output prefix")
-            key = unquote(parsed.path.lstrip("/"))
-            client = Minio(settings.endpoint, access_key=settings.access_key, secret_key=settings.secret_key, secure=settings.secure)
-            stat = client.stat_object(parsed.netloc, key)
-            metadata = {str(name).lower(): str(value) for name, value in (getattr(stat, "metadata", {}) or {}).items()}
-            checksum = metadata.get("checksum-sha256") or metadata.get("x-amz-meta-checksum-sha256")
-            if int(getattr(stat, "size", -1)) != int(descriptor["byte_size"]) or checksum != descriptor["checksum"]:
-                raise RuntimeError(f"logical chunk manifest verification failed: {descriptor['chunk_id']}")
-            response = client.get_object(parsed.netloc, key)
-            try:
-                payload = gzip.decompress(response.read())
-            finally:
-                response.close()
-                response.release_conn()
-            counts = {"grid_cells": 0, "tiles": 0, "indexes": 0}
-            for line in payload.splitlines():
-                record = json.loads(line)
-                kind = record.get("kind")
-                if kind not in counts or not isinstance(record.get("row"), dict):
-                    raise RuntimeError(f"logical chunk row is invalid: {descriptor['chunk_id']}")
-                counts[kind] += 1
-            expected = {
-                "grid_cells": int(descriptor["grid_cell_count"]),
-                "tiles": int(descriptor["tile_count"]),
-                "indexes": int(descriptor["index_count"]),
-            }
-            if counts != expected:
-                raise RuntimeError(f"logical chunk row counts do not match manifest: {descriptor['chunk_id']}")
+            verify_chunk_object(
+                client,
+                descriptor,
+                bucket=settings.bucket,
+                dataset_id=dataset_id,
+                output_version=version,
+            )
             return str(descriptor["chunk_id"])
 
-        workers = min(8, len(descriptors))
-        with ThreadPoolExecutor(max_workers=workers) as pool:
-            verified = [future.result() for future in as_completed([pool.submit(verify_one, row) for row in descriptors])]
+        if descriptors:
+            workers = min(8, len(descriptors))
+            with ThreadPoolExecutor(max_workers=workers) as pool:
+                verified = [
+                    future.result()
+                    for future in as_completed([
+                        pool.submit(verify_one, manifest[chunk_id])
+                        for chunk_id in sorted(descriptor_map)
+                    ])
+                ]
+        else:
+            verified = []
         with self.transaction() as connection:
             self._assert_live_schema(connection)
+            self._lock_active_attempt_and_staging_output(
+                connection,
+                dataset_id,
+                version,
+                task_id=_field(result, "task_id"),
+            )
             for chunk_id in verified:
                 self._execute(
                     connection,
@@ -1099,15 +1411,17 @@ class OpenGaussPartitionDomainStore(InMemoryPartitionDomainStore):
         """Yield one persisted row at a time; never assemble a global result list."""
         dataset_id = str(_field(result, "dataset_id"))
         version = str(_field(result, "output_version"))
+        planned, result_descriptors = _planned_and_descriptors(result)
         rows = self._fetchall(
             connection,
             "SELECT chunk_id,object_uri,checksum,byte_size,status FROM partition_output_chunks "
-            "WHERE dataset_id=%s AND output_version=%s ORDER BY chunk_id FOR UPDATE",
+            "WHERE dataset_id=%s AND output_version=%s ORDER BY chunk_id FOR SHARE",
             (dataset_id, version),
         )
-        expected_count = len(tuple(_field(result, "chunks", ())))
-        if len(rows) != expected_count:
-            raise RuntimeError("logical chunk manifest is incomplete")
+        expected_ids = {str(descriptor["chunk_id"]) for descriptor in result_descriptors}
+        actual_ids = {str(row.get("chunk_id") or "") for row in rows}
+        if expected_ids != actual_ids or (planned is not None and set(planned) != actual_ids):
+            raise LogicalChunkValidationError("logical chunk manifest is incomplete")
         if any(row.get("status") != "verified" for row in rows):
             raise RuntimeError("logical chunk verification is incomplete")
         from cube_split import runtime_config
@@ -1115,26 +1429,14 @@ class OpenGaussPartitionDomainStore(InMemoryPartitionDomainStore):
 
         settings = runtime_config.minio_settings()
         client = Minio(settings.endpoint, access_key=settings.access_key, secret_key=settings.secret_key, secure=settings.secure)
-        prefix = f"s3://{settings.bucket}/partition/{dataset_id}/versions/{version}/logical-chunks/"
         for descriptor in rows:
-            uri = str(descriptor["object_uri"])
-            parsed = urlparse(uri)
-            if not uri.startswith(prefix) or parsed.netloc != settings.bucket:
-                raise RuntimeError("logical chunk is outside the immutable output prefix")
-            key = unquote(parsed.path.lstrip("/"))
-            stat = client.stat_object(parsed.netloc, key)
-            metadata = {str(name).lower(): str(value) for name, value in (getattr(stat, "metadata", {}) or {}).items()}
-            actual_checksum = metadata.get("checksum-sha256") or metadata.get("x-amz-meta-checksum-sha256")
-            if int(getattr(stat, "size", -1)) != int(descriptor["byte_size"]) or actual_checksum != descriptor["checksum"]:
-                raise RuntimeError(f"logical chunk manifest verification failed: {descriptor['chunk_id']}")
-            response = client.get_object(parsed.netloc, key)
-            try:
-                payload = gzip.decompress(response.read())
-            finally:
-                response.close()
-                response.release_conn()
-            for line in payload.splitlines():
-                record = json.loads(line)
+            for record in iter_chunk_records(
+                client,
+                descriptor,
+                bucket=settings.bucket,
+                dataset_id=dataset_id,
+                output_version=version,
+            ):
                 if record.get("kind") == noun:
                     yield record["row"]
             self._execute(
@@ -1153,19 +1455,23 @@ class OpenGaussPartitionDomainStore(InMemoryPartitionDomainStore):
         """
         dataset_id = str(_field(result, "dataset_id"))
         version = str(_field(result, "output_version"))
-        chunks = tuple(_field(result, "chunks", ()))
-        if not chunks:
+        planned, descriptors = _planned_and_descriptors(result)
+        if not descriptors:
             return
-        if _direct_write_counts(chunks) is not None:
+        if _direct_write_counts(tuple(descriptors)) is not None:
             return
         expected = {"grid_cells": 0, "tiles": 0, "indexes": 0}
-        count_fields = {"grid_cells": "grid_cell_count", "tiles": "tile_count", "indexes": "index_count"}
-        for raw in chunks:
-            chunk = _value(raw)
-            for kind in expected:
-                expected[kind] += int(chunk.get(count_fields[kind]) or 0)
+        for chunk in descriptors:
+            for kind, field in CHUNK_COUNT_FIELDS.items():
+                expected[kind] += int(chunk.get(field) or 0)
         with self.transaction() as connection:
             self._assert_live_schema(connection)
+            self._lock_active_attempt_and_staging_output(
+                connection,
+                dataset_id,
+                version,
+                task_id=_field(result, "task_id"),
+            )
             staged = self._fetchall(
                 connection,
                 "SELECT kind, count(*) AS count FROM partition_logical_staging_rows "
@@ -1677,6 +1983,20 @@ class OpenGaussPartitionDomainStore(InMemoryPartitionDomainStore):
                     f"partition/{dataset_id}/versions/{version}/",
                 ),
             )
+            existing_outputs = self._fetchall(
+                connection,
+                "SELECT output_version,status FROM partition_output_versions "
+                "WHERE dataset_id=%s AND output_version=%s",
+                (dataset_id, version),
+            )
+            if (
+                existing_outputs
+                and existing_outputs[0].get("output_version") == version
+                and str(existing_outputs[0].get("status") or "") != "staging"
+            ):
+                raise RuntimeError(
+                    f"output version is not staging: {existing_outputs[0].get('status')}"
+                )
             self._execute(
                 connection,
                 """UPDATE partition_datasets SET
@@ -1712,6 +2032,16 @@ class OpenGaussPartitionDomainStore(InMemoryPartitionDomainStore):
         with self.transaction() as connection:
             self._assert_live_schema(connection)
             self._execute(connection, "BEGIN")
+            outputs = self._fetchall(
+                connection,
+                "SELECT * FROM partition_output_versions WHERE dataset_id = %s AND output_version = %s FOR UPDATE",
+                (dataset_id, version),
+            )
+            if not outputs:
+                raise ValueError("output version has not been started")
+            output = outputs[0]
+            if output.get("task_id") != attempt_task_id:
+                raise ValueError("output version task mismatch")
             datasets = self._fetchall(connection, "SELECT * FROM partition_datasets WHERE dataset_id = %s FOR UPDATE", (dataset_id,))
             if not datasets:
                 raise ValueError("dataset output has not been started")
@@ -1729,16 +2059,10 @@ class OpenGaussPartitionDomainStore(InMemoryPartitionDomainStore):
             } if isinstance(attempt_payload, dict) and attempt_payload.get("strict_partition_request") else set()
             if not attempt or dataset_id not in strict_dataset_ids:
                 raise RuntimeError("partition attempt is not active for this dataset")
-            outputs = self._fetchall(
-                connection,
-                "SELECT * FROM partition_output_versions WHERE dataset_id = %s AND output_version = %s FOR UPDATE",
-                (dataset_id, version),
-            )
-            if not outputs:
-                raise ValueError("output version has not been started")
-            output = outputs[0]
-            if output.get("task_id") != attempt_task_id:
-                raise ValueError("output version task mismatch")
+            if _attempt_is_cancelled(attempt.get("status")):
+                raise RuntimeError("partition attempt was cancelled")
+            if _attempt_is_failed(attempt.get("status")):
+                raise RuntimeError("partition attempt is not active")
             if output.get("status") == "completed":
                 if hasattr(connection, "commit"):
                     connection.commit()
@@ -1849,6 +2173,7 @@ class OpenGaussPartitionDomainStore(InMemoryPartitionDomainStore):
                 }
                 if missing:
                     raise RuntimeError(f"logical chunk rows are missing from the target tables: {missing}")
+            self._validate_planned_output(connection, result)
             self._execute(
                 connection,
                 "UPDATE partition_output_versions SET status = 'completed', completed_at = now(), tile_count = %s, index_count = %s, grid_cell_count = %s, counts = %s::jsonb WHERE dataset_id = %s AND output_version = %s",
@@ -1908,6 +2233,15 @@ class OpenGaussPartitionDomainStore(InMemoryPartitionDomainStore):
     def fail_output(self, dataset_id: str, output_version: str, *, error_code: str, error_message: str) -> None:
         with self.transaction() as connection:
             self._assert_live_schema(connection)
+            outputs = self._fetchall(
+                connection,
+                "SELECT status FROM partition_output_versions WHERE dataset_id=%s AND output_version=%s FOR UPDATE",
+                (dataset_id, output_version),
+            )
+            if outputs and "status" in outputs[0] and str(outputs[0].get("status") or "") != "staging":
+                if hasattr(connection, "commit"):
+                    connection.commit()
+                return None
             self._execute(
                 connection,
                 "UPDATE partition_output_versions SET status = 'failed', error_code = %s, error_message = %s, failed_at = now() WHERE dataset_id = %s AND output_version = %s AND status = 'staging'",

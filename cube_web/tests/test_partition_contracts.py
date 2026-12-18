@@ -6,12 +6,14 @@ from pydantic import ValidationError
 from cube_web.schemas import SpatiotemporalQueryRequest
 from cube_web.services.partition_contracts import (
     OutputIdentity,
+    PartitionDatasetResult,
     StrictPartitionRequest,
     derive_partition_method,
     effective_dataset_request,
     group_datasets,
     make_output_id,
     make_output_version,
+    merge_planned_chunk_ids,
     resolve_dataset_partition,
     validate_partition_method,
 )
@@ -60,6 +62,43 @@ def test_accepts_exact_dataset_level_normalized_bands() -> None:
     request = StrictPartitionRequest.model_validate(normalized_request())
     assert request.datasets[0].bands[0].band_code == "B04"
     assert validate_partition_method(request.grid_type, request.partition_method) == "logical"
+
+
+def _dataset_result(**overrides):
+    return {
+        "dataset_id": "dataset-a",
+        "task_id": "task-a",
+        "output_version": "v1",
+        "grid_type": "geohash",
+        "requested_grid_level": 5,
+        "partition_method": "logical",
+        "object_prefix": "",
+        "tiles": (),
+        "indexes": (),
+        "grid_cells": (),
+        **overrides,
+    }
+
+
+def test_planned_chunk_ids_default_to_none_and_reject_duplicates() -> None:
+    assert PartitionDatasetResult.model_validate(_dataset_result()).planned_chunk_ids is None
+    planned = PartitionDatasetResult.model_validate(_dataset_result(planned_chunk_ids=("chunk-a", "chunk-b")))
+    assert planned.planned_chunk_ids == ("chunk-a", "chunk-b")
+    with pytest.raises(ValidationError, match="planned_chunk_ids must be unique"):
+        PartitionDatasetResult.model_validate(_dataset_result(planned_chunk_ids=("chunk-a", "chunk-a")))
+    with pytest.raises(ValidationError, match="non-empty"):
+        PartitionDatasetResult.model_validate(_dataset_result(planned_chunk_ids=("chunk-a", "")))
+
+
+def test_merge_planned_chunk_ids_preserves_full_union_and_rejects_mixed_legacy() -> None:
+    first = PartitionDatasetResult.model_validate(_dataset_result(planned_chunk_ids=("chunk-a", "chunk-b")))
+    second = PartitionDatasetResult.model_validate(_dataset_result(planned_chunk_ids=("chunk-b", "chunk-c")))
+    legacy = PartitionDatasetResult.model_validate(_dataset_result())
+
+    assert merge_planned_chunk_ids([first, second]) == ("chunk-a", "chunk-b", "chunk-c")
+    assert merge_planned_chunk_ids([legacy, legacy]) is None
+    with pytest.raises(ValueError, match="cannot mix"):
+        merge_planned_chunk_ids([first, legacy])
 
 
 def test_worker_container_limit_is_non_negative_and_defaults_to_zero() -> None:
