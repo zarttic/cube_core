@@ -37,3 +37,66 @@ def logical_chunk_id(
         )
     )
     return sha256(f"{dataset_id}\0{output_version}\0{shard_id}\0{band_identity}".encode()).hexdigest()[:32]
+
+
+def logical_chunk_id_for_value(value: dict[str, Any]) -> str:
+    """Derive the planned chunk id from a driver/worker task value.
+
+    Production task values always carry the dataset, output version, shard id and
+    selected bands.  The fallback keeps synthetic scheduler tests (which only yield
+    a ``name``) working, and lets callers pass an explicit plan id without changing
+    the production identity formula.
+    """
+    dataset = value.get("dataset")
+    dataset_id = dataset.get("dataset_id") if isinstance(dataset, dict) else None
+    output_version = value.get("output_version")
+    shard_id = value.get("shard_id")
+    bands = dataset.get("bands") if isinstance(dataset, dict) else None
+    if dataset_id and output_version and shard_id and isinstance(bands, list):
+        asset = value.get("asset")
+        asset_id = asset.get("source_asset_id") if isinstance(asset, dict) else None
+        selected = [
+            band for band in bands
+            if asset_id is None or band.get("source_asset_id") == asset_id
+        ]
+        return logical_chunk_id(
+            dataset_id=str(dataset_id),
+            output_version=str(output_version),
+            shard_id=str(shard_id),
+            bands=selected,
+        )
+    explicit = value.get("planned_chunk_id")
+    if explicit:
+        return str(explicit)
+    if value.get("name") is not None:
+        return str(value["name"])
+    if shard_id is not None:
+        return logical_chunk_id(
+            dataset_id=str(dataset_id or ""),
+            output_version=str(output_version or ""),
+            shard_id=str(shard_id),
+            bands=[],
+        )
+    raise ValueError("logical chunk task value is missing its planned identity")
+
+
+def decode_logical_chunk_rows(body: bytes) -> tuple[list[dict[str, Any]], dict[str, int]]:
+    """Decode and validate an uploaded logical chunk body for safe recovery."""
+    raw = gzip.decompress(body)
+    rows: list[dict[str, Any]] = []
+    counts = {"grid_cells": 0, "tiles": 0, "indexes": 0}
+    for line in raw.splitlines():
+        if not line.strip():
+            continue
+        record = json.loads(line.decode("utf-8"))
+        if not isinstance(record, dict):
+            raise ValueError("logical chunk row must be an object")
+        kind = record.get("kind")
+        row = record.get("row")
+        if kind not in counts or not isinstance(row, dict):
+            raise ValueError("logical chunk row is invalid")
+        if not str(row.get("output_id") or ""):
+            raise ValueError("logical chunk row is missing output_id")
+        counts[kind] += 1
+        rows.append(record)
+    return rows, counts

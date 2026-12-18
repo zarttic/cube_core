@@ -125,21 +125,31 @@ def merge_temp_table(
     temp_table: str,
     max_attempts: int = DEFAULT_MAX_ATTEMPTS,
 ) -> int:
-    """One set-based ``INSERT ... WHERE NOT EXISTS`` from a session TEMP table."""
+    """One set-based ``INSERT ... WHERE NOT EXISTS`` from a session TEMP table.
+
+    Each attempt runs inside a savepoint so a unique violation rolls back only the
+    failed INSERT while keeping the transaction (and its shared version-row lock)
+    alive for the retry.  ``connection`` is kept in the signature for callers.
+    """
+    del connection
     names = ", ".join(columns)
     statement = (
         f"INSERT INTO {table} ({names}) SELECT {names} FROM {temp_table} incoming "
         f"WHERE NOT EXISTS (SELECT 1 FROM {table} target WHERE target.output_id = incoming.output_id)"
     )
+    savepoint = f"merge_{table}"
     for attempt in range(1, max_attempts + 1):
+        cursor.execute(f"SAVEPOINT {savepoint}")
         try:
             cursor.execute(statement)
-            return max(int(cursor.rowcount or 0), 0)
+            inserted = max(int(cursor.rowcount or 0), 0)
+            cursor.execute(f"RELEASE SAVEPOINT {savepoint}")
+            return inserted
         except UniqueViolation:
+            cursor.execute(f"ROLLBACK TO SAVEPOINT {savepoint}")
+            cursor.execute(f"RELEASE SAVEPOINT {savepoint}")
             if attempt >= max_attempts:
                 raise
-            connection.rollback()
-            cursor.execute(f"SET statement_timeout='{STATEMENT_TIMEOUT}'")
     return 0
 
 
@@ -150,6 +160,7 @@ def write_chunk_rows(
     output_version: str,
     rows: list[dict[str, Any]],
     max_attempts: int = DEFAULT_MAX_ATTEMPTS,
+    task_id: str | None = None,
 ) -> dict[str, int]:
     """Write one chunk's rows into the target tables, returning inserted counts."""
     grouped = group_chunk_rows(rows)
@@ -158,11 +169,20 @@ def write_chunk_rows(
         return inserted
     import psycopg
 
+    from cube_split.jobs.logical_chunk_checkpoint import check_business_status
+
     with psycopg.connect(dsn, client_encoding="UTF8") as connection:
-        # Autocommit keeps a failed merge from discarding the TEMP table contents,
-        # so a unique-violation retry does not have to re-send the chunk.
-        connection.autocommit = True
+        # One transaction holds the shared version-row lock until all target rows
+        # commit; merge retries use savepoints so the TEMP table survives them.
+        connection.autocommit = False
         with connection.cursor() as cursor:
+            check_business_status(
+                cursor,
+                dataset_id=dataset_id,
+                output_version=output_version,
+                task_id=task_id,
+                lock=True,
+            )
             cursor.execute(f"SET statement_timeout='{STATEMENT_TIMEOUT}'")
             for kind in WRITE_ORDER:
                 chunk_rows = grouped.get(kind)
@@ -182,4 +202,5 @@ def write_chunk_rows(
                     cursor, connection, table=table, columns=columns,
                     temp_table=temp_table, max_attempts=max_attempts,
                 )
+        connection.commit()
     return inserted

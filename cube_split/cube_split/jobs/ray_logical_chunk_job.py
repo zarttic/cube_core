@@ -14,7 +14,23 @@ from typing import Any, Callable, Iterator
 from grid_core.sdk import CubeEncoderSDK
 
 from cube_split import runtime_config
-from cube_split.jobs.logical_chunk_codec import compress_logical_chunk, logical_chunk_id, serialize_logical_chunk_rows
+from cube_split.jobs.cancellation import PartitionCancelledError
+from cube_split.jobs.logical_chunk_checkpoint import (
+    LogicalChunkWriteFenceError,
+    assert_chunk_write_allowed,
+    build_checkpoint_record,
+    checkpoint_object_metadata,
+    chunk_input_fingerprint,
+    is_missing_object_error,
+    normalize_metadata,
+    recover_existing_chunk,
+)
+from cube_split.jobs.logical_chunk_codec import (
+    compress_logical_chunk,
+    logical_chunk_id,
+    logical_chunk_id_for_value,
+    serialize_logical_chunk_rows,
+)
 from cube_split.jobs.logical_cover import (
     asset_bbox_for_value,
     asset_covers_cell,
@@ -45,8 +61,11 @@ def _ray_init_runtime_env(runtime_env: dict[str, Any] | None) -> dict[str, Any] 
 
 def _stage_chunk_rows(
     *, dataset_id: str, output_version: str, chunk_id: str, rows: list[dict[str, Any]],
+    task_id: str | None = None,
 ) -> None:
     """Persist a chunk's rows in the version-isolated OpenGauss staging table."""
+    from cube_split.jobs.logical_chunk_checkpoint import check_business_status
+
     dsn = runtime_config.require_postgres_dsn()
     import psycopg
 
@@ -55,7 +74,15 @@ def _stage_chunk_rows(
         for number, item in enumerate(rows)
     ]
     with psycopg.connect(dsn, client_encoding="UTF8") as connection:
+        connection.autocommit = False
         with connection.cursor() as cursor:
+            check_business_status(
+                cursor,
+                dataset_id=dataset_id,
+                output_version=output_version,
+                task_id=task_id,
+                lock=True,
+            )
             cursor.execute(
                 "SELECT count(*) FROM partition_logical_staging_rows "
                 "WHERE dataset_id=%s AND output_version=%s AND chunk_id=%s",
@@ -63,6 +90,9 @@ def _stage_chunk_rows(
             )
             existing = int(cursor.fetchone()[0])
             if existing == len(values):
+                commit = getattr(connection, "commit", None)
+                if callable(commit):
+                    commit()
                 return
             if existing:
                 raise RuntimeError(f"logical staging chunk is incomplete: {chunk_id}")
@@ -72,7 +102,9 @@ def _stage_chunk_rows(
             ) as copy:
                 for row in values:
                     copy.write_row(row)
-        connection.commit()
+        commit = getattr(connection, "commit", None)
+        if callable(commit):
+            commit()
 
 
 def logical_output_id(
@@ -119,6 +151,7 @@ def logical_chunk_persist_mode() -> str:
 
 def _persist_chunk_rows(
     *, dataset_id: str, output_version: str, chunk_id: str, rows: list[dict[str, Any]],
+    task_id: str | None = None,
 ) -> dict[str, int] | None:
     """Persist one chunk's rows and report how many landed per target table.
 
@@ -127,15 +160,26 @@ def _persist_chunk_rows(
     mistake a staging chunk for a direct write and skip the promote.
     """
     if logical_chunk_persist_mode() == "staging":
-        _stage_chunk_rows(
-            dataset_id=dataset_id, output_version=output_version, chunk_id=chunk_id, rows=rows,
-        )
+        if task_id is None:
+            _stage_chunk_rows(
+                dataset_id=dataset_id, output_version=output_version, chunk_id=chunk_id, rows=rows,
+            )
+        else:
+            _stage_chunk_rows(
+                dataset_id=dataset_id, output_version=output_version, chunk_id=chunk_id, rows=rows,
+                task_id=task_id,
+            )
         return None
     from cube_split.jobs.logical_row_writer import write_chunk_rows
 
+    if task_id is None:
+        return write_chunk_rows(
+            dsn=runtime_config.require_postgres_dsn(),
+            dataset_id=dataset_id, output_version=output_version, rows=rows,
+        )
     return write_chunk_rows(
         dsn=runtime_config.require_postgres_dsn(),
-        dataset_id=dataset_id, output_version=output_version, rows=rows,
+        dataset_id=dataset_id, output_version=output_version, rows=rows, task_id=task_id,
     )
 
 
@@ -228,8 +272,117 @@ def _logical_task_values(payload: dict[str, Any]) -> Iterator[dict[str, Any]]:
             }
 
 
-def _plan_logical_chunk(value: dict[str, Any]) -> dict[str, Any]:
+def _worker_timing(value: dict[str, Any]) -> TimingRecorder:
     import socket
+
+    timing = TimingRecorder("logical_worker")
+    timing.set_attribute("worker_hostname", socket.gethostname())
+    timing.set_attribute("shard_id", value.get("shard_id"))
+    asset = value.get("asset") if isinstance(value.get("asset"), dict) else {}
+    timing.set_attribute("source_asset_id", asset.get("source_asset_id"))
+    return timing
+
+
+def _chunk_result(
+    *,
+    chunk_id: str,
+    bucket: str,
+    key: str,
+    checksum: str,
+    byte_size: int,
+    counts: dict[str, int],
+    inserted_counts: dict[str, int] | None,
+    timing: dict[str, Any],
+) -> dict[str, Any]:
+    return {
+        "chunk_id": chunk_id,
+        "object_uri": f"s3://{bucket}/{key}",
+        "checksum": checksum,
+        "byte_size": int(byte_size),
+        "grid_cell_count": int(counts.get("grid_cells") or 0),
+        "tile_count": int(counts.get("tiles") or 0),
+        "index_count": int(counts.get("indexes") or 0),
+        "inserted_counts": inserted_counts,
+        "timing": timing,
+    }
+
+
+def _persist_planned_rows(
+    *,
+    value: dict[str, Any],
+    dataset_id: str,
+    output_version: str,
+    chunk_id: str,
+    rows: list[dict[str, Any]],
+) -> dict[str, int] | None:
+    task_id = value.get("task_id")
+    if task_id is None:
+        return _persist_chunk_rows(
+            dataset_id=dataset_id,
+            output_version=output_version,
+            chunk_id=chunk_id,
+            rows=rows,
+        )
+    return _persist_chunk_rows(
+        dataset_id=dataset_id,
+        output_version=output_version,
+        chunk_id=chunk_id,
+        rows=rows,
+        task_id=str(task_id),
+    )
+
+
+def _recover_planned_chunk(
+    *,
+    value: dict[str, Any],
+    client: Any,
+    settings: Any,
+    key: str,
+    chunk_id: str,
+    existing: Any,
+) -> dict[str, Any] | None:
+    recovery = recover_existing_chunk(
+        client,
+        bucket=str(settings.bucket),
+        key=key,
+        value=value,
+        chunk_id=chunk_id,
+        stat=existing,
+    )
+    if recovery is None:
+        return None
+    dataset = value["dataset"]
+    dataset_id = str(dataset["dataset_id"])
+    output_version = str(value["output_version"])
+    task_id = value.get("task_id")
+    counts = {str(kind): int(count) for kind, count in recovery["counts"].items()}
+    assert_chunk_write_allowed(
+        dataset_id=dataset_id,
+        output_version=output_version,
+        task_id=str(task_id) if task_id else None,
+    )
+    inserted_counts = _persist_planned_rows(
+        value=value,
+        dataset_id=dataset_id,
+        output_version=output_version,
+        chunk_id=chunk_id,
+        rows=recovery["rows"],
+    )
+    recovered_timing = _worker_timing(value)
+    recovered_timing.add_counter("checkpoint_recovered")
+    return _chunk_result(
+        chunk_id=chunk_id,
+        bucket=str(settings.bucket),
+        key=key,
+        checksum=recovery["checksum"],
+        byte_size=recovery["byte_size"],
+        counts=counts,
+        inserted_counts=inserted_counts,
+        timing=recovered_timing.finish(),
+    )
+
+
+def _plan_logical_chunk(value: dict[str, Any]) -> dict[str, Any]:
     from io import BytesIO
 
     from grid_core.app.core.enums import BoundaryType
@@ -238,10 +391,31 @@ def _plan_logical_chunk(value: dict[str, Any]) -> dict[str, Any]:
     from minio import Minio
 
     dataset, asset = value["dataset"], value["asset"]
-    timing = TimingRecorder("logical_worker")
-    timing.set_attribute("worker_hostname", socket.gethostname())
-    timing.set_attribute("shard_id", value["shard_id"])
-    timing.set_attribute("source_asset_id", asset["source_asset_id"])
+    dataset_id = str(dataset["dataset_id"])
+    output_version = str(value["output_version"])
+    task_id = value.get("task_id")
+    assert_chunk_write_allowed(
+        dataset_id=dataset_id, output_version=output_version, task_id=str(task_id) if task_id else None,
+    )
+    chunk_id = logical_chunk_id_for_value(value)
+    fingerprint = chunk_input_fingerprint(value)
+    timing = _worker_timing(value)
+    settings = runtime_config.minio_settings()
+    object_key = f"partition/{dataset_id}/versions/{output_version}/logical-chunks/{chunk_id}.jsonl.gz"
+    client = Minio(settings.endpoint, access_key=settings.access_key, secret_key=settings.secret_key, secure=settings.secure)
+    with timing.phase("minio.chunk_stat"):
+        try:
+            existing = client.stat_object(settings.bucket, object_key)
+        except Exception as exc:
+            if not is_missing_object_error(exc):
+                raise
+            existing = None
+    if existing is not None:
+        recovered = _recover_planned_chunk(
+            value=value, client=client, settings=settings, key=object_key, chunk_id=chunk_id, existing=existing,
+        )
+        if recovered is not None:
+            return recovered
     sdk = CubeEncoderSDK()
     grid_type, level = value["grid_type"], int(value["requested_grid_level"])
     cover_mode = normalize_cover_mode(value.get("cover_mode"))
@@ -377,45 +551,99 @@ def _plan_logical_chunk(value: dict[str, Any]) -> dict[str, Any]:
         content = serialize_logical_chunk_rows(rows)
         body = compress_logical_chunk(content)
     checksum = sha256(body).hexdigest()
-    chunk_id = logical_chunk_id(
-        dataset_id=dataset["dataset_id"], output_version=value["output_version"],
-        shard_id=value["shard_id"], bands=bands,
+    counts = {
+        "grid_cells": len(cells),
+        "tiles": sum(row["kind"] == "tiles" for row in rows),
+        "indexes": sum(row["kind"] == "indexes" for row in rows),
+    }
+    checkpoint_record = build_checkpoint_record(
+        value=value,
+        chunk_id=chunk_id,
+        checksum=checksum,
+        byte_size=len(body),
+        counts=counts,
     )
-    settings = runtime_config.minio_settings()
-    key = f"partition/{dataset['dataset_id']}/versions/{value['output_version']}/logical-chunks/{chunk_id}.jsonl.gz"
-    client = Minio(settings.endpoint, access_key=settings.access_key, secret_key=settings.secret_key, secure=settings.secure)
-    with timing.phase("minio.chunk_stat"):
-        try:
-            existing = client.stat_object(settings.bucket, key)
-        except Exception as exc:
-            if getattr(exc, "code", None) not in {"NoSuchKey", "NoSuchObject", "ResourceNotFound"}:
-                raise
-            existing = None
+    assert_chunk_write_allowed(
+        dataset_id=dataset_id, output_version=output_version, task_id=str(task_id) if task_id else None,
+    )
     if existing is None:
         with timing.phase("minio.chunk_upload"):
-            client.put_object(settings.bucket, key, BytesIO(body), len(body), content_type="application/gzip", metadata={"checksum-sha256": checksum})
+            client.put_object(
+                settings.bucket,
+                object_key,
+                BytesIO(body),
+                len(body),
+                content_type="application/gzip",
+                metadata=checkpoint_object_metadata(checkpoint_record),
+            )
     else:
-        metadata = {str(name).lower(): str(item) for name, item in (getattr(existing, "metadata", {}) or {}).items()}
+        metadata = normalize_metadata(getattr(existing, "metadata", None))
         if int(getattr(existing, "size", -1)) != len(body) or (metadata.get("checksum-sha256") or metadata.get("x-amz-meta-checksum-sha256")) != checksum:
-            raise RuntimeError(f"immutable logical chunk collision for {key}")
+            raise RuntimeError(f"immutable logical chunk collision for {object_key}")
+    assert_chunk_write_allowed(
+        dataset_id=dataset_id, output_version=output_version, task_id=str(task_id) if task_id else None,
+    )
     with timing.phase("opengauss.logical_stage"):
-        inserted_counts = _persist_chunk_rows(
-            dataset_id=dataset["dataset_id"], output_version=value["output_version"],
-            chunk_id=chunk_id, rows=rows,
+        inserted_counts = _persist_planned_rows(
+            value=value,
+            dataset_id=dataset_id,
+            output_version=output_version,
+            chunk_id=chunk_id,
+            rows=rows,
         )
-    timing.add_counter("tile_row_count", sum(row["kind"] == "tiles" for row in rows))
-    timing.add_counter("index_row_count", sum(row["kind"] == "indexes" for row in rows))
-    return {
-        "chunk_id": chunk_id,
-        "object_uri": f"s3://{settings.bucket}/{key}",
-        "checksum": checksum,
-        "byte_size": len(body),
-        "grid_cell_count": len(cells),
-        "tile_count": sum(row["kind"] == "tiles" for row in rows),
-        "index_count": sum(row["kind"] == "indexes" for row in rows),
-        "inserted_counts": inserted_counts,
-        "timing": timing.finish(),
-    }
+    timing.add_counter("tile_row_count", counts["tiles"])
+    timing.add_counter("index_row_count", counts["indexes"])
+    timing_record = timing.finish()
+    return _chunk_result(
+        chunk_id=chunk_id,
+        bucket=str(settings.bucket),
+        key=object_key,
+        checksum=checksum,
+        byte_size=len(body),
+        counts=counts,
+        inserted_counts=inserted_counts,
+        timing=timing_record,
+    )
+
+
+def _logical_chunk_max_retries() -> int:
+    raw = runtime_config.env_text("CUBE_LOGICAL_CHUNK_MAX_RETRIES", "1")
+    try:
+        return max(0, int(str(raw).strip()))
+    except (TypeError, ValueError):
+        return 1
+
+
+def _cancel_refs(ray: Any, refs: list[Any]) -> None:
+    for ref in refs:
+        try:
+            ray.cancel(ref, force=True)
+        except Exception:  # noqa: BLE001 - cancellation is best effort
+            pass
+
+
+def _is_retryable_chunk_error(exc: BaseException) -> bool:
+    """Only retry transient receipts; fence, permission, SQL and input errors stay fatal."""
+    if isinstance(
+        exc,
+        (
+            LogicalChunkWriteFenceError,
+            PartitionCancelledError,
+            ValueError,
+            KeyError,
+            TypeError,
+            PermissionError,
+            ConnectionError,
+            TimeoutError,
+            OSError,
+            ImportError,
+        ),
+    ):
+        return False
+    module = str(type(exc).__module__ or "")
+    if module.startswith(("psycopg", "minio", "urllib3", "botocore", "socket")):
+        return False
+    return True
 
 
 def run_logical_chunk_jobs(
@@ -423,6 +651,8 @@ def run_logical_chunk_jobs(
     cancellation_check: Callable[[], bool] | None = None,
 ) -> list[dict[str, Any]]:
     """Plan all logical dataset chunks through one bounded Ray queue."""
+    if not payloads:
+        return []
     import ray
 
     driver_timing = TimingRecorder("logical_batch_driver")
@@ -443,14 +673,63 @@ def run_logical_chunk_jobs(
     plan_chunk = ray.remote(_plan_logical_chunk)
     queued = deque(range(len(payloads)))
     task_values = [iter(_logical_task_values(payload)) for payload in payloads]
-    chunks: list[list[dict[str, Any]]] = [[] for _ in payloads]
+    planned_ids: list[list[str]] = [[] for _ in payloads]
+    planned_sets: list[set[str]] = [set() for _ in payloads]
+    chunk_slots: list[list[dict[str, Any] | None]] = [[] for _ in payloads]
+    received_sets: list[set[str]] = [set() for _ in payloads]
     errors: list[str | None] = [None for _ in payloads]
-    pending: dict[Any, int] = {}
+    pending: dict[Any, dict[str, Any]] = {}
+    max_retries = _logical_chunk_max_retries()
     from cube_split.jobs.ray_logical_partition_job import _ray_partition_task_options
+
+    def cancel_dataset(index: int) -> None:
+        refs = [ref for ref, state in pending.items() if state["index"] == index]
+        _cancel_refs(ray, refs)
+        for ref in refs:
+            pending.pop(ref, None)
+
+    def fail_dataset(index: int, message: str) -> None:
+        if errors[index] is None:
+            errors[index] = message
+        cancel_dataset(index)
+
+    def submit(index: int, value: dict[str, Any], planned_id: str, ordinal: int, attempts: int) -> None:
+        while True:
+            try:
+                with driver_timing.phase("ray.task_submit"):
+                    options = _ray_partition_task_options(value.get("worker_container_limit"))
+                    ref = plan_chunk.options(**options).remote(value)
+                break
+            except Exception as exc:  # noqa: BLE001 - synchronous test doubles may raise here
+                if (
+                    _is_retryable_chunk_error(exc)
+                    and attempts < max_retries
+                    and errors[index] is None
+                ):
+                    check_cancelled()
+                    attempts += 1
+                    continue
+                fail_dataset(index, str(exc))
+                return
+        pending[ref] = {
+            "index": index,
+            "value": value,
+            "planned_id": planned_id,
+            "ordinal": ordinal,
+            "attempts": attempts,
+        }
+        driver_timing.add_counter("ray_task_submit_count")
+
+    def check_cancelled() -> None:
+        if cancellation_check and cancellation_check():
+            _cancel_refs(ray, list(pending))
+            pending.clear()
+            raise PartitionCancelledError("Partition task cancelled")
 
     requested_limit = payloads[0].get("worker_container_limit")
     limit = _logical_task_limit(requested_limit) if requested_limit else _logical_task_limit()
     while queued or pending:
+        check_cancelled()
         while queued and len(pending) < limit:
             index = queued.popleft()
             if errors[index] is not None:
@@ -460,31 +739,80 @@ def run_logical_chunk_jobs(
                     value = next(task_values[index])
             except StopIteration:
                 continue
-            with driver_timing.phase("ray.task_submit"):
-                options = _ray_partition_task_options(value.get("worker_container_limit"))
-                pending[plan_chunk.options(**options).remote(value)] = index
-            driver_timing.add_counter("ray_task_submit_count")
+            except Exception as exc:  # noqa: BLE001
+                fail_dataset(index, str(exc))
+                continue
+            try:
+                planned_id = logical_chunk_id_for_value(value)
+            except Exception as exc:  # noqa: BLE001
+                fail_dataset(index, str(exc))
+                continue
+            if planned_id in planned_sets[index]:
+                fail_dataset(index, f"duplicate planned logical chunk id: {planned_id}")
+                continue
+            ordinal = len(planned_ids[index])
+            planned_ids[index].append(planned_id)
+            planned_sets[index].add(planned_id)
+            chunk_slots[index].append(None)
+            submit(index, value, planned_id, ordinal, 0)
             queued.append(index)
-        if cancellation_check and cancellation_check():
-            for ref in pending:
-                ray.cancel(ref, force=True)
-            from cube_split.jobs.cancellation import PartitionCancelledError
-            raise PartitionCancelledError("Partition task cancelled")
+        check_cancelled()
         if not pending:
             continue
         with driver_timing.phase("ray.wait"):
             ready, _ = ray.wait(list(pending), num_returns=1, timeout=1.0)
+        check_cancelled()
         for ref in ready:
-            index = pending.pop(ref)
+            state = pending.pop(ref, None)
+            if state is None:
+                continue
+            index = state["index"]
+            if errors[index] is not None:
+                continue
+            planned_id = state["planned_id"]
             try:
                 with driver_timing.phase("ray.result_get"):
-                    chunks[index].append(ray.get(ref))
-            except Exception as exc:
-                errors[index] = str(exc)
-                for active_ref, active_index in tuple(pending.items()):
-                    if active_index == index:
-                        ray.cancel(active_ref, force=True)
-                        pending.pop(active_ref)
+                    receipt = ray.get(ref)
+            except Exception as exc:  # noqa: BLE001
+                if _is_retryable_chunk_error(exc) and state["attempts"] < max_retries:
+                    check_cancelled()
+                    submit(
+                        index, state["value"], planned_id, state["ordinal"], state["attempts"] + 1,
+                    )
+                    continue
+                fail_dataset(index, str(exc))
+                continue
+            if not isinstance(receipt, dict) or not str(receipt.get("chunk_id") or ""):
+                fail_dataset(index, f"logical chunk receipt missing for planned chunk {planned_id}")
+                continue
+            actual_id = str(receipt["chunk_id"])
+            if actual_id in received_sets[index]:
+                fail_dataset(index, f"duplicate logical chunk receipt: {actual_id}")
+                continue
+            if actual_id != planned_id:
+                fail_dataset(
+                    index,
+                    f"logical chunk receipt mismatch: expected {planned_id}, got {actual_id}",
+                )
+                continue
+            received_sets[index].add(actual_id)
+            chunk_slots[index][state["ordinal"]] = receipt
+    check_cancelled()
+    for index in range(len(payloads)):
+        if errors[index] is not None:
+            continue
+        planned = planned_ids[index]
+        slots = chunk_slots[index]
+        if len(slots) != len(planned) or any(slot is None for slot in slots):
+            missing = [planned[position] for position, slot in enumerate(slots) if slot is None]
+            fail_dataset(index, f"missing logical chunk receipts: {', '.join(missing) or 'unknown'}")
+        elif len(received_sets[index]) != len(planned):
+            missing = [chunk_id for chunk_id in planned if chunk_id not in received_sets[index]]
+            fail_dataset(index, f"missing logical chunk receipts: {', '.join(missing) or 'unknown'}")
+    chunks: list[list[dict[str, Any]]] = [
+        [slot for slot in chunk_slots[index] if isinstance(slot, dict)]
+        for index in range(len(payloads))
+    ]
     result_payloads: list[tuple[dict[str, Any], list[dict[str, Any]]] | None] = []
     with driver_timing.phase("driver.result_merge"):
         for index, payload in enumerate(payloads):
@@ -518,6 +846,7 @@ def run_logical_chunk_jobs(
                 "execution_engine": "ray",
                 "object_prefix": f"partition/{payload['dataset']['dataset_id']}/versions/{payload['output_version']}/",
                 "tiles": [], "indexes": [], "grid_cells": [], "chunks": chunks[index],
+                "planned_chunk_ids": list(planned_ids[index]),
                 "timings": timings,
         }})
     return results

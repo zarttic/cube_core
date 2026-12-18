@@ -8,6 +8,7 @@ from types import SimpleNamespace
 import pytest
 from psycopg.errors import UniqueViolation
 
+from cube_split.jobs.logical_chunk_checkpoint import LogicalChunkWriteFenceError
 from cube_split.jobs.logical_row_writer import (
     TARGET_COLUMNS,
     WRITE_ORDER,
@@ -127,18 +128,44 @@ class _FakeCopy:
 
 
 class _FakeCursor:
-    def __init__(self, log: list, unique_violations: int = 0) -> None:
+    def __init__(
+        self,
+        log: list,
+        unique_violations: int = 0,
+        *,
+        tables: set[str] | None = None,
+        version_status: str | None = "staging",
+        insert_rowcount: int = 2,
+        attempt_status: str | None = None,
+    ) -> None:
         self.log = log
         self.rowcount = 0
         self._unique_violations = unique_violations
+        self.tables = tables if tables is not None else {"partition_output_versions"}
+        self.version_status = version_status
+        self.insert_rowcount = insert_rowcount
+        self.attempt_status = attempt_status
+        self._row = None
 
     def execute(self, sql: str, params=None) -> None:
         self.log.append(("execute", sql))
+        if "information_schema.tables" in sql:
+            self._row = (1,) if params[0] in self.tables else None
+            return
+        if "partition_output_versions" in sql:
+            self._row = None if self.version_status is None else (self.version_status,)
+            return
+        if "partition_job_attempts" in sql:
+            self._row = None if self.attempt_status is None else (self.attempt_status,)
+            return
         if sql.startswith("INSERT INTO partition_"):
             if self._unique_violations > 0:
                 self._unique_violations -= 1
                 raise UniqueViolation("duplicate key value violates unique constraint")
-            self.rowcount = 2
+            self.rowcount = self.insert_rowcount
+
+    def fetchone(self):
+        return self._row
 
     def copy(self, sql: str) -> _FakeCopy:
         self.log.append(("copy_start", sql))
@@ -152,14 +179,35 @@ class _FakeCursor:
 
 
 class _FakeConnection:
-    def __init__(self, log: list, unique_violations: int = 0) -> None:
+    def __init__(
+        self,
+        log: list,
+        unique_violations: int = 0,
+        *,
+        tables: set[str] | None = None,
+        version_status: str | None = "staging",
+        insert_rowcount: int = 2,
+        attempt_status: str | None = None,
+    ) -> None:
         self.log = log
         self.autocommit = False
+        self.commits = 0
         self.rollbacks = 0
-        self._cursor = _FakeCursor(log, unique_violations)
+        self._cursor = _FakeCursor(
+            log,
+            unique_violations,
+            tables=tables,
+            version_status=version_status,
+            insert_rowcount=insert_rowcount,
+            attempt_status=attempt_status,
+        )
 
     def cursor(self) -> _FakeCursor:
         return self._cursor
+
+    def commit(self) -> None:
+        self.commits += 1
+        self.log.append(("commit", ""))
 
     def rollback(self) -> None:
         self.rollbacks += 1
@@ -193,7 +241,8 @@ def test_write_chunk_rows_merges_in_foreign_key_order(monkeypatch) -> None:
         ],
     )
 
-    assert connection.autocommit is True
+    assert connection.autocommit is False
+    assert connection.commits == 1
     inserts = [sql for action, sql in log if action == "execute" and sql.startswith("INSERT INTO partition_")]
     assert [sql.split()[2] for sql in inserts] == ["partition_grid_cells", "partition_tiles", "partition_indexes"]
     assert inserted == {"grid_cells": 2, "tiles": 2, "indexes": 2}
@@ -202,6 +251,17 @@ def test_write_chunk_rows_merges_in_foreign_key_order(monkeypatch) -> None:
     assert [sql.split()[1] for sql in copies] == [
         "tmp_chunk_grid_cells", "tmp_chunk_tiles", "tmp_chunk_indexes",
     ]
+    lock_index = next(
+        index
+        for index, (action, sql) in enumerate(log)
+        if action == "execute" and "partition_output_versions" in sql and "FOR SHARE" in sql
+    )
+    first_insert = next(
+        index
+        for index, (action, sql) in enumerate(log)
+        if action == "execute" and sql.startswith("INSERT INTO partition_")
+    )
+    assert lock_index < first_insert
 
 
 def test_write_chunk_rows_skips_kinds_without_rows(monkeypatch) -> None:
@@ -232,9 +292,11 @@ def test_write_chunk_rows_retries_on_unique_violation(monkeypatch) -> None:
         rows=[{"kind": "tiles", "row": _tile_row()}],
     )
 
-    assert connection.rollbacks == 1
+    assert connection.rollbacks == 0
+    assert connection.commits == 1
     assert inserted["tiles"] == 2
     assert len([sql for action, sql in log if action == "execute" and sql.startswith("INSERT INTO partition_tiles")]) == 2
+    assert len([sql for action, sql in log if action == "execute" and sql.startswith("ROLLBACK TO SAVEPOINT")]) == 1
 
 
 def test_merge_temp_table_gives_up_after_max_attempts() -> None:
@@ -249,9 +311,103 @@ def test_merge_temp_table_gives_up_after_max_attempts() -> None:
             max_attempts=2,
         )
 
-    assert connection.rollbacks == 1
+    assert connection.rollbacks == 0
+    assert len([sql for action, sql in log if action == "execute" and sql.startswith("ROLLBACK TO SAVEPOINT")]) == 2
 
 
 def test_write_order_matches_target_tables() -> None:
     assert WRITE_ORDER == ("grid_cells", "tiles", "indexes")
     assert set(WRITE_ORDER) == set(TARGET_COLUMNS)
+
+
+def test_write_chunk_rows_rejects_non_staging_version_before_copy(monkeypatch) -> None:
+    log: list = []
+    connection = _FakeConnection(log, version_status="failed")
+    _install_fake_psycopg(monkeypatch, connection)
+
+    with pytest.raises(LogicalChunkWriteFenceError, match="failed"):
+        write_chunk_rows(
+            dsn="postgresql://ignored",
+            dataset_id="dataset-a",
+            output_version="version-a",
+            rows=[{"kind": "tiles", "row": _tile_row()}],
+            task_id="task-a",
+        )
+
+    assert connection.commits == 0
+    assert not any(action == "copy_start" for action, _ in log)
+    assert not any(sql.startswith("INSERT INTO partition_") for action, sql in log if action == "execute")
+    assert any("FOR SHARE" in sql for action, sql in log if action == "execute" and "partition_output_versions" in sql)
+
+
+def test_write_chunk_rows_rejects_missing_version_row(monkeypatch) -> None:
+    log: list = []
+    connection = _FakeConnection(log, version_status=None)
+    _install_fake_psycopg(monkeypatch, connection)
+
+    with pytest.raises(LogicalChunkWriteFenceError, match="does not exist"):
+        write_chunk_rows(
+            dsn="postgresql://ignored",
+            dataset_id="dataset-a",
+            output_version="version-a",
+            rows=[{"kind": "tiles", "row": _tile_row()}],
+        )
+    assert not any(action == "copy_start" for action, _ in log)
+
+
+def test_write_chunk_rows_allows_standalone_without_domain_tables(monkeypatch) -> None:
+    log: list = []
+    connection = _FakeConnection(log, tables=set())
+    _install_fake_psycopg(monkeypatch, connection)
+
+    inserted = write_chunk_rows(
+        dsn="postgresql://ignored",
+        dataset_id="dataset-a",
+        output_version="version-a",
+        rows=[{"kind": "tiles", "row": _tile_row()}],
+    )
+
+    assert inserted["tiles"] == 2
+    assert not any("partition_output_versions" in sql for action, sql in log if action == "execute")
+    assert connection.commits == 1
+
+
+def test_write_chunk_rows_rejects_cancelled_attempt_before_copy(monkeypatch) -> None:
+    log: list = []
+    connection = _FakeConnection(
+        log,
+        tables={"partition_output_versions", "partition_job_attempts"},
+        attempt_status="cancel_requested",
+    )
+    _install_fake_psycopg(monkeypatch, connection)
+
+    with pytest.raises(LogicalChunkWriteFenceError, match="cancel_requested"):
+        write_chunk_rows(
+            dsn="postgresql://ignored",
+            dataset_id="dataset-a",
+            output_version="version-a",
+            rows=[{"kind": "tiles", "row": _tile_row()}],
+            task_id="task-a",
+        )
+
+    assert not any(action == "copy_start" for action, _ in log)
+    assert connection.commits == 0
+
+
+def test_repeated_write_reports_zero_inserted_counts(monkeypatch) -> None:
+    log: list = []
+    connection = _FakeConnection(log, insert_rowcount=0)
+    _install_fake_psycopg(monkeypatch, connection)
+
+    inserted = write_chunk_rows(
+        dsn="postgresql://ignored",
+        dataset_id="dataset-a",
+        output_version="version-a",
+        rows=[
+            {"kind": "grid_cells", "row": _cell_row()},
+            {"kind": "tiles", "row": _tile_row()},
+            {"kind": "indexes", "row": _index_row()},
+        ],
+    )
+
+    assert inserted == {"grid_cells": 0, "tiles": 0, "indexes": 0}

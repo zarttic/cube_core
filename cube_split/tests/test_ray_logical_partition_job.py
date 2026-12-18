@@ -374,6 +374,7 @@ def test_plan_logical_chunk_computes_st_code_once_per_cell(monkeypatch):
     import gzip
     from types import SimpleNamespace
 
+    monkeypatch.setattr("cube_split.runtime_config.postgres_dsn", lambda: "")
     cells = [_FakeStCodeCell("wzz00001"), _FakeStCodeCell("wzz00002")]
     sdk = _CountingStCodeSDK(cells)
     uploaded: dict[str, bytes] = {}
@@ -596,6 +597,7 @@ def _run_production_logical_case(
 ):
     monkeypatch.setenv("CUBE_LOGICAL_SHARDS_PER_TASK", str(shards_per_task))
     monkeypatch.setenv("CUBE_LOGICAL_CHUNK_PERSIST", "direct")
+    monkeypatch.setattr("cube_split.runtime_config.postgres_dsn", lambda: "")
     monkeypatch.setattr(
         "cube_split.runtime_config.minio_settings",
         lambda: SimpleNamespace(
