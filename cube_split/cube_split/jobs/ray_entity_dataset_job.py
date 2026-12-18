@@ -29,6 +29,7 @@ from cube_split.partition_timing import TimingRecorder
 logger = logging.getLogger(__name__)
 
 DEFAULT_ENTITY_RAY_PARALLELISM = 16
+DEFAULT_ENTITY_MAX_IN_FLIGHT_CAP = 64
 ENTITY_PLANNING_OVERLAP_DEGREES = 0.02
 DEFAULT_ENTITY_READ_BLOCK_PIXELS = 4_000_000
 DEFAULT_ENTITY_WAIT_TIMEOUT_SECONDS = 1.0
@@ -59,6 +60,12 @@ def _entity_node_resource() -> str | None:
     return runtime_config.env_text("CUBE_ENTITY_NODE_RESOURCE") or None
 
 
+def _entity_effective_node_resource() -> str | None:
+    value = runtime_config.env_text("CUBE_ENTITY_NODE_RESOURCE") or runtime_config.env_text("RAY_ACTOR_NODE_RESOURCE")
+    value = str(value or "").strip()
+    return value or None
+
+
 def _entity_task_options(worker_container_limit: int | None, *, include_num_cpus: bool = True) -> dict[str, Any]:
     """Task options for entity work, pinned to the entity worker group when configured."""
     from cube_split.jobs.ray_logical_partition_job import _ray_partition_task_options
@@ -78,13 +85,85 @@ def _entity_wait_timeout() -> float:
     return max(0.05, value)
 
 
-def _entity_max_in_flight(worker_container_limit: int | None, *, parallelism: int | None = None) -> int:
-    """Resolve the upper bound of concurrently submitted Ray tasks.
+def _ray_entity_cpu_capacity(ray: Any | None) -> float | None:
+    """Return usable Ray CPU capacity, honouring the entity node resource label."""
+    if ray is None:
+        return None
+    required = _entity_effective_node_resource()
+    nodes_getter = getattr(ray, "nodes", None)
+    if callable(nodes_getter):
+        try:
+            nodes = nodes_getter()
+        except Exception:
+            nodes = None
+        if isinstance(nodes, (list, tuple)) and nodes:
+            alive: list[dict[str, Any]] = []
+            for node in nodes:
+                if not isinstance(node, dict):
+                    continue
+                if node.get("Alive") is False:
+                    continue
+                state = node.get("State")
+                if isinstance(state, str) and state.upper() not in {"ALIVE", "ACTIVE"}:
+                    continue
+                alive.append(node)
+            if required:
+                matching = [
+                    node for node in alive
+                    if float((node.get("Resources") or {}).get(required, 0) or 0) > 0.0
+                ]
+                if matching:
+                    alive = matching
+            total = 0.0
+            for node in alive:
+                try:
+                    total += max(0.0, float((node.get("Resources") or {}).get("CPU", 0) or 0))
+                except (TypeError, ValueError):
+                    continue
+            if total > 0.0:
+                return total
+    for method_name in ("cluster_resources", "available_resources"):
+        getter = getattr(ray, method_name, None)
+        if not callable(getter):
+            continue
+        try:
+            resources = getter()
+        except Exception:
+            continue
+        if not isinstance(resources, dict):
+            continue
+        try:
+            cpu = float(resources.get("CPU", 0) or 0)
+        except (TypeError, ValueError):
+            cpu = 0.0
+        if cpu > 0.0:
+            return cpu
+    return None
 
-    The default is always bounded by the entity parallelism (never by the
-    number of planned tasks); an explicit container limit or
-    ``CUBE_ENTITY_MAX_IN_FLIGHT`` overrides it.
+
+def _entity_max_in_flight(
+    worker_container_limit: int | None,
+    *,
+    parallelism: int | None = None,
+    ray: Any | None = None,
+    cpu_capacity: float | None = None,
+) -> int:
+    """Resolve the global in-flight task budget (driver-side, per batch).
+
+    Defaults to the Ray CPU capacity matching the active node resources, with
+    a hard ceiling.  The per-asset planning granularity is tracked separately
+    (``_entity_ray_parallelism``); it is not the batch concurrency limit.
+    Explicit ``worker_container_limit`` and ``CUBE_ENTITY_MAX_IN_FLIGHT`` are
+    strict upper bounds and never increase the budget above them.
     """
+    if cpu_capacity is None and ray is not None:
+        cpu_capacity = _ray_entity_cpu_capacity(ray)
+    if cpu_capacity is not None and cpu_capacity > 0.0:
+        default_budget = max(1, int(math.floor(cpu_capacity)))
+    else:
+        fallback = parallelism if parallelism is not None else _entity_ray_parallelism()
+        default_budget = max(1, int(fallback))
+    budget = max(1, min(default_budget, DEFAULT_ENTITY_MAX_IN_FLIGHT_CAP))
     raw = runtime_config.env_text("CUBE_ENTITY_MAX_IN_FLIGHT", "")
     if raw:
         try:
@@ -92,12 +171,11 @@ def _entity_max_in_flight(worker_container_limit: int | None, *, parallelism: in
         except ValueError:
             configured = 0
         if configured > 0:
-            return configured
+            budget = min(budget, configured)
     limit = _requested_worker_container_limit({"worker_container_limit": worker_container_limit})
     if limit is not None:
-        return limit
-    resolved = parallelism if parallelism is not None else _entity_ray_parallelism()
-    return max(1, int(resolved))
+        budget = min(budget, limit)
+    return max(1, budget)
 
 
 def _entity_read_block_pixels() -> int:
@@ -1334,12 +1412,22 @@ def run_entity_dataset_jobs(
     batch_timing.set_attribute("entity_upload_workers", _entity_upload_workers())
     batch_timing.set_attribute("entity_minio_parallel_uploads", _entity_minio_parallel_uploads())
     worker_container_limit = _requested_worker_container_limit(payloads[0])
+    # Per-asset planning granularity is independent from the batch-wide
+    # in-flight budget: p4 over three assets plans 4 tasks per asset while the
+    # driver may run up to the cluster's matching CPU capacity concurrently.
     ray_parallelism = _entity_ray_parallelism()
-    if worker_container_limit is not None:
-        ray_parallelism = min(ray_parallelism, worker_container_limit)
-    max_in_flight = _entity_max_in_flight(worker_container_limit, parallelism=ray_parallelism)
+    cpu_capacity = _ray_entity_cpu_capacity(ray)
+    max_in_flight = _entity_max_in_flight(
+        worker_container_limit,
+        parallelism=ray_parallelism,
+        ray=ray,
+        cpu_capacity=cpu_capacity,
+    )
     batch_timing.set_attribute("ray_parallelism", ray_parallelism)
+    batch_timing.set_attribute("asset_parallelism", ray_parallelism)
     batch_timing.set_attribute("max_in_flight", max_in_flight)
+    batch_timing.set_attribute("in_flight_budget", max_in_flight)
+    batch_timing.set_attribute("ray_cpu_capacity", cpu_capacity)
     unit_timings = [TimingRecorder("raster_driver") for _ in payloads]
     for index, (timing, payload) in enumerate(zip(unit_timings, payloads, strict=True)):
         timing.set_attribute("ray_address", payload["ray_address"])
@@ -1418,6 +1506,7 @@ def run_entity_dataset_jobs(
     )
     pending: dict[Any, dict[str, Any]] = {}
     exhausted = False
+    peak_in_flight = 0
     wait_timeout = _entity_wait_timeout()
     try:
         while not exhausted or pending:
@@ -1443,6 +1532,7 @@ def run_entity_dataset_jobs(
                 with batch_timing.phase("ray.task_submit"):
                     reference = execute_fn.options(**options).remote(task_payload)
                 pending[reference] = meta
+                peak_in_flight = max(peak_in_flight, len(pending))
                 batch_timing.add_counter("ray_task_submit_count")
             _cancel_failed_group_pending(ray, pending, group_errors)
             if not pending:
@@ -1481,6 +1571,12 @@ def run_entity_dataset_jobs(
         _cancel_pending(ray, pending)
         raise
 
+    batch_timing.set_attribute("in_flight_peak", peak_in_flight)
+    for timing in unit_timings:
+        timing.set_attribute("max_in_flight", max_in_flight)
+        timing.set_attribute("in_flight_budget", max_in_flight)
+        timing.set_attribute("in_flight_peak", peak_in_flight)
+        timing.set_attribute("ray_cpu_capacity", cpu_capacity)
     batch_record = batch_timing.finish()
     ordered_rows: list[dict[str, dict[str, dict[str, Any]]]] = []
     merged_extra: list[dict[str, Any]] = []

@@ -396,7 +396,15 @@ class _FakeRemote:
 
 
 class _FakeSchedulerRay:
-    def __init__(self, *, ready_order: str = "reverse", fail_get: bool = False, empty_wait: bool = False) -> None:
+    def __init__(
+        self,
+        *,
+        ready_order: str = "reverse",
+        fail_get: bool = False,
+        empty_wait: bool = False,
+        nodes: list[dict] | None = None,
+        cluster_resources: dict | None = None,
+    ) -> None:
         self.ready_order = ready_order
         self.fail_get = fail_get
         self.empty_wait = empty_wait
@@ -406,12 +414,20 @@ class _FakeSchedulerRay:
         self.cancelled: list[_FakeObjectRef] = []
         self.wait_calls: list[tuple[list, int, object]] = []
         self.remote_handle = _FakeRemote(self)
+        self._nodes = nodes
+        self._cluster_resources = cluster_resources
 
     def remote(self, _function):
         return self.remote_handle
 
     def is_initialized(self) -> bool:
         return True
+
+    def nodes(self):
+        return self._nodes
+
+    def cluster_resources(self):
+        return self._cluster_resources
 
     def wait(self, refs, *, num_returns=1, timeout=None):
         refs = list(refs)
@@ -491,6 +507,181 @@ def _install_scheduler_ray(monkeypatch, ray_obj: _FakeSchedulerRay) -> None:
         return _scheduler_cells("b", 3, west_start=2.0)
 
     monkeypatch.setattr(entity_module, "_entity_cover_cells", fake_cover)
+
+
+def _multi_asset_payload(dataset_id: str, asset_count: int = 3) -> dict[str, object]:
+    assets = []
+    bands = []
+    for index in range(asset_count):
+        west = float(index) * 4.0
+        asset_id = f"asset-{dataset_id}-{index}"
+        assets.append({
+            "source_asset_id": asset_id,
+            "cog_uri": f"s3://cube/source/{asset_id}.tif",
+            "checksum": "a" * 64,
+            "bbox": [west, 20.0, west + 4.0, 21.0],
+            "time_start": "2026-01-01T00:00:00Z",
+        })
+        bands.append({"source_asset_id": asset_id, "band_code": "B01"})
+    return {
+        "dataset": {
+            "dataset_id": dataset_id,
+            "data_type": "optical",
+            "assets": assets,
+            "bands": bands,
+        },
+        "task_id": "task-1",
+        "output_version": "version-1",
+        "grid_type": "isea4h",
+        "requested_grid_level": 6,
+        "cover_mode": "intersect",
+        "max_cells_per_asset": 0,
+        "time_granularity": "day",
+        "max_observations": None,
+        "ray_address": "ray-address",
+    }
+
+
+def _install_multi_asset_cover(monkeypatch) -> None:
+    def fake_cover(*, asset_bbox, **_kwargs):
+        index = int(round(float(asset_bbox[0]) / 4.0))
+        return _scheduler_cells(f"m{index}", 8, west_start=float(asset_bbox[0]))
+
+    monkeypatch.setattr(entity_module, "_entity_cover_cells", fake_cover)
+
+
+def _cluster_nodes(cpu_per_node: float = 4.0, count: int = 3, **extra_resources: float) -> list[dict]:
+    resources = {"CPU": cpu_per_node, **extra_resources}
+    return [{"Alive": True, "Resources": dict(resources)} for _ in range(count)]
+
+
+@pytest.mark.parametrize("parallelism", [1, 3, 4])
+def test_entity_scheduler_uses_per_asset_granularity_and_cluster_budget(monkeypatch, parallelism) -> None:
+    monkeypatch.setenv("CUBE_ENTITY_RAY_PARALLELISM", str(parallelism))
+    monkeypatch.delenv("CUBE_ENTITY_MAX_IN_FLIGHT", raising=False)
+    monkeypatch.delenv("CUBE_ENTITY_NODE_RESOURCE", raising=False)
+    monkeypatch.delenv("RAY_ACTOR_NODE_RESOURCE", raising=False)
+    ray_obj = _FakeSchedulerRay(ready_order="forward", nodes=_cluster_nodes())
+    monkeypatch.setitem(sys.modules, "ray", ray_obj)
+    _install_multi_asset_cover(monkeypatch)
+    payload = _multi_asset_payload("multi", asset_count=3)
+
+    outcomes = run_entity_dataset_jobs([payload], None)
+
+    per_asset: dict[str, int] = {}
+    for _ref, value in ray_obj.submitted:
+        asset_id = value["dataset"]["assets"][0]["source_asset_id"]
+        per_asset[asset_id] = per_asset.get(asset_id, 0) + 1
+    assert sorted(per_asset.values()) == [parallelism, parallelism, parallelism]
+    assert len(ray_obj.submitted) == 3 * parallelism
+    expected_peak = min(3 * parallelism, 12)
+    assert ray_obj.max_active == expected_peak
+    result = outcomes[0]["result"]
+    assert result["ray_parallelism"] == parallelism
+    for timing in (result["timings"]["driver"], result["timings"]["batch_driver"]):
+        attributes = timing["attributes"]
+        assert attributes["ray_parallelism"] == parallelism
+        assert attributes["max_in_flight"] == 12
+        assert attributes["in_flight_budget"] == 12
+        assert attributes["in_flight_peak"] == expected_peak
+
+
+def test_entity_scheduler_single_asset_keeps_batch_budget(monkeypatch) -> None:
+    monkeypatch.setenv("CUBE_ENTITY_RAY_PARALLELISM", "4")
+    monkeypatch.delenv("CUBE_ENTITY_MAX_IN_FLIGHT", raising=False)
+    ray_obj = _FakeSchedulerRay(ready_order="forward", nodes=_cluster_nodes())
+    monkeypatch.setitem(sys.modules, "ray", ray_obj)
+    _install_multi_asset_cover(monkeypatch)
+
+    outcomes = run_entity_dataset_jobs([_multi_asset_payload("single", asset_count=1)], None)
+
+    assert len(ray_obj.submitted) == 4
+    assert ray_obj.max_active == 4
+    timing = outcomes[0]["result"]["timings"]["driver"]
+    assert timing["attributes"]["in_flight_budget"] == 12
+    assert timing["attributes"]["in_flight_peak"] == 4
+
+
+def test_entity_cpu_capacity_respects_node_resource_and_cluster_fallback(monkeypatch) -> None:
+    monkeypatch.setenv("CUBE_ENTITY_NODE_RESOURCE", "cube_partition_worker_large")
+    nodes = [
+        {"Alive": True, "Resources": {"CPU": 4.0, "cube_partition_worker_large": 1.0}},
+        {"Alive": True, "Resources": {"CPU": 4.0}},
+        {"Alive": True, "Resources": {"CPU": 4.0, "cube_partition_worker_large": 1.0}},
+    ]
+    ray_obj = _FakeSchedulerRay(nodes=nodes)
+    assert entity_module._ray_entity_cpu_capacity(ray_obj) == 8.0
+    assert entity_module._entity_max_in_flight(None, ray=ray_obj, parallelism=4) == 8
+
+    monkeypatch.setenv("CUBE_ENTITY_NODE_RESOURCE", "")
+    monkeypatch.setenv("RAY_ACTOR_NODE_RESOURCE", "cube_partition_worker_large")
+    assert entity_module._ray_entity_cpu_capacity(ray_obj) == 8.0
+
+    monkeypatch.delenv("RAY_ACTOR_NODE_RESOURCE", raising=False)
+    assert entity_module._ray_entity_cpu_capacity(ray_obj) == 12.0
+
+    cluster_only = _FakeSchedulerRay(nodes=[], cluster_resources={"CPU": 10.0})
+    assert entity_module._ray_entity_cpu_capacity(cluster_only) == 10.0
+    assert entity_module._entity_max_in_flight(None, ray=cluster_only, parallelism=4) == 10
+
+    no_capacity_ray = _FakeSchedulerRay()
+    assert entity_module._ray_entity_cpu_capacity(no_capacity_ray) is None
+    assert entity_module._entity_max_in_flight(None, ray=no_capacity_ray, parallelism=4) == 4
+
+
+def test_entity_scheduler_obeys_hard_cap_and_explicit_limits(monkeypatch) -> None:
+    monkeypatch.delenv("CUBE_ENTITY_MAX_IN_FLIGHT", raising=False)
+    huge = _FakeSchedulerRay(nodes=_cluster_nodes(cpu_per_node=1000.0, count=2))
+    assert entity_module._entity_max_in_flight(None, ray=huge, parallelism=4) == entity_module.DEFAULT_ENTITY_MAX_IN_FLIGHT_CAP
+    assert entity_module._entity_max_in_flight(None, ray=huge, parallelism=4) == 64
+    assert entity_module._entity_max_in_flight(2, ray=huge, parallelism=4) == 2
+
+    monkeypatch.setenv("CUBE_ENTITY_MAX_IN_FLIGHT", "5")
+    cluster = _FakeSchedulerRay(nodes=_cluster_nodes())
+    assert entity_module._entity_max_in_flight(None, ray=cluster, parallelism=4) == 5
+    assert entity_module._entity_max_in_flight(2, ray=cluster, parallelism=4) == 2
+
+
+@pytest.mark.parametrize(
+    ("worker_container_limit", "env_limit", "expected_budget"),
+    [(2, None, 2), (None, "5", 5), (2, "5", 2), (20, None, 12)],
+)
+def test_entity_scheduler_strict_global_in_flight_limits(
+    monkeypatch, worker_container_limit, env_limit, expected_budget
+) -> None:
+    monkeypatch.setenv("CUBE_ENTITY_RAY_PARALLELISM", "4")
+    monkeypatch.delenv("CUBE_ENTITY_MAX_IN_FLIGHT", raising=False)
+    if env_limit is not None:
+        monkeypatch.setenv("CUBE_ENTITY_MAX_IN_FLIGHT", env_limit)
+    ray_obj = _FakeSchedulerRay(ready_order="forward", nodes=_cluster_nodes())
+    monkeypatch.setitem(sys.modules, "ray", ray_obj)
+    _install_multi_asset_cover(monkeypatch)
+    payload = _multi_asset_payload("limited", asset_count=3)
+    if worker_container_limit is not None:
+        payload["worker_container_limit"] = worker_container_limit
+
+    outcomes = run_entity_dataset_jobs([payload], None)
+
+    assert len(ray_obj.submitted) == 12
+    assert ray_obj.max_active == expected_budget
+    attributes = outcomes[0]["result"]["timings"]["driver"]["attributes"]
+    assert attributes["in_flight_budget"] == expected_budget
+    assert attributes["in_flight_peak"] == expected_budget
+
+
+def test_entity_scheduler_cancels_all_tasks_at_cluster_budget(monkeypatch) -> None:
+    monkeypatch.setenv("CUBE_ENTITY_RAY_PARALLELISM", "4")
+    monkeypatch.delenv("CUBE_ENTITY_MAX_IN_FLIGHT", raising=False)
+    ray_obj = _FakeSchedulerRay(empty_wait=True, nodes=_cluster_nodes())
+    monkeypatch.setitem(sys.modules, "ray", ray_obj)
+    _install_multi_asset_cover(monkeypatch)
+    payload = _multi_asset_payload("cancel", asset_count=3)
+
+    with pytest.raises(PartitionCancelledError, match="Partition task cancelled"):
+        run_entity_dataset_jobs([payload], None, lambda: bool(ray_obj.wait_calls))
+
+    assert len(ray_obj.submitted) == 12
+    assert len(ray_obj.cancelled) == 12
 
 
 def test_entity_scheduler_checks_cancellation_before_planning(monkeypatch) -> None:
