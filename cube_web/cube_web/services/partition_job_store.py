@@ -790,6 +790,8 @@ class PostgresPartitionJobStore(PartitionJobStore):
         self.dsn = dsn
         self._schema_ensured = False
         self._schema_lock = Lock()
+        self._dispatch_schema_ensured = False
+        self._dispatch_schema_lock = Lock()
 
     def _schema_ready(self, connection) -> bool:
         from cube_web.services.partition_domain_schema import PARTITION_DOMAIN_SCHEMA_VERSION
@@ -957,6 +959,21 @@ class PostgresPartitionJobStore(PartitionJobStore):
                 apply_schema(conn)
                 conn.commit()
             self._schema_ensured = True
+
+    def ensure_dispatch_schema(self) -> None:
+        """Install the additive queue tables only for the durable dispatcher."""
+        if self._dispatch_schema_ensured:
+            return
+        self.ensure_schema()
+        with self._dispatch_schema_lock:
+            if self._dispatch_schema_ensured:
+                return
+            from cube_web.services.partition_dispatch_store import apply_schema
+
+            with self._connect() as conn, conn.cursor() as cursor:
+                apply_schema(cursor)
+                conn.commit()
+            self._dispatch_schema_ensured = True
 
     def list_batches(
         self,
@@ -1305,8 +1322,11 @@ class PostgresPartitionJobStore(PartitionJobStore):
         source_task_id: str | None = None,
         retry_strategy: str | None = None,
         failure_reason: str | None = None,
+        dispatch_admission_limit: int | None = None,
     ) -> dict[str, Any]:
         self.ensure_schema()
+        if dispatch_admission_limit is not None:
+            self.ensure_dispatch_schema()
         with self._connect() as conn:
             with conn.cursor() as cur:
                 batch_status = "retrying" if "retry" in operation else "queued"
@@ -1363,6 +1383,10 @@ class PostgresPartitionJobStore(PartitionJobStore):
                     ),
                 )
                 attempt = _dict_row(cur)
+                if dispatch_admission_limit is not None:
+                    from cube_web.services.partition_dispatch_store import enqueue
+
+                    enqueue(cur, task_id=task_id, max_outstanding=dispatch_admission_limit)
             conn.commit()
         return attempt
 

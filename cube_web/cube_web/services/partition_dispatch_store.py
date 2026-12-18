@@ -1,0 +1,199 @@
+"""Durable dispatch admission and leases for managed Ray partition attempts.
+
+A reservation represents a potentially live Ray Job. Expiring a dispatcher's
+lease does NOT release its reservation or permit a new submission identity.
+The dispatcher must reconcile the same submission ID before it frees a slot.
+"""
+from __future__ import annotations
+
+from dataclasses import dataclass
+from typing import TYPE_CHECKING, Any
+
+if TYPE_CHECKING:
+    from cube_web.services.partition_job_store import PostgresPartitionJobStore
+
+_TERMINAL_RAY_STATUSES = frozenset({"SUCCEEDED", "FAILED", "STOPPED"})
+
+
+class PartitionDispatchQueueFull(RuntimeError):
+    """The persisted admission budget is exhausted; a caller can retry."""
+
+
+@dataclass(frozen=True)
+class DispatchLease:
+    task_id: str
+    submission_id: str
+    generation: int
+    ray_job_confirmed: bool
+
+
+def apply_schema(cursor: Any) -> None:
+    # PartitionJobStore ensures the version row exists. Lock it only during the
+    # separate dispatcher migration, not while transacting normal queue items.
+    cursor.execute("SELECT singleton FROM partition_domain_schema_version WHERE singleton = TRUE FOR UPDATE")
+    cursor.execute(
+        """
+        CREATE TABLE IF NOT EXISTS partition_dispatch_control (
+          singleton BOOLEAN PRIMARY KEY CHECK (singleton),
+          revision BIGINT NOT NULL DEFAULT 0
+        )
+        """
+    )
+    cursor.execute(
+        """
+        INSERT INTO partition_dispatch_control (singleton)
+        SELECT TRUE WHERE NOT EXISTS (SELECT 1 FROM partition_dispatch_control)
+        """
+    )
+    cursor.execute(
+        """
+        CREATE TABLE IF NOT EXISTS partition_dispatch_queue (
+          task_id TEXT PRIMARY KEY REFERENCES partition_job_attempts(task_id) ON DELETE RESTRICT,
+          submission_id TEXT NOT NULL UNIQUE,
+          generation BIGINT NOT NULL DEFAULT 0,
+          created_at TIMESTAMPTZ NOT NULL DEFAULT now(),
+          next_check_at TIMESTAMPTZ NOT NULL DEFAULT now(),
+          lease_expires_at TIMESTAMPTZ,
+          reserved_at TIMESTAMPTZ,
+          ray_job_confirmed BOOLEAN NOT NULL DEFAULT FALSE,
+          released_at TIMESTAMPTZ,
+          terminal_reason TEXT
+        )
+        """
+    )
+    cursor.execute(
+        """
+        CREATE INDEX IF NOT EXISTS idx_partition_dispatch_available
+        ON partition_dispatch_queue (next_check_at, created_at, task_id)
+        WHERE released_at IS NULL
+        """
+    )
+
+
+def _lock_budget(cursor: Any) -> None:
+    # Change the row, not just lock it. Under REPEATABLE READ a transaction
+    # with a stale snapshot must fail with a serialization error instead of
+    # counting an outdated queue behind an unchanged lock row.
+    cursor.execute(
+        "UPDATE partition_dispatch_control SET revision = revision + 1 WHERE singleton = TRUE RETURNING singleton"
+    )
+    if cursor.fetchone() is None:
+        raise RuntimeError("partition dispatch budget is not initialized")
+
+
+def enqueue(cursor: Any, *, task_id: str, max_outstanding: int) -> None:
+    """Insert the dispatch intent using the *same transaction* as the attempt."""
+    if max_outstanding < 1:
+        raise ValueError("max_outstanding must be positive")
+    _lock_budget(cursor)
+    cursor.execute("SELECT count(*) FROM partition_dispatch_queue WHERE released_at IS NULL")
+    if cursor.fetchone()[0] >= max_outstanding:
+        raise PartitionDispatchQueueFull("Partition dispatch queue is full; retry later")
+    cursor.execute(
+        "INSERT INTO partition_dispatch_queue (task_id, submission_id) VALUES (%s, %s)",
+        (task_id, f"partition-{task_id.removeprefix('partition-')}"),
+    )
+
+
+class PartitionDispatchStore:
+    def __init__(self, attempt_store: PostgresPartitionJobStore) -> None:
+        self._attempt_store = attempt_store
+
+    def claim(self, *, max_active: int, lease_seconds: int) -> DispatchLease | None:
+        if max_active < 1 or lease_seconds < 1:
+            raise ValueError("max_active and lease_seconds must be positive")
+        self._attempt_store.ensure_dispatch_schema()
+        with self._attempt_store._connect() as conn, conn.cursor() as cur:
+            _lock_budget(cur)
+            cur.execute(
+                "SELECT count(*) FROM partition_dispatch_queue WHERE reserved_at IS NOT NULL AND released_at IS NULL"
+            )
+            has_capacity = cur.fetchone()[0] < max_active
+            cur.execute(
+                """
+                SELECT task_id FROM partition_dispatch_queue
+                WHERE released_at IS NULL AND next_check_at <= clock_timestamp()
+                  AND (lease_expires_at IS NULL OR lease_expires_at <= clock_timestamp())
+                  AND (reserved_at IS NOT NULL OR %s)
+                ORDER BY next_check_at, created_at, task_id
+                LIMIT 1 FOR UPDATE
+                """,
+                (has_capacity,),
+            )
+            row = cur.fetchone()
+            if row is None:
+                conn.commit()
+                return None
+            cur.execute(
+                """
+                UPDATE partition_dispatch_queue
+                SET reserved_at = COALESCE(reserved_at, clock_timestamp()),
+                    generation = generation + 1,
+                    lease_expires_at = clock_timestamp() + %s * interval '1 second'
+                WHERE task_id = %s
+                RETURNING task_id, submission_id, generation, ray_job_confirmed
+                """,
+                (lease_seconds, row[0]),
+            )
+            lease = DispatchLease(*cur.fetchone())
+            conn.commit()
+            return lease
+
+    def confirm(self, lease: DispatchLease) -> bool:
+        """Latch observed Ray acceptance; false means this lease can no longer write."""
+        return self._update_held(lease, "ray_job_confirmed = TRUE")
+
+    def defer(self, lease: DispatchLease, *, delay_seconds: int) -> bool:
+        """Release the lease, not its capacity reservation, for later reconciliation."""
+        if delay_seconds < 0:
+            raise ValueError("delay_seconds must not be negative")
+        return self._update_held(
+            lease,
+            "lease_expires_at = NULL, next_check_at = clock_timestamp() + %s * interval '1 second'",
+            (delay_seconds,),
+        )
+
+    def release_terminal(self, lease: DispatchLease, *, status: str) -> bool:
+        """Release budget only after observing a terminal state for this Ray Job."""
+        if status not in _TERMINAL_RAY_STATUSES:
+            raise ValueError("terminal Ray Job status is required to release a dispatch slot")
+        return self._update_held(
+            lease, "lease_expires_at = NULL, released_at = clock_timestamp(), terminal_reason = %s", (status,)
+        )
+
+    def prune_released(self, task_id: str) -> bool:
+        """Remove settled dispatch history before deleting the associated attempt.
+
+        The FK restricts deleting an attempt or batch while any dispatch row
+        exists; a still-live reservation cannot be implicitly released.
+        """
+        self._attempt_store.ensure_dispatch_schema()
+        with self._attempt_store._connect() as conn, conn.cursor() as cur:
+            cur.execute(
+                "DELETE FROM partition_dispatch_queue WHERE task_id = %s AND released_at IS NOT NULL",
+                (task_id,),
+            )
+            deleted = cur.rowcount == 1
+            conn.commit()
+            return deleted
+
+    def _update_held(self, lease: DispatchLease, assignment: str, params: tuple[Any, ...] = ()) -> bool:
+        self._attempt_store.ensure_dispatch_schema()
+        with self._attempt_store._connect() as conn, conn.cursor() as cur:
+            # Check wall time after acquiring the row lock, not at transaction
+            # start or when the UPDATE first visits a row locked by another writer.
+            cur.execute(
+                "SELECT task_id FROM partition_dispatch_queue WHERE task_id = %s FOR UPDATE",
+                (lease.task_id,),
+            )
+            cur.execute(
+                f"""
+                UPDATE partition_dispatch_queue SET {assignment}
+                WHERE task_id = %s AND submission_id = %s AND generation = %s
+                  AND released_at IS NULL AND lease_expires_at > clock_timestamp()
+                """,
+                (*params, lease.task_id, lease.submission_id, lease.generation),
+            )
+            updated = cur.rowcount == 1
+            conn.commit()
+            return updated

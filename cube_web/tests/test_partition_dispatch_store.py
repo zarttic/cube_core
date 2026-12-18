@@ -1,0 +1,240 @@
+"""Durability/race checks against an isolated PostgreSQL-compatible database."""
+from __future__ import annotations
+
+import os
+from collections.abc import Iterator
+from concurrent.futures import ThreadPoolExecutor
+from threading import Barrier
+from uuid import uuid4
+
+import pytest
+
+from cube_web.services.partition_dispatch_store import PartitionDispatchQueueFull, PartitionDispatchStore
+from cube_web.services.partition_job_store import PartitionBatchAlreadyActiveError, PostgresPartitionJobStore
+
+
+@pytest.fixture
+def attempts() -> Iterator[PostgresPartitionJobStore]:
+    dsn = os.environ.get("CUBE_TEST_DISPATCH_DATABASE_DSN")
+    if not dsn:
+        pytest.skip("CUBE_TEST_DISPATCH_DATABASE_DSN must point at an isolated test database")
+
+    import psycopg
+    from psycopg import sql
+    from psycopg.conninfo import make_conninfo
+
+    schema = f"test_dispatch_{uuid4().hex}"
+    with psycopg.connect(dsn, autocommit=True) as conn:
+        conn.execute(sql.SQL("CREATE SCHEMA {}").format(sql.Identifier(schema)))
+        try:
+            # Exclude public so a missing fixture object can't resolve to a live table.
+            scoped = make_conninfo(dsn, options=f"-c search_path={schema}")
+            store = PostgresPartitionJobStore(scoped)
+            store.ensure_schema()
+            yield store
+        finally:
+            conn.execute(sql.SQL("DROP SCHEMA {} CASCADE").format(sql.Identifier(schema)))
+
+
+def _batch(store: PostgresPartitionJobStore, n: int) -> None:
+    store.ensure_runtime_batch(batch_id=f"batch-{n}", batch_name=f"batch-{n}", data_type="optical", payload={})
+
+
+def _enqueue(store: PostgresPartitionJobStore, n: int, *, limit: int = 10) -> None:
+    store.create_attempt(
+        batch_id=f"batch-{n}", task_id=f"partition-test-{n}", operation="test_run",
+        payload={}, dispatch_admission_limit=limit,
+    )
+
+
+def test_queue_and_attempt_commit_together_and_loser_can_retry(attempts: PostgresPartitionJobStore) -> None:
+    _batch(attempts, 1)
+    _batch(attempts, 2)
+    start = Barrier(2)
+
+    def admit(n: int) -> tuple[int, bool]:
+        other = PostgresPartitionJobStore(attempts.dsn)
+        start.wait(timeout=10)
+        try:
+            _enqueue(other, n, limit=1)
+        except PartitionDispatchQueueFull:
+            return n, False
+        return n, True
+
+    with ThreadPoolExecutor(max_workers=2) as threads:
+        outcomes = dict(threads.map(admit, [1, 2]))
+
+    assert sorted(outcomes.values()) == [False, True]
+    winner = next(n for n, ok in outcomes.items() if ok)
+    loser = next(n for n, ok in outcomes.items() if not ok)
+    assert attempts.get_attempt(f"partition-test-{winner}")["status"] == "queued"
+    assert attempts.get_attempt(f"partition-test-{loser}") is None
+    assert attempts.get_batch(f"batch-{loser}")["attempt_count"] == 0
+    assert attempts.get_batch(f"batch-{loser}")["status"] == "pending"
+
+    # A fresh store can dispatch the persisted winner. Retrying the same
+    # active target through the legacy path cannot allocate another attempt.
+    restarted = PostgresPartitionJobStore(attempts.dsn)
+    dispatch = PartitionDispatchStore(restarted)
+    with pytest.raises(PartitionBatchAlreadyActiveError):
+        restarted.create_attempt(
+            batch_id=f"batch-{winner}", task_id="duplicate", operation="test_run",
+            payload={}, dispatch_admission_limit=1,
+        )
+    lease = dispatch.claim(max_active=1, lease_seconds=60)
+    assert lease and lease.task_id == f"partition-test-{winner}"
+    assert dispatch.release_terminal(lease, status="SUCCEEDED")
+    _enqueue(restarted, loser, limit=1)
+    assert dispatch.claim(max_active=1, lease_seconds=60).task_id == f"partition-test-{loser}"
+
+
+def test_parallel_dispatchers_share_budget_and_expired_lease_is_fenced(attempts: PostgresPartitionJobStore) -> None:
+    for n in (1, 2):
+        _batch(attempts, n)
+        _enqueue(attempts, n)
+    starter = Barrier(2)
+
+    def claim(_: int):
+        dispatch = PartitionDispatchStore(PostgresPartitionJobStore(attempts.dsn))
+        starter.wait(timeout=10)
+        return dispatch.claim(max_active=1, lease_seconds=60)
+
+    with ThreadPoolExecutor(max_workers=2) as threads:
+        leases = list(threads.map(claim, [1, 2]))
+    lease, = [item for item in leases if item is not None]
+    restarted = PartitionDispatchStore(PostgresPartitionJobStore(attempts.dsn))
+    assert restarted.confirm(lease)
+    assert restarted.claim(max_active=1, lease_seconds=60) is None
+    with attempts._connect() as conn, conn.cursor() as cursor:
+        cursor.execute(
+            "UPDATE partition_dispatch_queue SET lease_expires_at = now() - interval '1 second' WHERE task_id = %s",
+            (lease.task_id,),
+        )
+        conn.commit()
+
+    recovered = restarted.claim(max_active=1, lease_seconds=60)
+    assert recovered and recovered.task_id == lease.task_id
+    assert recovered.submission_id == lease.submission_id
+    assert recovered.generation == lease.generation + 1
+    assert recovered.ray_job_confirmed
+    assert not restarted.confirm(lease)
+    assert not restarted.release_terminal(lease, status="FAILED")
+    assert restarted.claim(max_active=1, lease_seconds=60) is None
+    with pytest.raises(ValueError, match="terminal"):
+        restarted.release_terminal(recovered, status="RUNNING")
+    assert restarted.release_terminal(recovered, status="STOPPED")
+    assert restarted.claim(max_active=1, lease_seconds=60).task_id != lease.task_id
+
+
+def test_unknown_remote_status_keeps_slot_and_ordinary_attempt_is_not_dispatched(attempts: PostgresPartitionJobStore) -> None:
+    _batch(attempts, 1)
+    attempts.create_attempt(batch_id="batch-1", task_id="ordinary", operation="test_run", payload={})
+    dispatch = PartitionDispatchStore(attempts)
+    assert dispatch.claim(max_active=1, lease_seconds=60) is None
+    for n in (2, 3):
+        _batch(attempts, n)
+        _enqueue(attempts, n)
+    first = dispatch.claim(max_active=1, lease_seconds=60)
+    assert first
+    assert dispatch.defer(first, delay_seconds=0)
+    assert not dispatch.confirm(first)
+    again = dispatch.claim(max_active=1, lease_seconds=60)
+    assert again and again.submission_id == first.submission_id
+    assert not again.ray_job_confirmed
+    assert dispatch.defer(again, delay_seconds=3600)
+    assert dispatch.claim(max_active=1, lease_seconds=60) is None
+    assert attempts.get_attempt(again.task_id)["status"] == "queued"
+
+
+def test_attempt_and_batch_deletion_cannot_drop_live_dispatch_reservation(attempts: PostgresPartitionJobStore) -> None:
+    from psycopg.errors import ForeignKeyViolation
+
+    for n in (1, 2):
+        _batch(attempts, n)
+        _enqueue(attempts, n)
+    dispatch = PartitionDispatchStore(attempts)
+    live = dispatch.claim(max_active=1, lease_seconds=60)
+    assert live and live.task_id == "partition-test-1"
+
+    for table, column, value in (
+        ("partition_job_attempts", "task_id", live.task_id),
+        ("partition_batches", "batch_id", "batch-1"),
+    ):
+        with pytest.raises(ForeignKeyViolation), attempts._connect() as conn, conn.cursor() as cursor:
+            cursor.execute(f"DELETE FROM {table} WHERE {column} = %s", (value,))
+    assert not dispatch.prune_released(live.task_id)
+    assert dispatch.claim(max_active=1, lease_seconds=60) is None
+
+    assert dispatch.release_terminal(live, status="STOPPED")
+    assert dispatch.prune_released(live.task_id)
+    with attempts._connect() as conn, conn.cursor() as cursor:
+        cursor.execute("DELETE FROM partition_batches WHERE batch_id = %s", ("batch-1",))
+        conn.commit()
+    assert attempts.get_attempt(live.task_id) is None
+    assert dispatch.claim(max_active=1, lease_seconds=60).task_id == "partition-test-2"
+
+
+def test_lease_starts_after_budget_lock_and_fences_write_after_row_lock(attempts: PostgresPartitionJobStore) -> None:
+    from threading import Event
+    from time import sleep
+
+    _batch(attempts, 1)
+    _enqueue(attempts, 1)
+    dispatch = PartitionDispatchStore(attempts)
+    started = Event()
+
+    def claim():
+        started.set()
+        return dispatch.claim(max_active=1, lease_seconds=1)
+
+    def confirm(lease):
+        started.set()
+        return dispatch.confirm(lease)
+
+    with ThreadPoolExecutor(max_workers=1) as executor:
+        with attempts._connect() as conn, conn.cursor() as cursor:
+            cursor.execute("SELECT singleton FROM partition_dispatch_control FOR UPDATE")
+            future = executor.submit(claim)
+            assert started.wait(10)
+            sleep(1.15)
+            assert not future.done()
+            conn.commit()
+        lease = future.result(timeout=10)
+        assert lease
+        assert dispatch.confirm(lease)
+
+        started.clear()
+        with attempts._connect() as conn, conn.cursor() as cursor:
+            cursor.execute("SELECT task_id FROM partition_dispatch_queue FOR UPDATE")
+            future = executor.submit(confirm, lease)
+            assert started.wait(10)
+            sleep(1.15)
+            assert not future.done()
+            conn.commit()
+        assert not future.result(timeout=10)
+
+
+def test_admission_is_fail_safe_under_repeatable_read(attempts: PostgresPartitionJobStore) -> None:
+    from psycopg.errors import SerializationFailure
+
+    from cube_web.services.partition_dispatch_store import enqueue
+
+    for n in (1, 2):
+        _batch(attempts, n)
+    # Simulate a stale database snapshot and a conflicting admission committed
+    # by a different process. The underlying business attempt is also rolled back.
+    attempts.ensure_dispatch_schema()
+    with pytest.raises(SerializationFailure), attempts._connect() as conn, conn.cursor() as cursor:
+        cursor.execute("SET TRANSACTION ISOLATION LEVEL REPEATABLE READ")
+        cursor.execute("SELECT count(*) FROM partition_dispatch_queue")
+        assert cursor.fetchone() == (0,)
+        cursor.execute(
+            """INSERT INTO partition_job_attempts
+               (task_id,batch_id,operation,status,attempt_no,payload)
+               VALUES ('stale-attempt','batch-2','test_run','queued',1,'{}')"""
+        )
+        _enqueue(PostgresPartitionJobStore(attempts.dsn), 1, limit=1)
+        enqueue(cursor, task_id="stale-attempt", max_outstanding=1)
+    assert attempts.get_attempt("stale-attempt") is None
+    with pytest.raises(PartitionDispatchQueueFull):
+        _enqueue(attempts, 2, limit=1)
