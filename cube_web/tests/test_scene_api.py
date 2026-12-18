@@ -1275,7 +1275,7 @@ def test_partition_method_timings_entity_uses_worker_window_for_overlapping_mult
                         "in_flight_peak": 2,
                         "in_flight_budget": 3,
                     },
-                    "counters": {"ray_task_completed_count": 5},
+                    "counters": {"ray_task_completed_count": 2},
                 },
                 "workers": [
                     {
@@ -1308,13 +1308,15 @@ def test_partition_method_timings_entity_uses_worker_window_for_overlapping_mult
     assert entity["start_condition"] == "first_raster_worker_started"
     assert entity["end_condition"] == "last_raster_worker_finished"
     assert entity["driver_elapsed_sec"] == 8.0
-    assert entity["started_at"] == "2026-08-25T09:00:00Z"
-    assert entity["finished_at"] == "2026-08-25T09:00:20Z"
+    assert entity["started_at"] == entity["worker_started_at"]
+    assert entity["finished_at"] == entity["worker_finished_at"]
     assert entity["worker_started_at"] == "2026-08-25T10:00:00Z"
     assert entity["worker_finished_at"] == "2026-08-25T10:00:05Z"
     assert entity["worker_elapsed_sec"] == 5.0
     assert entity["worker_count"] == 2
-    assert entity["task_count"] == 5
+    assert entity["task_count"] == 2
+    attempt["runner_result"]["timings"]["driver"]["counters"]["ray_task_completed_count"] = 5
+    assert _partition_method_timings([attempt])["entity"]["elapsed_sec"] is None
     assert entity["in_flight_peak"] == 2
     assert entity["in_flight_budget"] == 3
     assert timing["logical"] is None
@@ -1373,7 +1375,7 @@ def test_partition_method_timings_entity_worker_window_keeps_gap_and_ignores_inv
     entity = timing["entity"]
     assert entity is not None
     assert entity["batch_scope"] == "single_scene"
-    assert entity["elapsed_sec"] == 7.0
+    assert entity["elapsed_sec"] is None
     assert entity["driver_elapsed_sec"] == 9.0
     assert entity["worker_started_at"] == "2026-08-25T10:00:00Z"
     assert entity["worker_finished_at"] == "2026-08-25T10:00:07Z"

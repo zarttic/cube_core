@@ -1196,7 +1196,7 @@ def test_entity_worker_single_and_multi_band_reuse_time_and_real_st_level(
         ("cell-00", 5), ("cell-01", 7),
     ]
     for _address, timestamp, granularity in sdk.st_calls:
-        assert timestamp is expected_timestamp
+        assert timestamp is parsed_values[0]
         assert timestamp.tzinfo is UTC
         assert granularity == "day"
     assert sorted(encoded_bands) == [

@@ -3001,7 +3001,8 @@ def _method_timing_entry(
         else None
     )
     if method == "entity":
-        primary_elapsed = worker_elapsed if batch_scope == "single_scene" else None
+        complete_window = len(worker_started) == len(workers)
+        primary_elapsed = worker_elapsed if batch_scope == "single_scene" and complete_window else None
         basis = "raster_worker_window"
         start_condition = "first_raster_worker_started"
         end_condition = "last_raster_worker_finished"
@@ -3021,6 +3022,8 @@ def _method_timing_entry(
         task_count = sum(int(count) for count in driver_task_counts)
     else:
         task_count = len(workers)
+    if task_count != len(workers):
+        primary_elapsed = None
 
     peaks = [
         value for value in (
@@ -3040,8 +3043,8 @@ def _method_timing_entry(
         "partition_method": method,
         "batch_scope": batch_scope,
         "scene_count": scene_count,
-        "started_at": _format_timing_datetime(min(driver_started)) if driver_started else None,
-        "finished_at": _format_timing_datetime(max(driver_finished)) if driver_finished else None,
+        "started_at": _format_timing_datetime(worker_window_start) if primary_elapsed is not None else None,
+        "finished_at": _format_timing_datetime(worker_window_finish) if primary_elapsed is not None else None,
         "driver_started_at": _format_timing_datetime(min(driver_started)) if driver_started else None,
         "driver_finished_at": _format_timing_datetime(max(driver_finished)) if driver_finished else None,
         "elapsed_sec": primary_elapsed,

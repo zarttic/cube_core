@@ -257,9 +257,9 @@ class _RetryingLogicalChunkRay(_FakeRay):
 
     def get(self, ref):
         value = ref.value
-        self.get_calls.append(value["name"])
-        if value["name"] in self.fail_names and value["name"] not in self.failed:
-            self.failed.add(value["name"])
+        self.get_calls.append(value["chunk_id"])
+        if value["chunk_id"] in self.fail_names and value["chunk_id"] not in self.failed:
+            self.failed.add(value["chunk_id"])
             raise RuntimeError("transient logical receipt failure")
         return value
 
