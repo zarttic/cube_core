@@ -1416,25 +1416,8 @@ def run_entity_dataset_jobs(
     # in-flight budget: p4 over three assets plans 4 tasks per asset while the
     # driver may run up to the cluster's matching CPU capacity concurrently.
     ray_parallelism = _entity_ray_parallelism()
-    cpu_capacity = _ray_entity_cpu_capacity(ray)
-    max_in_flight = _entity_max_in_flight(
-        worker_container_limit,
-        parallelism=ray_parallelism,
-        ray=ray,
-        cpu_capacity=cpu_capacity,
-    )
     batch_timing.set_attribute("ray_parallelism", ray_parallelism)
     batch_timing.set_attribute("asset_parallelism", ray_parallelism)
-    batch_timing.set_attribute("max_in_flight", max_in_flight)
-    batch_timing.set_attribute("in_flight_budget", max_in_flight)
-    batch_timing.set_attribute("ray_cpu_capacity", cpu_capacity)
-    unit_timings = [TimingRecorder("raster_driver") for _ in payloads]
-    for index, (timing, payload) in enumerate(zip(unit_timings, payloads, strict=True)):
-        timing.set_attribute("ray_address", payload["ray_address"])
-        timing.set_attribute("grid_type", payload.get("grid_type"))
-        timing.set_attribute("ray_parallelism", ray_parallelism)
-        timing.set_attribute("batch_unit_index", index)
-        timing.set_attribute("batch_unit_count", len(payloads))
 
     with _RAY_INIT_LOCK:
         if not ray.is_initialized():
@@ -1448,6 +1431,27 @@ def run_entity_dataset_jobs(
                 )
         else:
             batch_timing.add_counter("ray_init_reused")
+
+    # Ray capacity is only queryable once ray.init() has attached this driver to
+    # the cluster; querying before init leaves the budget on the parallelism
+    # fallback and can serialize otherwise independent tasks.
+    cpu_capacity = _ray_entity_cpu_capacity(ray)
+    max_in_flight = _entity_max_in_flight(
+        worker_container_limit,
+        parallelism=ray_parallelism,
+        ray=ray,
+        cpu_capacity=cpu_capacity,
+    )
+    batch_timing.set_attribute("max_in_flight", max_in_flight)
+    batch_timing.set_attribute("in_flight_budget", max_in_flight)
+    batch_timing.set_attribute("ray_cpu_capacity", cpu_capacity)
+    unit_timings = [TimingRecorder("raster_driver") for _ in payloads]
+    for index, (timing, payload) in enumerate(zip(unit_timings, payloads, strict=True)):
+        timing.set_attribute("ray_address", payload["ray_address"])
+        timing.set_attribute("grid_type", payload.get("grid_type"))
+        timing.set_attribute("ray_parallelism", ray_parallelism)
+        timing.set_attribute("batch_unit_index", index)
+        timing.set_attribute("batch_unit_count", len(payloads))
 
     execute_fn = ray.remote(_execute_raster_dataset)
     options = _entity_task_options(payloads[0].get("worker_container_limit"))
