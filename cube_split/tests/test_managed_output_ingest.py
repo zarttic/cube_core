@@ -491,3 +491,47 @@ def test_remote_raster_rejects_secret_fragment_and_preserves_normal_window(monke
     with pytest.raises(ValueError, match="not eligible"):
         remote.prepare_raster_on_ray(object(), snapshot, **arguments)
     assert calls == [1]
+
+
+def test_prepared_raster_needs_domain_guard_and_commit_remains_local(monkeypatch):
+    class Conn:
+        def __init__(self):
+            self.events = []
+
+        def commit(self):
+            self.events.append("commit")
+
+        def rollback(self):
+            self.events.append("rollback")
+
+    conn = Conn()
+    snapshot = _entity_snapshot()
+    monkeypatch.setattr(managed, "_load_snapshot", lambda *_a, **_kw: snapshot)
+    monkeypatch.setattr(managed, "_verify_minio_objects", lambda _data: conn.events.append("objects"))
+    monkeypatch.setattr(managed, "ensure_tables_postgres", lambda _conn: conn.events.append("schema"))
+    monkeypatch.setattr(managed, "_upsert_job_status_postgres",
+                        lambda _conn, _job, state, *_a, **_kw: conn.events.append(state))
+    monkeypatch.setattr(managed, "upsert_raw_assets_postgres", lambda _conn, _rows: conn.events.append("raw"))
+    monkeypatch.setattr(managed, "upsert_cube_facts_postgres", lambda _conn, _rows: conn.events.append("cube"))
+    monkeypatch.setattr(managed, "_ensure_entity_tables_postgres", lambda _conn: None)
+    monkeypatch.setattr(managed, "_upsert_entity_tiles_postgres", lambda _conn, *_a: conn.events.append("entity"))
+    monkeypatch.setattr(managed, "_verify_targets", lambda *_a: conn.events.append("verified"))
+
+    def prepare(data, **context):
+        assert conn.events == ["objects"]
+        assert context["output_dataset_id"] == "partition-output-a"
+        conn.events.append("prepared")
+        return managed.prepare_managed_raster_rows(data, context["output_version"], context["job_id"], entity=True)
+
+    arguments = dict(dataset_id="dataset-a", output_dataset_id="partition-output-a", output_version="version-a",
+                     ingest_job_id="job-a", scene_ids=("scene-a",), raster_preparer=prepare)
+    with pytest.raises(ValueError, match="commit guards"):
+        managed.ingest_managed_output(conn, **arguments)
+    assert not conn.events
+    result = managed.ingest_managed_output(
+        conn, **arguments, before_commit=lambda _conn: conn.events.append("guard"),
+        verify_prepared_output=lambda _conn, _snapshot: conn.events.append("quality-version"),
+    )
+    assert result.row_counts["rs_entity_tile_asset"] == 1
+    assert conn.events == ["objects", "prepared", "schema", "running", "schema", "raw", "cube",
+                           "entity", "verified", "quality-version", "guard", "succeeded", "commit"]

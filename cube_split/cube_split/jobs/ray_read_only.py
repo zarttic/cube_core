@@ -8,6 +8,10 @@ from time import monotonic
 from typing import Any
 
 
+class ReadOnlyTransferNotEligible(ValueError):
+    """A snapshot was rejected before sending any Worker request."""
+
+
 class RayWorkAbandoned(RuntimeError):
     """The authoritative coordinator asked this read-only work to stop."""
 

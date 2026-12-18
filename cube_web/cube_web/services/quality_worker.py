@@ -2,13 +2,17 @@ from __future__ import annotations
 
 import logging
 import re
+from collections.abc import Callable, Iterable
 from concurrent.futures import ThreadPoolExecutor
+from dataclasses import dataclass
 from datetime import UTC, datetime, timedelta
 from threading import Event, Thread
+from time import monotonic
 from typing import Any
 from uuid import NAMESPACE_URL, UUID, uuid4, uuid5
 
 from cube_split import runtime_config
+from cube_split.jobs.ray_read_only import ReadOnlyTransferNotEligible
 from cube_split.logging_config import logging_context
 from psycopg.rows import dict_row
 
@@ -244,7 +248,91 @@ def _finalize_failed_quality_run(
         raise
 
 
-def execute_quality_run(lease: QualityLease) -> None:
+@dataclass(frozen=True)
+class QualityReadabilityRequest:
+    quality_run_id: UUID
+    dataset_id: str
+    output_version: str
+    rule_version: str
+    data_type: str
+    rows: tuple[dict[str, Any], ...]
+
+
+ReadabilityExecutor = Callable[[QualityReadabilityRequest, Callable[[], bool]], Iterable[QualityFinding]]
+
+
+@dataclass(frozen=True)
+class PrefetchedReadability:
+    request: QualityReadabilityRequest
+    started_at: datetime
+    findings: tuple[QualityFinding, ...]
+
+
+def _readability_rows(cur, *, dataset_id: str, output_version: str, lock: bool = False) -> tuple[dict[str, Any], ...]:
+    suffix = " FOR SHARE OF a" if lock else ""
+    cur.execute(
+        """
+        SELECT a.dataset_id, %s::text AS output_version, a.source_asset_id, a.cog_uri,
+               a.source_uri, a.source_format, a.checksum
+        FROM partition_dataset_assets a
+        WHERE a.dataset_id = %s AND EXISTS (
+          SELECT 1 FROM partition_indexes i WHERE i.dataset_id=a.dataset_id
+            AND i.output_version=%s AND i.source_asset_id=a.source_asset_id
+        ) ORDER BY a.source_asset_id
+        """ + suffix,
+        (output_version, dataset_id, output_version),
+    )
+    return tuple(dict(item) for item in cur.fetchall())
+
+
+def _prefetch_readability(
+    store: Any, lease: QualityLease, run: Any, execute: ReadabilityExecutor,
+) -> PrefetchedReadability | None:
+    """Release the database transaction while the reserved Worker computes."""
+    snapshot = next((rule for rule in run.rule_snapshot if rule.code == "asset_readability"), None)
+    if snapshot is None:
+        return None
+    rule = default_rule_registry().get(snapshot.code)
+    if rule is None or rule.implementation_version != snapshot.implementation_version:
+        raise RuntimeError("quality readability rule implementation unavailable")
+    with store.transaction() as tx:
+        if not heartbeat_quality_run(tx, lease=lease, now=datetime.now(UTC)):
+            raise StaleQualityLease("quality worker no longer owns the lease")
+        with tx.cursor(row_factory=dict_row) as cur:
+            cur.execute("SELECT data_type FROM partition_datasets WHERE dataset_id = %s", (run.dataset_id,))
+            dataset = cur.fetchone()
+            if dataset is None:
+                raise RuntimeError("quality dataset disappeared before Worker dispatch")
+            rows = _readability_rows(cur, dataset_id=run.dataset_id, output_version=run.output_version)
+    next_heartbeat = monotonic() + 2.0
+
+    def pulse() -> bool:
+        nonlocal next_heartbeat
+        if monotonic() < next_heartbeat:
+            return True
+        with store.transaction() as tx:
+            alive = heartbeat_quality_run(tx, lease=lease, now=datetime.now(UTC))
+        if alive:
+            next_heartbeat = monotonic() + 2.0
+        return alive
+
+    request = QualityReadabilityRequest(
+        lease.quality_run_id, run.dataset_id, run.output_version, snapshot.implementation_version,
+        dataset["data_type"], rows,
+    )
+    started = datetime.now(UTC)
+    try:
+        findings = tuple(execute(request, pulse))
+    except ReadOnlyTransferNotEligible:
+        # Only a local preflight rejection (no Ray refs launched) can fall back.
+        return None
+    sources = {item.get("source_asset_id") for item in rows}
+    if any(not isinstance(item, QualityFinding) or item.source_asset_id not in sources for item in findings):
+        raise RuntimeError("quality readability executor returned findings outside its snapshot")
+    return PrefetchedReadability(request, started, findings)
+
+
+def execute_quality_run(lease: QualityLease, *, readability_executor: ReadabilityExecutor | None = None) -> None:
     store = require_open_gauss_domain_store()
     results: list[QualityResult] = []
 
@@ -260,15 +348,29 @@ def execute_quality_run(lease: QualityLease) -> None:
         return
 
     try:
+        prefetched = _prefetch_readability(store, lease, run, readability_executor) if readability_executor else None
         with store.transaction() as tx:
+            if prefetched is not None and not heartbeat_quality_run(tx, lease=lease, now=datetime.now(UTC)):
+                raise StaleQualityLease("quality lease changed before writing Worker findings")
             # The lease marker lives on the transaction, so it must be
             # re-established here: this transaction is separate from the one
             # that ran start_quality_run and may be handed a different pooled
             # connection. Without it every rule write fails the lease fence.
             set_quality_lease_on_transaction(tx, lease)
             with tx.cursor(row_factory=dict_row) as cur:
-                cur.execute("SELECT data_type, product_type FROM partition_datasets WHERE dataset_id = %s", (run.dataset_id,))
+                cur.execute(
+                    "SELECT data_type, product_type FROM partition_datasets WHERE dataset_id = %s"
+                    + (" FOR UPDATE" if prefetched is not None else ""),
+                    (run.dataset_id,),
+                )
                 dataset = cur.fetchone()
+                if prefetched is not None:
+                    current_rows = _readability_rows(
+                        cur, dataset_id=run.dataset_id, output_version=run.output_version, lock=True,
+                    )
+                    if (dataset is None or dataset["data_type"] != prefetched.request.data_type
+                            or current_rows != prefetched.request.rows):
+                        raise RuntimeError("quality asset snapshot changed while Worker computation was in flight")
             if dataset is None:
                 raise RuntimeError(f"quality dataset disappeared: {run.dataset_id}")
             registry = default_rule_registry()
@@ -279,18 +381,21 @@ def execute_quality_run(lease: QualityLease) -> None:
                     raise RuntimeError(f"quality rule implementation unavailable: {snapshot.code}")
                 started = datetime.now(UTC)
                 try:
-                    findings = tuple(
-                        rule.evaluate(
-                            RuleContext(
-                                run.dataset_id,
-                                run.output_version,
-                                dataset["data_type"],
-                                dataset.get("product_type"),
-                                tx,
-                                object_reader,
+                    if prefetched is not None and snapshot.code == "asset_readability":
+                        started, findings = prefetched.started_at, prefetched.findings
+                    else:
+                        findings = tuple(
+                            rule.evaluate(
+                                RuleContext(
+                                    run.dataset_id,
+                                    run.output_version,
+                                    dataset["data_type"],
+                                    dataset.get("product_type"),
+                                    tx,
+                                    object_reader,
+                                )
                             )
                         )
-                    )
                     _write_findings(tx, lease=lease, rule_code=snapshot.code, findings=findings)
                     errors = len(findings) if snapshot.mandatory else 0
                     warnings = len(findings) if not snapshot.mandatory else 0
@@ -347,12 +452,13 @@ def execute_quality_run(lease: QualityLease) -> None:
                 execution_error=None,
                 completed_at=datetime.now(UTC),
             )
-            with tx.cursor() as cur:
-                cur.execute(
-                    "UPDATE partition_data_unit_grid_status SET quality_status=%s,error_message=%s,updated_at=now() "
-                    "WHERE dataset_id=%s AND output_version=%s AND partition_status='completed'",
-                    (terminal_status, None if terminal_status in {"pass", "warn"} else "quality validation failed", run.dataset_id, run.output_version),
-                )
+            if is_current:
+                with tx.cursor() as cur:
+                    cur.execute(
+                        "UPDATE partition_data_unit_grid_status SET quality_status=%s,error_message=%s,updated_at=now() "
+                        "WHERE dataset_id=%s AND output_version=%s AND partition_status='completed'",
+                        (terminal_status, None if terminal_status in {"pass", "warn"} else "quality validation failed", run.dataset_id, run.output_version),
+                    )
             if is_current and auto_ingest_after_quality_enabled():
                 create_ingest_runs_after_quality(
                     tx,

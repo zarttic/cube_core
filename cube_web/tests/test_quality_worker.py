@@ -2,6 +2,8 @@ from threading import Event, Lock, Thread
 from types import SimpleNamespace
 from uuid import uuid4
 
+import pytest
+
 from cube_web.services.config_store import default_config
 from cube_web.services.quality_repository import QualityLease, StaleQualityLease, quality_lease_from_transaction
 from cube_web.services.quality_rules import QualityFinding
@@ -148,6 +150,8 @@ def test_current_quality_completion_does_not_enqueue_ingest_by_default(monkeypat
 
 def test_stale_quality_completion_does_not_enqueue_auto_ingest(monkeypatch) -> None:
     tx = _QualityTransaction()
+    statements = []
+    monkeypatch.setattr(tx, "execute", lambda sql, _params=None: statements.append(sql))
     lease = QualityLease(uuid4(), "quality-worker", 1)
     snapshot = SimpleNamespace(code="rule", implementation_version="v1", mandatory=True)
     run = SimpleNamespace(dataset_id="dataset-a", output_version="output-v1", rule_snapshot=(snapshot,))
@@ -169,6 +173,7 @@ def test_stale_quality_completion_does_not_enqueue_auto_ingest(monkeypatch) -> N
     )
 
     execute_quality_run(lease)
+    assert not any("UPDATE partition_data_unit_grid_status" in sql for sql in statements)
 
 
 def test_execution_transaction_reestablishes_the_quality_lease(monkeypatch) -> None:
@@ -288,3 +293,79 @@ def test_claimed_run_logs_with_quality_run_context(monkeypatch, caplog) -> None:
     record = next(record for record in caplog.records if record.getMessage() == "quality.run_started")
     assert record.cube_context["quality_run_id"] == str(lease.quality_run_id)
     assert record.cube_context["worker_id"] == "quality-worker"
+
+
+def test_readability_uses_remote_result_outside_transaction_and_checks_lease_at_write(monkeypatch):
+    from cube_web.services import quality_worker as worker
+
+    active = [0]
+
+    class Tracked(_QualityTransaction):
+        def __enter__(self):
+            active[0] += 1
+            return self
+
+        def __exit__(self, *_args):
+            active[0] -= 1
+
+        def fetchall(self):
+            return [{"dataset_id": "dataset", "output_version": "v1", "source_asset_id": "asset-1",
+                     "checksum": getattr(self, "checksum", "before")}]
+
+    tx = Tracked()
+    lease = QualityLease(uuid4(), "owner", 1)
+    snapshot = SimpleNamespace(code="asset_readability", implementation_version="1.0.0", mandatory=True)
+    run = SimpleNamespace(dataset_id="dataset", output_version="v1", rule_snapshot=(snapshot,))
+    findings = (worker.QualityFinding("unreadable", "unreadable", source_asset_id="asset-1"),)
+    calls = []
+
+    def executor(request, pulse):
+        assert active[0] == 0
+        assert pulse()
+        assert request.output_version == "v1" and request.rows[0]["source_asset_id"] == "asset-1"
+        calls.append("computed")
+        return findings
+
+    def heartbeat(*_args, **_kwargs):
+        assert active[0] > 0
+        calls.append("lease")
+        return True
+
+    def persist(*_args, **kwargs):
+        assert active[0] > 0
+        assert kwargs["findings"] == findings
+        calls.append("persisted")
+
+    rule = SimpleNamespace(implementation_version="1.0.0", evaluate=lambda _ctx: pytest.fail("must use prefetched findings"))
+    monkeypatch.setattr(worker, "require_open_gauss_domain_store", lambda: _QualityStore(tx))
+    monkeypatch.setattr(worker, "start_quality_run", lambda *_a, **_kw: run)
+    monkeypatch.setattr(worker, "default_rule_registry", lambda: SimpleNamespace(get=lambda _code: rule))
+    monkeypatch.setattr(worker, "heartbeat_quality_run", heartbeat)
+    monkeypatch.setattr(worker, "quality_object_reader", object)
+    monkeypatch.setattr(worker, "_write_findings", persist)
+    monkeypatch.setattr(worker, "finish_quality_result", lambda _tx, *, result: result)
+    monkeypatch.setattr(worker, "assert_quality_result_totals", lambda *_a, **_kw: None)
+    monkeypatch.setattr(worker, "complete_quality_run_if_current", lambda *_a, **_kw: True)
+    monkeypatch.setattr(worker, "auto_ingest_after_quality_enabled", lambda: False)
+    worker.execute_quality_run(lease, readability_executor=executor)
+    assert calls == ["lease", "computed", "lease", "persisted"]
+
+    calls.clear()
+    heartbeats = iter([True, False])
+    monkeypatch.setattr(worker, "heartbeat_quality_run", lambda *_a, **_kw: next(heartbeats))
+    with pytest.raises(worker.StaleQualityLease, match="before writing"):
+        worker.execute_quality_run(lease, readability_executor=executor)
+    assert calls == ["computed"]
+
+    calls.clear()
+    monkeypatch.setattr(worker, "heartbeat_quality_run", heartbeat)
+    monkeypatch.setattr(worker, "_finalize_failed_quality_run",
+                        lambda _store, **kw: calls.append(str(kw["exc"])))
+
+    def changed_during_remote(request, pulse):
+        output = executor(request, pulse)
+        tx.checksum = "after"
+        return output
+
+    worker.execute_quality_run(lease, readability_executor=changed_during_remote)
+    assert calls == ["lease", "computed", "lease", "quality asset snapshot changed while Worker computation was in flight"]

@@ -36,6 +36,7 @@ from cube_split.jobs.entity_partition_job import (
     _ensure_entity_tables_postgres,
     _upsert_entity_tiles_postgres,
 )
+from cube_split.jobs.ray_read_only import ReadOnlyTransferNotEligible
 
 
 @dataclass(frozen=True)
@@ -54,12 +55,31 @@ def ingest_managed_output(
     scene_ids: tuple[str, ...],
     band_unit_ids: tuple[str, ...] = (),
     before_commit: Callable[[Any], None] | None = None,
+    raster_preparer: Callable[..., ManagedRasterRows] | None = None,
+    verify_prepared_output: Callable[[Any, dict[str, Any]], None] | None = None,
 ) -> ManagedIngestResult:
     """MERGE one immutable dataset output and verify its RS target rows."""
+    if raster_preparer is not None and (before_commit is None or verify_prepared_output is None):
+        raise ValueError("remote raster preparation requires lease and authoritative output/quality commit guards")
     snapshot = _load_snapshot(conn, dataset_id, output_dataset_id, output_version, scene_ids, band_unit_ids)
     _verify_minio_objects(snapshot)
     data_type = snapshot["dataset"]["data_type"]
     method = snapshot["output"]["partition_method"]
+    prepared = None
+    if raster_preparer is not None and data_type != "carbon" and not (data_type == "product" and method == "logical"):
+        # No SQL write has started while the calculation runs. The actual
+        # coordinator still verifies and commits, using the same lease guard.
+        try:
+            prepared = raster_preparer(
+                snapshot, dataset_id=dataset_id, output_dataset_id=output_dataset_id,
+                output_version=output_version, job_id=ingest_job_id, scene_ids=scene_ids, entity=method == "entity",
+            )
+        except ReadOnlyTransferNotEligible:
+            # No remote reference was created; fall back to local computation.
+            pass
+        else:
+            if not isinstance(prepared, ManagedRasterRows) or prepared.dataset_id != dataset_id:
+                raise ValueError("remote raster preparation returned a different target dataset")
     started_at = _timestamp()
     params = {
         "dataset": dataset_id,
@@ -78,9 +98,14 @@ def ingest_managed_output(
             result = _ingest_carbon(conn, snapshot, output_version, ingest_job_id)
         elif data_type == "product" and method == "logical":
             result = _ingest_product(conn, snapshot, output_version, ingest_job_id)
-        else:
+        elif prepared is None:
             result = _ingest_raster(conn, snapshot, output_version, ingest_job_id, entity=method == "entity")
+        else:
+            result = _write_managed_raster_rows(conn, prepared, output_version, ingest_job_id, entity=method == "entity")
         _verify_targets(conn, ingest_job_id, output_version, result)
+        if prepared is not None:
+            assert verify_prepared_output is not None
+            verify_prepared_output(conn, snapshot)
         if before_commit is not None:
             before_commit(conn)
         _upsert_job_status_postgres(
@@ -281,6 +306,10 @@ def prepare_managed_raster_rows(
 
 def _ingest_raster(conn: Any, snapshot: dict[str, Any], version: str, job_id: str, *, entity: bool) -> ManagedIngestResult:
     rows = prepare_managed_raster_rows(snapshot, version, job_id, entity=entity)
+    return _write_managed_raster_rows(conn, rows, version, job_id, entity=entity)
+
+
+def _write_managed_raster_rows(conn: Any, rows: ManagedRasterRows, version: str, job_id: str, *, entity: bool) -> ManagedIngestResult:
     ensure_tables_postgres(conn)
     upsert_raw_assets_postgres(conn, rows.raw)
     upsert_cube_facts_postgres(conn, rows.cube)

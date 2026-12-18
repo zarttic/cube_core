@@ -9,7 +9,7 @@ from typing import Any, Callable
 from urllib.parse import urlsplit
 
 from cube_split.ingest.managed_output_ingest import ManagedRasterRows, prepare_managed_raster_rows
-from cube_split.jobs.ray_read_only import run_read_only_shards
+from cube_split.jobs.ray_read_only import ReadOnlyTransferNotEligible, run_read_only_shards
 
 _MAX_ROWS = 10_000
 _MAX_TRANSFER_BYTES = 16 * 1024 * 1024
@@ -71,9 +71,10 @@ def prepare_raster_on_ray(
         raise ValueError("raster preparation requires the selected completed output and method")
     indexes = snapshot["indexes"]
     scene_assets = snapshot["scene_assets"]
-    if (len(indexes) > _MAX_ROWS or len(scene_assets) > _MAX_ROWS
-            or not all(isinstance(value, str) and value.strip() for value in (dataset_id, output_dataset_id, output_version, job_id))):
-        raise ValueError("managed raster snapshot cannot be sent within the one-slot preparation envelope")
+    if not all(isinstance(value, str) and value.strip() for value in (dataset_id, output_dataset_id, output_version, job_id)):
+        raise ValueError("managed raster snapshot identities are required")
+    if len(indexes) > _MAX_ROWS or len(scene_assets) > _MAX_ROWS:
+        raise ReadOnlyTransferNotEligible("managed raster snapshot exceeds the one-slot preparation envelope")
     if not indexes or any(
         ix.get("dataset_id") != output_dataset_id or ix.get("output_version") != output_version for ix in indexes
     ):
@@ -88,7 +89,7 @@ def prepare_raster_on_ray(
     if isinstance(attrs, str):
         attrs = json.loads(attrs)
     if not isinstance(attrs, dict) or (attrs.get("sensor") is not None and not isinstance(attrs["sensor"], str)):
-        raise ValueError("raster sensor metadata not eligible for remote transfer")
+        raise ReadOnlyTransferNotEligible("raster sensor metadata not eligible for remote transfer")
     rows = [{key: value for key, value in row.items() if key in _INDEX_FIELDS} for row in indexes]
     for row in rows:
         for key in ("cog_uri", "source_uri", "value_ref_uri"):
@@ -96,7 +97,7 @@ def prepare_raster_on_ray(
             if not value:
                 continue
             if not isinstance(value, str):
-                raise ValueError("raster URI field not eligible for remote transfer")
+                raise ReadOnlyTransferNotEligible("raster URI field not eligible for remote transfer")
             try:
                 uri = urlsplit(value.strip())
                 eligible = (uri.scheme == "s3" and bool(uri.netloc) and not (
@@ -108,7 +109,7 @@ def prepare_raster_on_ray(
             except ValueError:
                 eligible = False
             if not eligible:
-                raise ValueError("raster URI not eligible for remote transfer")
+                raise ReadOnlyTransferNotEligible("raster URI not eligible for remote transfer")
     assets = [
         {key: value for key, value in row.items() if key in {"scene_id", "asset_id", "acquisition_time"}}
         for row in scene_assets
@@ -121,7 +122,7 @@ def prepare_raster_on_ray(
     }
     # Bound the whole snapshot rather than silently splitting competing facts.
     if len(json.dumps(reduced, default=str, ensure_ascii=False).encode("utf-8")) > _MAX_TRANSFER_BYTES:
-        raise ValueError("managed raster snapshot exceeds the transfer envelope")
+        raise ReadOnlyTransferNotEligible("managed raster snapshot exceeds the transfer envelope")
     payload = RasterPreparation(dataset_id, output_dataset_id, output_version, job_id, reduced, entity)
     [(actual_dataset, actual_output_dataset, actual_version, actual_job, result)] = run_read_only_shards(
         ray, _prepare_worker, [payload], worker_resource=worker_resource, granted_slots=granted_slots,

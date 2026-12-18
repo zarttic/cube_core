@@ -7,7 +7,7 @@ from dataclasses import dataclass
 from typing import Any, Callable
 from urllib.parse import urlsplit
 
-from cube_split.jobs.ray_read_only import run_read_only_shards
+from cube_split.jobs.ray_read_only import ReadOnlyTransferNotEligible, run_read_only_shards
 
 from cube_web.services.quality_object_reader import quality_object_reader
 from cube_web.services.quality_rules import QualityFinding, default_rule_registry, evaluate_asset_readability_rows
@@ -50,7 +50,7 @@ def _portable_asset_rows(scoped_rows: list[dict[str, Any]]) -> list[dict[str, An
         row = {key: val for key, val in source.items() if key in _ALLOWED_SOURCE_FIELDS}
         if (not isinstance(row.get("source_asset_id"), str)
                 or any(value is not None and not isinstance(value, str) for value in row.values())):
-            raise ValueError("asset fields not eligible for remote transfer; keep the original local quality rule")
+            raise ReadOnlyTransferNotEligible("asset fields not eligible for remote transfer; keep the original local quality rule")
         for field in ("cog_uri", "source_uri"):
             value = row.get(field)
             if not value:
@@ -63,7 +63,7 @@ def _portable_asset_rows(scoped_rows: list[dict[str, Any]]) -> list[dict[str, An
             except ValueError:
                 eligible = False
             if not eligible:
-                raise ValueError("source URI not eligible for remote transfer; keep the original local quality rule")
+                raise ReadOnlyTransferNotEligible("source URI not eligible for remote transfer; keep the original local quality rule")
         result.append(row)
     return result
 
@@ -95,19 +95,19 @@ def evaluate_readability_on_ray(
     if not all(isinstance(key, str) and key.strip() for key in (run_id, dataset_id, output_version, rule_version)):
         raise ValueError("quality run, dataset, output version and rule version are required")
     if type(shard_rows) is not int or not 1 <= shard_rows <= 64 or len(scoped_rows) > _MAX_SHARDS * shard_rows:
-        raise ValueError("quality snapshot exceeds the bounded asset fan-out")
+        raise ReadOnlyTransferNotEligible("quality snapshot exceeds the bounded asset fan-out")
     if any(row.get("dataset_id") != dataset_id or row.get("output_version") != output_version for row in scoped_rows):
         raise ValueError("quality asset rows are outside the selected dataset/version")
     rows = _portable_asset_rows(scoped_rows)
     if _estimated_bytes(rows) > _MAX_TRANSFER_BYTES:
-        raise ValueError("quality asset snapshot exceeds the transfer envelope")
+        raise ReadOnlyTransferNotEligible("quality asset snapshot exceeds the transfer envelope")
     payloads = [
         ReadabilityShard(run_id, dataset_id, output_version, rule_version, i // shard_rows, data_type,
                          tuple(rows[i:i + shard_rows]))
         for i in range(0, len(rows), shard_rows)
     ]
     if any(_estimated_bytes({"identity": payload.identity, "rows": payload.rows}) > _MAX_SHARD_BYTES for payload in payloads):
-        raise ValueError("quality shard exceeds the transfer envelope")
+        raise ReadOnlyTransferNotEligible("quality shard exceeds the transfer envelope")
     raw = run_read_only_shards(
         ray, _readability_on_worker, payloads, worker_resource=worker_resource,
         granted_slots=granted_slots, lease_alive=lease_alive, timeout_seconds=timeout_seconds,
@@ -121,3 +121,16 @@ def evaluate_readability_on_ray(
             raise RuntimeError("quality worker returned findings outside its asset scope")
         findings.extend(result)
     return findings
+
+def bind_readability_executor(
+    ray: Any, *, worker_resource: str, granted_slots: int, timeout_seconds: float,
+) -> Callable:
+    """Adapt a managed grant to the coordinator's injectable readability hook."""
+    def execute(request, lease_alive):
+        return evaluate_readability_on_ray(
+            ray, run_id=str(request.quality_run_id), dataset_id=request.dataset_id,
+            output_version=request.output_version, rule_version=request.rule_version,
+            data_type=request.data_type, scoped_rows=list(request.rows), worker_resource=worker_resource,
+            granted_slots=granted_slots, lease_alive=lease_alive, timeout_seconds=timeout_seconds,
+        )
+    return execute
