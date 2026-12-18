@@ -3,15 +3,22 @@ from __future__ import annotations
 
 import time
 from collections.abc import Callable
+from shlex import quote as shell_quote
 from threading import Lock, local
+from typing import TypeVar
+from urllib.parse import quote
 
 from cube_split import runtime_config
 from cube_split.jobs.ray_logical_partition_job import _ray_runtime_env_from_env
 from requests import Timeout as RequestsTimeout
 
+from cube_web.services.partition_dispatch_store import ray_submission_id
+
 DEFAULT_JOB_CLIENT_TIMEOUT_SECONDS = 30.0
 MIN_JOB_CLIENT_TIMEOUT_SECONDS = 1.0
 JOB_STATUS_CACHE_SECONDS = 2.0
+
+_JobResult = TypeVar("_JobResult")
 
 _JOB_CLIENT_LOCAL = local()
 _STATUS_CACHE: dict[tuple[str, str], tuple[float, str]] = {}
@@ -79,7 +86,7 @@ def job_client_timeout_seconds() -> float:
     return max(value, MIN_JOB_CLIENT_TIMEOUT_SECONDS)
 
 
-def _call_job_client(operation: str, context: str, call: Callable[[], object]) -> object:
+def _call_job_client(operation: str, context: str, call: Callable[[], _JobResult]) -> _JobResult:
     """Translate the transport timeout configured on JobSubmissionClient calls."""
     timeout_seconds = job_client_timeout_seconds()
     try:
@@ -142,11 +149,11 @@ class RayJobPartitionSubmitter:
             if value is not None:
                 env_vars[name] = value
         runtime_env["env_vars"] = env_vars
-        job_id = f"partition-{task_id.removeprefix('partition-')}"
+        job_id = ray_submission_id(task_id)
 
         def _submit() -> str:
             return _job_client(self.address).submit_job(
-                entrypoint=f"python3.11 -m cube_web.jobs.partition_batch_job --task-id {task_id}",
+                entrypoint=f"python3.11 -m cube_web.jobs.partition_batch_job --task-id {shell_quote(task_id)}",
                 submission_id=job_id,
                 runtime_env=runtime_env,
                 metadata={"cube_task_id": task_id, "cube_job_kind": "partition"},
@@ -156,6 +163,41 @@ class RayJobPartitionSubmitter:
         submitted_job_id = str(_call_job_client("submit", task_id, _submit))
         _invalidate_status(self.address, submitted_job_id)
         return submitted_job_id
+
+    def lookup(self, task_id: str, submission_id: str) -> str | None:
+        """Get uncached, identity-verified status; None is Ray's exact job-not-found."""
+        if not self.address:
+            raise RuntimeError("CUBE_WEB_RAY_JOB_ADDRESS is required for the ray_job partition executor")
+        if submission_id != ray_submission_id(task_id):
+            raise ValueError("Ray submission ID does not match the partition attempt")
+
+        def _lookup() -> str | None:
+            # Ray 2.55's get_job_info raises the same RuntimeError for HTTP
+            # errors and missing jobs. Use its timed transport and recognize
+            # only the Ray Job API's job-specific 404, not a proxy/route 404.
+            response = _job_client(self.address)._do_request(
+                "GET", f"/api/jobs/{quote(submission_id, safe='')}"
+            )
+            if response.status_code == 404 and response.text.strip() == f"Job {submission_id} does not exist":
+                return None
+            if response.status_code != 200:
+                raise RuntimeError(f"Ray Job status lookup returned HTTP {response.status_code}")
+            payload = response.json()
+            if not isinstance(payload, dict):
+                raise RuntimeError("Ray Job lookup returned an invalid status record")
+            metadata = payload.get("metadata")
+            if (
+                payload.get("type") != "SUBMISSION" or payload.get("submission_id") != submission_id
+                or not isinstance(metadata, dict) or metadata.get("cube_task_id") != task_id
+                or metadata.get("cube_job_kind") != "partition"
+            ):
+                raise RuntimeError("Ray Job lookup returned an unexpected job identity")
+            status = payload.get("status")
+            if status not in ("PENDING", "RUNNING", "SUCCEEDED", "FAILED", "STOPPED"):
+                raise RuntimeError("Ray Job lookup returned an unknown status")
+            return status
+
+        return _call_job_client("lookup", submission_id, _lookup)
 
     def status(self, ray_job_id: str) -> str:
         cached = _cached_status(self.address, ray_job_id)

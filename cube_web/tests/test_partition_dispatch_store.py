@@ -238,3 +238,199 @@ def test_admission_is_fail_safe_under_repeatable_read(attempts: PostgresPartitio
     assert attempts.get_attempt("stale-attempt") is None
     with pytest.raises(PartitionDispatchQueueFull):
         _enqueue(attempts, 2, limit=1)
+
+
+class _FakeRayJobs:
+    def __init__(self) -> None:
+        self.remote: dict[str, str] = {}
+        self.submissions: list[str] = []
+        self.lookups: list[str] = []
+        self.stops: list[str] = []
+        self.lose_submit_reply = False
+        self.lose_stop_reply = False
+        self.hide_next_lookup = False
+        self.lookup_unavailable = False
+
+    def lookup(self, task_id: str, submission_id: str) -> str | None:
+        assert task_id == submission_id
+        self.lookups.append(submission_id)
+        if self.lookup_unavailable:
+            raise TimeoutError("lookup timeout")
+        if self.hide_next_lookup:
+            self.hide_next_lookup = False
+            return None
+        return self.remote.get(submission_id)
+
+    def submit(self, task_id: str) -> str:
+        self.submissions.append(task_id)
+        if task_id in self.remote:
+            raise ValueError("duplicate submission ID")
+        self.remote[task_id] = "PENDING"
+        if self.lose_submit_reply:
+            self.lose_submit_reply = False
+            raise TimeoutError("response lost after submission")
+        return task_id
+
+    def stop(self, ray_job_id: str) -> bool:
+        self.stops.append(ray_job_id)
+        if self.lose_stop_reply:
+            self.lose_stop_reply = False
+            raise TimeoutError("response lost during stop")
+        return True
+
+
+def _poller(attempts: PostgresPartitionJobStore, ray: _FakeRayJobs):
+    from cube_web.services.partition_dispatcher import PartitionDispatcher
+
+    return PartitionDispatcher(
+        PostgresPartitionJobStore(attempts.dsn), ray, max_active=1, lease_seconds=60, recheck_seconds=1
+    )
+
+
+def _check_again(attempts: PostgresPartitionJobStore, task_id: str) -> None:
+    with attempts._connect() as conn, conn.cursor() as cursor:
+        cursor.execute(
+            "UPDATE partition_dispatch_queue SET next_check_at = now() - interval '1 second' WHERE task_id = %s",
+            (task_id,),
+        )
+        conn.commit()
+
+
+def test_dispatcher_recovers_lost_reply_and_duplicate_id_without_early_release(attempts: PostgresPartitionJobStore) -> None:
+    for n in (1, 2):
+        _batch(attempts, n)
+        _enqueue(attempts, n)
+    task = "partition-test-1"
+    ray = _FakeRayJobs()
+    ray.lose_submit_reply = True
+    assert _poller(attempts, ray).step().outcome == "submission_uncertain"
+    assert attempts.get_attempt(task)["status"] == "queued"
+
+    # A replacement that sees a missing record also reuses the stable ID. Ray
+    # rejects the duplicate, and a following lookup attaches to the same job.
+    ray.hide_next_lookup = True
+    _check_again(attempts, task)
+    assert _poller(attempts, ray).step().outcome == "submission_uncertain"
+    assert ray.submissions == [task, task]
+    _check_again(attempts, task)
+    assert _poller(attempts, ray).step().outcome == "remote_active"
+    assert _poller(attempts, ray).step() is None  # #2 cannot take the live slot.
+
+    ray.remote[task] = "SUCCEEDED"
+    _check_again(attempts, task)
+    assert _poller(attempts, ray).step().outcome == "business_reconcile_needed"
+    assert _poller(attempts, ray).step() is None  # Remote terminal is insufficient.
+    assert attempts.start_attempt(task)
+    attempts.succeed_attempt(task, {"status": "completed"})
+    _check_again(attempts, task)
+    assert _poller(attempts, ray).step().outcome == "released"
+    assert _poller(attempts, ray).step().task_id == "partition-test-2"
+    assert ray.submissions == [task, task, "partition-test-2"]
+
+
+def test_cancel_after_submit_intent_holds_slot_during_missing_reply_and_stop(attempts: PostgresPartitionJobStore) -> None:
+    for n in (1, 2):
+        _batch(attempts, n)
+        _enqueue(attempts, n)
+    task = "partition-test-1"
+    ray = _FakeRayJobs()
+    ray.lose_submit_reply = True
+    assert _poller(attempts, ray).step().outcome == "submission_uncertain"
+    assert attempts.request_cancel(task)["status"] == "cancelled"
+
+    ray.hide_next_lookup = True
+    _check_again(attempts, task)
+    assert _poller(attempts, ray).step().outcome == "remote_missing"
+    assert _poller(attempts, ray).step() is None
+    assert ray.submissions == [task]
+
+    ray.remote[task] = "RUNNING"
+    ray.lose_stop_reply = True
+    _check_again(attempts, task)
+    assert _poller(attempts, ray).step().outcome == "stop_uncertain"
+    _check_again(attempts, task)
+    assert _poller(attempts, ray).step().outcome == "stop_requested"
+    assert _poller(attempts, ray).step() is None
+    assert ray.stops == [task, task]
+
+    ray.remote[task] = "STOPPED"
+    _check_again(attempts, task)
+    assert _poller(attempts, ray).step().outcome == "released"
+    assert _poller(attempts, ray).step().task_id == "partition-test-2"
+
+
+def test_cancel_without_submit_intent_releases_only_after_verified_absence(attempts: PostgresPartitionJobStore) -> None:
+    for n in (1, 2):
+        _batch(attempts, n)
+        _enqueue(attempts, n)
+    task = "partition-test-1"
+    assert attempts.request_cancel(task)["status"] == "cancelled"
+    ray = _FakeRayJobs()
+    ray.lookup_unavailable = True
+    assert _poller(attempts, ray).step().outcome == "lookup_uncertain"
+    assert _poller(attempts, ray).step() is None
+    ray.lookup_unavailable = False
+    _check_again(attempts, task)
+    assert _poller(attempts, ray).step().outcome == "unsubmitted_released"
+    assert ray.submissions == []
+    assert _poller(attempts, ray).step().task_id == "partition-test-2"
+
+
+def test_confirmed_job_that_disappears_is_not_resubmitted(attempts: PostgresPartitionJobStore) -> None:
+    _batch(attempts, 1)
+    _enqueue(attempts, 1)
+    task = "partition-test-1"
+    ray = _FakeRayJobs()
+    assert _poller(attempts, ray).step().outcome == "submitted"
+    del ray.remote[task]
+    _check_again(attempts, task)
+    assert _poller(attempts, ray).step().outcome == "remote_missing"
+    assert ray.submissions == [task]
+
+
+def test_cancel_after_lookup_before_submit_authorization_blocks_post(monkeypatch, attempts: PostgresPartitionJobStore) -> None:
+    _batch(attempts, 1)
+    _enqueue(attempts, 1)
+    task = "partition-test-1"
+    ray = _FakeRayJobs()
+    dispatcher = _poller(attempts, ray)
+    authorize = dispatcher._queue.record_submission_start
+
+    def cancel_before_authorization(lease):
+        assert attempts.request_cancel(task)["status"] == "cancelled"
+        return authorize(lease)
+
+    monkeypatch.setattr(dispatcher._queue, "record_submission_start", cancel_before_authorization)
+    assert dispatcher.step().outcome == "submission_disallowed"
+    assert ray.submissions == []
+    _check_again(attempts, task)
+    assert dispatcher.step().outcome == "unsubmitted_released"
+
+
+def test_expired_dispatcher_cannot_confirm_late_submit_reply(attempts: PostgresPartitionJobStore) -> None:
+    _batch(attempts, 1)
+    _enqueue(attempts, 1)
+    task = "partition-test-1"
+
+    class _ReplacementDuringSubmit(_FakeRayJobs):
+        def submit(self, task_id: str) -> str:
+            with attempts._connect() as conn, conn.cursor() as cursor:
+                cursor.execute(
+                    """UPDATE partition_dispatch_queue
+                       SET lease_expires_at = now() - interval '1 second'
+                       WHERE task_id = %s AND submission_started_at IS NOT NULL""",
+                    (task_id,),
+                )
+                assert cursor.rowcount == 1  # Separate connection observes the committed submission intent.
+                conn.commit()
+            replacement = PartitionDispatchStore(attempts)
+            lease = replacement.claim(max_active=1, lease_seconds=60)
+            assert lease and lease.generation == 2 and lease.submission_started
+            assert replacement.defer(lease, delay_seconds=0)
+            return super().submit(task_id)
+
+    ray = _ReplacementDuringSubmit()
+    assert _poller(attempts, ray).step().outcome == "lease_lost"
+    assert _poller(attempts, ray).step().outcome == "remote_active"
+    assert attempts.get_attempt(task)["status"] == "queued"
+    assert ray.submissions == [task]

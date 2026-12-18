@@ -107,3 +107,44 @@ def test_submit_propagates_ray_batch_runtime_options(monkeypatch) -> None:
     assert env_vars["CUBE_ENTITY_CAPACITY_REFRESH_SECONDS"] == "5"
     assert env_vars["CUBE_ENTITY_CAPACITY_UNAVAILABLE_SECONDS"] == "300"
     assert env_vars["CUBE_WEB_RAY_WORKER_RESOURCE"] == "cube_partition_worker"
+
+
+def test_dispatch_lookup_is_uncached_and_requires_verified_ray_identity(monkeypatch) -> None:
+    from types import SimpleNamespace
+
+    import pytest
+
+    task_id = "partition-test-id"
+    expected_payload = {
+        "type": "SUBMISSION",
+        "submission_id": task_id,
+        "status": "RUNNING",
+        "metadata": {"cube_task_id": task_id, "cube_job_kind": "partition"},
+    }
+    events = iter([
+        SimpleNamespace(status_code=200, json=lambda: expected_payload),
+        SimpleNamespace(status_code=404, text=f"Job {task_id} does not exist"),
+        SimpleNamespace(status_code=404, text="proxy route missing"),
+        SimpleNamespace(status_code=200, json=lambda: {**expected_payload, "metadata": {}}),
+        SimpleNamespace(status_code=200, json=lambda: {**expected_payload, "status": "UNKNOWN"}),
+    ])
+
+    def request(method, path):
+        assert method == "GET"
+        assert path == f"/api/jobs/{task_id}"
+        return next(events)
+
+    fake_address = "http://ray-fake:8265"
+    fake_client = SimpleNamespace(_do_request=request)
+    monkeypatch.setattr(module._JOB_CLIENT_LOCAL, "clients", {fake_address: fake_client}, raising=False)
+    submitter = RayJobPartitionSubmitter(fake_address)
+    assert submitter.lookup(task_id, task_id) == "RUNNING"
+    assert submitter.lookup(task_id, task_id) is None
+    with pytest.raises(RuntimeError, match="HTTP 404"):
+        submitter.lookup(task_id, task_id)
+    with pytest.raises(RuntimeError, match="unexpected job identity"):
+        submitter.lookup(task_id, task_id)
+    with pytest.raises(RuntimeError, match="unknown status"):
+        submitter.lookup(task_id, task_id)
+    with pytest.raises(ValueError, match="does not match"):
+        submitter.lookup(task_id, "partition-other")

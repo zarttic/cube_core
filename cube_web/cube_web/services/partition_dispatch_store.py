@@ -25,12 +25,28 @@ class DispatchLease:
     submission_id: str
     generation: int
     ray_job_confirmed: bool
+    submission_started: bool = False
+
+
+def schema_ready(cursor: Any) -> bool:
+    cursor.execute(
+        """
+        SELECT EXISTS (
+          SELECT 1 FROM information_schema.columns WHERE table_schema = current_schema()
+            AND table_name = 'partition_dispatch_queue' AND column_name = 'submission_started_at'
+        )
+        """
+    )
+    row = cursor.fetchone()
+    return bool(row and row[0])
 
 
 def apply_schema(cursor: Any) -> None:
     # PartitionJobStore ensures the version row exists. Lock it only during the
     # separate dispatcher migration, not while transacting normal queue items.
     cursor.execute("SELECT singleton FROM partition_domain_schema_version WHERE singleton = TRUE FOR UPDATE")
+    if schema_ready(cursor):
+        return
     cursor.execute(
         """
         CREATE TABLE IF NOT EXISTS partition_dispatch_control (
@@ -56,10 +72,14 @@ def apply_schema(cursor: Any) -> None:
           lease_expires_at TIMESTAMPTZ,
           reserved_at TIMESTAMPTZ,
           ray_job_confirmed BOOLEAN NOT NULL DEFAULT FALSE,
+          submission_started_at TIMESTAMPTZ,
           released_at TIMESTAMPTZ,
           terminal_reason TEXT
         )
         """
+    )
+    cursor.execute(
+        "ALTER TABLE partition_dispatch_queue ADD COLUMN IF NOT EXISTS submission_started_at TIMESTAMPTZ"
     )
     cursor.execute(
         """
@@ -81,6 +101,11 @@ def _lock_budget(cursor: Any) -> None:
         raise RuntimeError("partition dispatch budget is not initialized")
 
 
+def ray_submission_id(task_id: str) -> str:
+    """The attempt identity remains stable across dispatcher takeovers."""
+    return f"partition-{task_id.removeprefix('partition-')}"
+
+
 def enqueue(cursor: Any, *, task_id: str, max_outstanding: int) -> None:
     """Insert the dispatch intent using the *same transaction* as the attempt."""
     if max_outstanding < 1:
@@ -91,7 +116,7 @@ def enqueue(cursor: Any, *, task_id: str, max_outstanding: int) -> None:
         raise PartitionDispatchQueueFull("Partition dispatch queue is full; retry later")
     cursor.execute(
         "INSERT INTO partition_dispatch_queue (task_id, submission_id) VALUES (%s, %s)",
-        (task_id, f"partition-{task_id.removeprefix('partition-')}"),
+        (task_id, ray_submission_id(task_id)),
     )
 
 
@@ -131,7 +156,7 @@ class PartitionDispatchStore:
                     generation = generation + 1,
                     lease_expires_at = clock_timestamp() + %s * interval '1 second'
                 WHERE task_id = %s
-                RETURNING task_id, submission_id, generation, ray_job_confirmed
+                RETURNING task_id, submission_id, generation, ray_job_confirmed, submission_started_at IS NOT NULL
                 """,
                 (lease_seconds, row[0]),
             )
@@ -142,6 +167,43 @@ class PartitionDispatchStore:
     def confirm(self, lease: DispatchLease) -> bool:
         """Latch observed Ray acceptance; false means this lease can no longer write."""
         return self._update_held(lease, "ray_job_confirmed = TRUE")
+
+    def record_submission_start(self, lease: DispatchLease) -> bool:
+        """Durably permit POST for this generation only if the attempt is queued.
+
+        The attempt lock orders this intent with attempt cancellation. Cancellation
+        that commits *after* the intent may still race a POST; the driver start
+        guard and remote reconciliation handle that case, never a new Ray ID.
+        """
+        self._attempt_store.ensure_dispatch_schema()
+        with self._attempt_store._connect() as conn, conn.cursor() as cur:
+            self._lock_lease_row(cur, lease)
+            cur.execute("SELECT status FROM partition_job_attempts WHERE task_id = %s FOR UPDATE", (lease.task_id,))
+            attempt = cur.fetchone()
+            if not attempt or attempt[0] != "queued":
+                conn.commit()
+                return False
+            cur.execute(
+                """
+                UPDATE partition_dispatch_queue
+                SET submission_started_at = COALESCE(submission_started_at, clock_timestamp())
+                WHERE task_id = %s AND submission_id = %s AND generation = %s
+                  AND released_at IS NULL AND lease_expires_at > clock_timestamp()
+                  AND NOT ray_job_confirmed
+                """,
+                (lease.task_id, lease.submission_id, lease.generation),
+            )
+            recorded = cur.rowcount == 1
+            conn.commit()
+            return recorded
+
+    def release_unsubmitted(self, lease: DispatchLease) -> bool:
+        """Free an abandoned attempt only if no remote submission was permitted."""
+        return self._update_held(
+            lease,
+            "lease_expires_at = NULL, released_at = clock_timestamp(), terminal_reason = 'UNSUBMITTED'",
+            require_unsubmitted=True,
+        )
 
     def defer(self, lease: DispatchLease, *, delay_seconds: int) -> bool:
         """Release the lease, not its capacity reservation, for later reconciliation."""
@@ -177,20 +239,40 @@ class PartitionDispatchStore:
             conn.commit()
             return deleted
 
-    def _update_held(self, lease: DispatchLease, assignment: str, params: tuple[Any, ...] = ()) -> bool:
+    @staticmethod
+    def _lock_lease_row(cursor: Any, lease: DispatchLease) -> None:
+        cursor.execute(
+            "SELECT task_id FROM partition_dispatch_queue WHERE task_id = %s FOR UPDATE",
+            (lease.task_id,),
+        )
+
+    def _update_held(
+        self,
+        lease: DispatchLease,
+        assignment: str,
+        params: tuple[Any, ...] = (),
+        *,
+        require_unsubmitted: bool = False,
+    ) -> bool:
         self._attempt_store.ensure_dispatch_schema()
         with self._attempt_store._connect() as conn, conn.cursor() as cur:
             # Check wall time after acquiring the row lock, not at transaction
             # start or when the UPDATE first visits a row locked by another writer.
-            cur.execute(
-                "SELECT task_id FROM partition_dispatch_queue WHERE task_id = %s FOR UPDATE",
-                (lease.task_id,),
-            )
+            self._lock_lease_row(cur, lease)
+            extra = ""
+            if require_unsubmitted:
+                cur.execute("SELECT status FROM partition_job_attempts WHERE task_id = %s FOR UPDATE", (lease.task_id,))
+                row = cur.fetchone()
+                if not row or row[0] not in {"cancelled", "failed", "manual_required", "succeeded"}:
+                    conn.commit()
+                    return False
+                extra = "AND submission_started_at IS NULL AND NOT ray_job_confirmed"
             cur.execute(
                 f"""
                 UPDATE partition_dispatch_queue SET {assignment}
                 WHERE task_id = %s AND submission_id = %s AND generation = %s
                   AND released_at IS NULL AND lease_expires_at > clock_timestamp()
+                  {extra}
                 """,
                 (*params, lease.task_id, lease.submission_id, lease.generation),
             )

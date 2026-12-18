@@ -968,10 +968,11 @@ class PostgresPartitionJobStore(PartitionJobStore):
         with self._dispatch_schema_lock:
             if self._dispatch_schema_ensured:
                 return
-            from cube_web.services.partition_dispatch_store import apply_schema
+            from cube_web.services.partition_dispatch_store import apply_schema, schema_ready
 
             with self._connect() as conn, conn.cursor() as cursor:
-                apply_schema(cursor)
+                if not schema_ready(cursor):
+                    apply_schema(cursor)
                 conn.commit()
             self._dispatch_schema_ensured = True
 
