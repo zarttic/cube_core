@@ -785,10 +785,10 @@ class PostgresPartitionJobStore(PartitionJobStore):
         ("partition_job_attempts", "ray_job_id"),
     )
     _SCHEMA_INDEX_MARKERS = (
-        "idx_partition_batches_status",
-        "idx_partition_batches_type_status",
-        "idx_partition_assets_batch_status",
-        "idx_partition_attempts_batch",
+        ("partition_batches", "idx_partition_batches_status"),
+        ("partition_batches", "idx_partition_batches_type_status"),
+        ("partition_assets", "idx_partition_assets_batch_status"),
+        ("partition_job_attempts", "idx_partition_attempts_batch"),
     )
 
     def __init__(self, dsn: str) -> None:
@@ -801,29 +801,54 @@ class PostgresPartitionJobStore(PartitionJobStore):
         self._dispatch_schema_lock = Lock()
 
     def _schema_ready(self, connection) -> bool:
-        from cube_web.services.partition_domain_schema import PARTITION_DOMAIN_SCHEMA_VERSION
+        from psycopg import sql
 
+        from cube_web.services.partition_domain_schema import (
+            NEW_DOMAIN_TABLES,
+            PARTITION_DOMAIN_SCHEMA_VERSION,
+            TASK_SCHEDULER_TABLES,
+        )
+
+        required_tables = sorted(NEW_DOMAIN_TABLES | TASK_SCHEDULER_TABLES | {"partition_publication_targets"})
         column_predicate = " OR ".join(
             f"(table_name = '{table}' AND column_name = '{column}')"
             for table, column in self._SCHEMA_COLUMN_MARKERS
         )
-        index_placeholders = ", ".join(["%s"] * len(self._SCHEMA_INDEX_MARKERS))
-        with connection.cursor() as cursor:
-            cursor.execute(
-                "SELECT "
-                f"(SELECT count(*) FROM information_schema.columns WHERE {column_predicate}) AS columns, "
-                f"(SELECT count(*) FROM pg_indexes WHERE indexname IN ({index_placeholders})) AS indexes, "
-                "(SELECT schema_version FROM partition_domain_schema_version WHERE singleton = TRUE) AS domain_version",
-                self._SCHEMA_INDEX_MARKERS,
-            )
-            row = cursor.fetchone()
-        if row is None:
-            return False
-        return (
-            int(row[0]) == len(self._SCHEMA_COLUMN_MARKERS)
-            and int(row[1]) == len(self._SCHEMA_INDEX_MARKERS)
-            and str(row[2] or "") == PARTITION_DOMAIN_SCHEMA_VERSION
+        index_predicate = " OR ".join(
+            "(tablename = %s AND indexname = %s)" for _ in self._SCHEMA_INDEX_MARKERS
         )
+        index_params = tuple(value for marker in self._SCHEMA_INDEX_MARKERS for value in marker)
+        with connection.cursor() as cursor:
+            # Neighboring schemas often contain the same named objects. Their
+            # markers must not count, whether or not they're in search_path.
+            cursor.execute(
+                "SELECT current_schema(), "
+                "(SELECT count(*) FROM information_schema.columns WHERE table_schema = current_schema() "
+                f"AND ({column_predicate})), "
+                "(SELECT count(*) FROM pg_catalog.pg_indexes WHERE schemaname = current_schema() "
+                f"AND ({index_predicate})), "
+                "(SELECT count(*) FROM information_schema.tables WHERE table_schema = current_schema() "
+                "AND table_name = ANY(%s::text[]) AND table_type = 'BASE TABLE')",
+                (*index_params, required_tables),
+            )
+            markers = cursor.fetchone()
+            if markers is None:
+                return False
+            schema, columns, indexes, tables = markers
+            if (
+                not schema or int(columns) != len(self._SCHEMA_COLUMN_MARKERS)
+                or int(indexes) != len(self._SCHEMA_INDEX_MARKERS) or int(tables) != len(required_tables)
+            ):
+                return False
+            # An unqualified version table could be borrowed from a fallback
+            # schema (or shadowed by a temporary table). Read the exact owner.
+            cursor.execute(
+                sql.SQL("SELECT schema_version FROM {} WHERE singleton = TRUE").format(
+                    sql.Identifier(schema, "partition_domain_schema_version")
+                ),
+            )
+            version = cursor.fetchone()
+            return bool(version and str(version[0]) == PARTITION_DOMAIN_SCHEMA_VERSION)
 
     def ensure_schema(self) -> None:
         if self._schema_ensured:
@@ -918,7 +943,7 @@ class PostgresPartitionJobStore(PartitionJobStore):
                     cur.execute("ALTER TABLE partition_job_attempts ADD COLUMN IF NOT EXISTS retry_strategy TEXT")
                     cur.execute("ALTER TABLE partition_job_attempts ADD COLUMN IF NOT EXISTS failure_reason TEXT")
                     cur.execute("ALTER TABLE partition_job_attempts ADD COLUMN IF NOT EXISTS ray_job_id TEXT")
-                    cur.execute("ALTER TABLE partition_batches ADD COLUMN IF NOT EXISTS ingest_status TEXT DEFAULT 'not_ready'")
+                    cur.execute("ALTER TABLE partition_batches ADD COLUMN IF NOT EXISTS ingest_status TEXT")
                     cur.execute("ALTER TABLE partition_batches ADD COLUMN IF NOT EXISTS ingest_job_id TEXT")
                     cur.execute("ALTER TABLE partition_batches ADD COLUMN IF NOT EXISTS ingest_error TEXT")
                     cur.execute("ALTER TABLE partition_batches ADD COLUMN IF NOT EXISTS ingested_at TIMESTAMPTZ")
@@ -940,21 +965,11 @@ class PostgresPartitionJobStore(PartitionJobStore):
                           WHEN data_type = ANY(%s::text[]) THEN 'not_ready'
                           ELSE 'not_supported'
                         END
-                        WHERE data_type = ANY(%s::text[])
-                           OR ingest_status IS NULL
-                           OR (
-                             NOT (data_type = ANY(%s::text[]))
-                             AND ingest_status <> 'not_supported'
-                           )
-                        """
-                        ,
-                        (
-                            sorted(INGEST_TRACKED_DATA_TYPES),
-                            sorted(INGEST_TRACKED_DATA_TYPES),
-                            sorted(INGEST_TRACKED_DATA_TYPES),
-                            sorted(INGEST_TRACKED_DATA_TYPES),
-                        ),
+                        WHERE ingest_status IS NULL
+                        """,
+                        (sorted(INGEST_TRACKED_DATA_TYPES), sorted(INGEST_TRACKED_DATA_TYPES)),
                     )
+                    cur.execute("ALTER TABLE partition_batches ALTER COLUMN ingest_status SET DEFAULT 'not_ready'")
                     cur.execute("CREATE INDEX IF NOT EXISTS idx_partition_batches_status ON partition_batches(status)")
                     cur.execute("CREATE INDEX IF NOT EXISTS idx_partition_batches_type_status ON partition_batches(data_type, status)")
                     cur.execute("CREATE INDEX IF NOT EXISTS idx_partition_assets_batch_status ON partition_assets(batch_id, status)")
@@ -963,7 +978,9 @@ class PostgresPartitionJobStore(PartitionJobStore):
                 # the scheduler tables required by its foreign keys exist.
                 from cube_web.services.partition_domain_schema import apply_schema
 
-                apply_schema(conn)
+                apply_schema(conn, commit=False)
+                if not self._schema_ready(conn):
+                    raise RuntimeError("Partition schema markers are incomplete in the current schema")
                 conn.commit()
             self._schema_ensured = True
 
@@ -980,6 +997,8 @@ class PostgresPartitionJobStore(PartitionJobStore):
             with self._connect() as conn, conn.cursor() as cursor:
                 if not schema_ready(cursor):
                     apply_schema(cursor)
+                    if not schema_ready(cursor):
+                        raise RuntimeError("Partition dispatch schema markers are incomplete in the current schema")
                 conn.commit()
             self._dispatch_schema_ensured = True
 

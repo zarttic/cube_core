@@ -302,12 +302,13 @@ def schema_statements() -> tuple[str, ...]:
     )
 
 
-def apply_schema(connection: Any) -> None:
-    """Apply the forward DDL once."""
+def apply_schema(connection: Any, *, commit: bool = True) -> None:
+    """Apply the forward DDL, optionally as part of the caller's transaction."""
     with connection.cursor() as cursor:
         for statement in schema_statements():
             cursor.execute(statement)
-    connection.commit()
+    if commit:
+        connection.commit()
 
 
 def count_partition_tile_publication_backfill_candidates(connection: Any) -> int:

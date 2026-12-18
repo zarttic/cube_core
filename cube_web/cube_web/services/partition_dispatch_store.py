@@ -41,6 +41,14 @@ def schema_ready(cursor: Any) -> bool:
         """
         SELECT count(*) = 10
           AND to_regclass(format('%I.postprocess_dispatch_reservation', current_schema())) IS NOT NULL
+          AND 3 = (
+              SELECT count(*) FROM pg_catalog.pg_indexes
+              WHERE schemaname = current_schema()
+                AND ((tablename = 'partition_dispatch_queue'
+                      AND indexname = 'idx_partition_dispatch_available')
+                     OR (tablename = 'postprocess_dispatch_reservation'
+                         AND indexname IN ('idx_postprocess_dispatch_one_live','idx_postprocess_dispatch_available')))
+          )
           AND EXISTS (
               SELECT 1 FROM pg_trigger
               WHERE tgrelid = to_regclass(format('%I.partition_dispatch_queue', current_schema()))

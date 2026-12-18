@@ -95,3 +95,24 @@ CUBE_TEST_DISPATCH_DATABASE_DSN='<isolated test database DSN>' \
 质检失败的旧版本不走本入口。
 如果原作业仍在对账、绑定已被替换或调用的是质检重试，不返回受理成功。
 Web 重启后可用同一个 SceneRun 查看新的任务号；不要把重试 HTTP 409 当成另一次已受理提交。
+
+### 多 schema 迁移与并发准入回归（#57）
+
+调度器只用连接的 `current_schema()` 核对调度列、表和索引，版本标记也必须来自该 schema。
+`search_path` 后面的同名对象不能代替缺少的目标对象。已就绪的新 Store 不执行
+`ALTER TABLE`，不会因为邻居 schema 也安装了调度表而做重复迁移。若本 schema 的同名索引
+被建在其他表上，初始化会回滚并明确失败；请确认真实用途后修复索引归属，不要删其他 schema 的对象。
+连接的 `search_path` 应把预定目标放在最前；修复只针对 `current_schema()`，补缺对象不重置已经记录的入库结果。
+
+```bash
+CUBE_TEST_DISPATCH_DATABASE_DSN='<本地可销毁 PostgreSQL DSN>' \
+  PYTHONPATH=cube_encoder:cube_split:cube_web python3.11 -m pytest -q \
+  cube_web/tests/test_partition_dispatch_multischema.py \
+  cube_web/tests/test_partition_dispatch_store.py
+```
+
+预期两个 schema 同时存在时，不会重新写入已安装的版本时间，也不会等待只会阻塞 DDL 的锁；
+目标缺版本、表或索引时，仅修复目标。两种隔离级别下，并发请求在队列上限为 1 时只接受
+一个任务，未接受的尝试会完整回滚；相同调度入口随后只提交获胜任务。此测试连接可丢弃的
+本地数据库且用受控 Ray 客户端。按 #57 复测时，将同一套用例指向临时 openGauss
+7.0.0-RC3 测试库，单独记录结果；普通 PostgreSQL 的结果不能代替此次验收。
