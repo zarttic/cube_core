@@ -8,10 +8,16 @@ import numpy as np
 import pytest
 import rasterio
 from rasterio.transform import from_origin
+from rasterio.windows import Window
 
 from cube_split.jobs.ray_partition_core import (
     AssetRecord,
+    _bbox_intersection,
+    _cover_codes,
+    _dataset_bounds_wgs84,
     _process_local_task_group,
+    _safe_window_from_bounds,
+    _wgs84_to_dataset_bounds,
     build_grid_tasks_driver,
     build_manifest,
     cache_source_cog,
@@ -49,6 +55,22 @@ def _write_projected_tif(path: Path) -> None:
         count=1,
         dtype=data.dtype,
         crs="EPSG:32650",
+        transform=transform,
+    ) as ds:
+        ds.write(data)
+
+
+def _write_geotiff(path: Path, crs: str, transform, width: int = 8, height: int = 8) -> None:
+    data = np.arange(width * height, dtype=np.uint8).reshape((1, height, width))
+    with rasterio.open(
+        path,
+        "w",
+        driver="GTiff",
+        width=width,
+        height=height,
+        count=1,
+        dtype=data.dtype,
+        crs=crs,
         transform=transform,
     ) as ds:
         ds.write(data)
@@ -425,3 +447,170 @@ def test_build_manifest_manifest_requires_four_corners(tmp_path: Path):
 
     with pytest.raises(ValueError, match="corners"):
         build_manifest(tmp_path, manifest_path=manifest)
+
+
+def test_dataset_bounds_wgs84_densifies_curved_projected_edges(tmp_path: Path) -> None:
+    source = tmp_path / "utm31n.tif"
+    _write_geotiff(source, "EPSG:32631", from_origin(300000.0, 5700000.0, 50000.0, 25000.0))
+
+    with rasterio.open(source) as ds:
+        min_lon, min_lat, max_lon, max_lat = _dataset_bounds_wgs84(ds)
+
+    assert min_lon == pytest.approx(0.123708231712, abs=1e-5)
+    assert max_lon == pytest.approx(5.876291768288, abs=1e-5)
+    assert min_lat == pytest.approx(49.619417191888, abs=1e-5)
+    # Four corners stop at 51.415883589; the northern edge itself reaches 51.451182206.
+    assert max_lat == pytest.approx(51.451182205668, abs=1e-4)
+    assert max_lat > 51.44
+
+
+def test_wgs84_to_dataset_bounds_densifies_curved_projected_edges(tmp_path: Path) -> None:
+    source = tmp_path / "utm31n.tif"
+    _write_geotiff(source, "EPSG:32631", from_origin(300000.0, 5700000.0, 50000.0, 25000.0))
+
+    with rasterio.open(source) as ds:
+        left, bottom, right, top = _wgs84_to_dataset_bounds(ds, 0.0, 40.0, 30.0, 60.0)
+
+    assert left == pytest.approx(243900.352029723, abs=0.01)
+    assert right == pytest.approx(2817145.263637497, abs=0.01)
+    assert top == pytest.approx(6961294.066385999, abs=0.01)
+    # Four corners stop at 4432069.056899; the southern edge bends to 4427757.218738.
+    assert bottom == pytest.approx(4427757.218738374, abs=0.01)
+    assert bottom < 4430000.0
+
+
+def test_dataset_bounds_wgs84_unwraps_projected_antimeridian_crossing(tmp_path: Path) -> None:
+    source = tmp_path / "dateline.tif"
+    _write_geotiff(source, "EPSG:3857", from_origin(19900000.0, 1000000.0, 50000.0, 125000.0))
+
+    with rasterio.open(source) as ds:
+        min_lon, min_lat, max_lon, max_lat = _dataset_bounds_wgs84(ds)
+
+    assert min_lon == pytest.approx(178.764741539785, abs=1e-5)
+    assert max_lon == pytest.approx(182.358002676263, abs=1e-5)
+    assert max_lon > 180.0
+    assert max_lon - min_lon < 10.0
+    assert min_lat == pytest.approx(0.0, abs=1e-7)
+    assert max_lat == pytest.approx(8.946573850543, abs=1e-5)
+
+
+def test_bounds_round_trip_across_antimeridian_keeps_local_extent(tmp_path: Path) -> None:
+    source = tmp_path / "utm01n.tif"
+    _write_geotiff(source, "EPSG:32601", from_origin(100000.0, 6000000.0, 50000.0, 25000.0))
+
+    with rasterio.open(source) as ds:
+        min_lon, min_lat, max_lon, max_lat = _dataset_bounds_wgs84(ds)
+        left, bottom, right, top = _wgs84_to_dataset_bounds(ds, min_lon, min_lat, max_lon, max_lat)
+
+    assert max_lon > 180.0 > min_lon
+    assert max_lon - min_lon < 10.0
+    assert left <= 100000.0 + 1e-6
+    assert right >= 500000.0 - 1e-6
+    assert bottom <= 5800000.0 + 1e-6
+    assert top >= 6000000.0 - 1e-6
+    assert right - left < 1000000.0
+
+
+def test_wgs84_to_dataset_bounds_accepts_reversed_longitude_crossing(tmp_path: Path) -> None:
+    source = tmp_path / "utm01n.tif"
+    _write_geotiff(source, "EPSG:32601", from_origin(100000.0, 6000000.0, 50000.0, 25000.0))
+
+    with rasterio.open(source) as ds:
+        continuous = _wgs84_to_dataset_bounds(ds, 178.0, 50.0, 182.0, 52.0)
+        reversed_lons = _wgs84_to_dataset_bounds(ds, 178.0, 50.0, -178.0, 52.0)
+
+    assert continuous == pytest.approx(reversed_lons)
+    assert continuous[0] < continuous[2]
+
+
+def test_bbox_intersection_handles_antimeridian_crossing() -> None:
+    crossing = (178.76, 0.0, 182.36, 9.0)
+
+    assert _bbox_intersection(crossing, (179.0, 1.0, 179.5, 2.0)) == pytest.approx((179.0, 1.0, 179.5, 2.0))
+    assert _bbox_intersection(crossing, (-180.0, 1.0, -179.0, 2.0)) == pytest.approx((-180.0, 1.0, -179.0, 2.0))
+    assert _bbox_intersection(crossing, (0.0, 1.0, 1.0, 2.0)) is None
+
+
+class _RecordingCoverSDK:
+    def __init__(self) -> None:
+        self.bboxes: list[list[float]] = []
+
+    def cover_compact(self, **kwargs: object) -> list[SimpleNamespace]:
+        self.bboxes.append([float(value) for value in kwargs["bbox"]])
+        return [
+            SimpleNamespace(
+                grid_type=kwargs["grid_type"],
+                grid_level=kwargs["requested_grid_level"],
+                space_code=f"cell-{len(self.bboxes)}",
+                topology_code=None,
+            )
+        ]
+
+    def code_to_bbox(self, address: object) -> list[float]:
+        return [0.0, 0.0, 1.0, 1.0]
+
+
+def test_cover_codes_splits_antimeridian_bbox() -> None:
+    sdk = _RecordingCoverSDK()
+
+    covered = _cover_codes(sdk, "geohash", 5, "intersect", 178.7, 0.0, 182.3, 9.0, {})
+
+    assert len(sdk.bboxes) == 2
+    assert sdk.bboxes[0] == pytest.approx([178.7, 0.0, 180.0, 9.0])
+    assert sdk.bboxes[1] == pytest.approx([-180.0, 0.0, -177.7, 9.0])
+    assert len(covered) == 2
+
+
+def _write_unit_grid_tif(path: Path) -> None:
+    _write_geotiff(path, "EPSG:4326", from_origin(0.0, 8.0, 1.0, 1.0))
+
+
+def _window_tuple(win: Window | None) -> tuple[int, int, int, int] | None:
+    if win is None:
+        return None
+    return int(win.col_off), int(win.row_off), int(win.width), int(win.height)
+
+
+def test_safe_window_from_bounds_clips_negative_offset_by_start_and_end(tmp_path: Path) -> None:
+    source = tmp_path / "grid.tif"
+    _write_unit_grid_tif(source)
+
+    with rasterio.open(source) as ds:
+        assert _window_tuple(_safe_window_from_bounds(ds, -2.0, 2.0, 3.0, 6.0)) == (0, 2, 3, 4)
+        assert _window_tuple(_safe_window_from_bounds(ds, -2.0, -3.0, 4.0, 10.0)) == (0, 0, 4, 8)
+
+
+@pytest.mark.parametrize(
+    "bounds",
+    [
+        (-5.0, 2.0, -1.0, 6.0),
+        (9.0, 2.0, 12.0, 6.0),
+        (-2.0, -10.0, 2.0, -1.0),
+        (-2.0, 9.0, 2.0, 12.0),
+        (8.0, 2.0, 10.0, 6.0),
+        (-2.0, 8.0, 2.0, 10.0),
+        (-2.0, -2.0, 2.0, 0.0),
+    ],
+)
+def test_safe_window_from_bounds_returns_none_when_completely_outside(
+    tmp_path: Path,
+    bounds: tuple[float, float, float, float],
+) -> None:
+    source = tmp_path / "grid.tif"
+    _write_unit_grid_tif(source)
+
+    with rasterio.open(source) as ds:
+        assert _safe_window_from_bounds(ds, *bounds) is None
+
+
+def test_safe_window_from_bounds_handles_subpixel_bounds(tmp_path: Path) -> None:
+    source = tmp_path / "grid.tif"
+    _write_unit_grid_tif(source)
+
+    with rasterio.open(source) as ds:
+        # Less than half a pixel snaps to an empty window.
+        assert _safe_window_from_bounds(ds, 2.2, 4.2, 2.5, 4.5) is None
+        # A subpixel sliver crossing the left edge still selects the touched pixel.
+        assert _window_tuple(_safe_window_from_bounds(ds, -0.4, 2.2, 0.6, 5.8)) == (0, 2, 1, 4)
+        # A subpixel window inside one pixel snaps to that pixel.
+        assert _window_tuple(_safe_window_from_bounds(ds, 0.1, 0.1, 0.9, 0.9)) == (0, 7, 1, 1)

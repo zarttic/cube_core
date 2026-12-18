@@ -5,6 +5,7 @@ import errno
 import fcntl
 import hashlib
 import json
+import math
 import os
 import shutil
 import time
@@ -418,14 +419,86 @@ def _prepare_actor_source_groups(
     return prepared_groups
 
 
+_DENSIFY_POINTS = 21
+
+
+def _densify_bounds(
+    left: float,
+    bottom: float,
+    right: float,
+    top: float,
+    points: int = _DENSIFY_POINTS,
+) -> tuple[list[float], list[float]]:
+    count = max(2, int(points))
+    xs: list[float] = []
+    ys: list[float] = []
+    for index in range(count):
+        ratio = index / (count - 1)
+        lon = left + (right - left) * ratio
+        lat = bottom + (top - bottom) * ratio
+        xs.extend((lon, lon, left, right))
+        ys.extend((bottom, top, lat, lat))
+    return xs, ys
+
+
+def _canonical_lon_bounds(min_lon: float, max_lon: float) -> tuple[float, float]:
+    start = float(min_lon)
+    end = float(max_lon)
+    if end < start:
+        end += 360.0
+    if end - start >= 360.0 - 1e-9:
+        return -180.0, 180.0
+    shift = math.floor((start + 180.0) / 360.0) * 360.0
+    return start - shift, end - shift
+
+
+def _wgs84_lon_bounds(lons: list[float]) -> tuple[float, float]:
+    reference = float(lons[0])
+    unwrapped: list[float] = []
+    for value in lons:
+        lon = float(value)
+        while lon - reference > 180.0:
+            lon -= 360.0
+        while lon - reference < -180.0:
+            lon += 360.0
+        unwrapped.append(lon)
+    return _canonical_lon_bounds(min(unwrapped), max(unwrapped))
+
+
+def _longitude_intersection(
+    a_min: float,
+    a_max: float,
+    b_min: float,
+    b_max: float,
+) -> tuple[float, float] | None:
+    a_start, a_end = _canonical_lon_bounds(a_min, a_max)
+    b_start, b_end = _canonical_lon_bounds(b_min, b_max)
+    best: tuple[float, float] | None = None
+    for shift in (-360.0, 0.0, 360.0):
+        low = max(a_start, b_start + shift)
+        high = min(a_end, b_end + shift)
+        if high - low > 1e-12 and (best is None or high - low > best[1] - best[0]):
+            best = (low, high)
+    if best is None:
+        return None
+    return _canonical_lon_bounds(best[0], best[1])
+
+
+def _wgs84_lon_segments(min_lon: float, max_lon: float) -> list[tuple[float, float]]:
+    start, end = _canonical_lon_bounds(min_lon, max_lon)
+    if end <= 180.0:
+        return [(start, end)]
+    return [(start, 180.0), (-180.0, end - 360.0)]
+
+
 def _dataset_bounds_wgs84(ds: rasterio.DatasetReader) -> tuple[float, float, float, float]:
     b = ds.bounds
     if ds.crs and str(ds.crs).upper() != "EPSG:4326":
         transformer = Transformer.from_crs(ds.crs, "EPSG:4326", always_xy=True)
-        xs = [b.left, b.left, b.right, b.right]
-        ys = [b.bottom, b.top, b.bottom, b.top]
+        xs, ys = _densify_bounds(b.left, b.bottom, b.right, b.top)
         lons, lats = transformer.transform(xs, ys)
-        return min(lons), min(lats), max(lons), max(lats)
+        min_lon, max_lon = _wgs84_lon_bounds(lons)
+        return min_lon, min(lats), max_lon, max(lats)
     return b.left, b.bottom, b.right, b.top
 
 
@@ -433,12 +506,14 @@ def _bbox_intersection(
     a: list[float] | tuple[float, float, float, float],
     b: list[float] | tuple[float, float, float, float],
 ) -> tuple[float, float, float, float] | None:
-    min_lon = max(float(a[0]), float(b[0]))
     min_lat = max(float(a[1]), float(b[1]))
-    max_lon = min(float(a[2]), float(b[2]))
     max_lat = min(float(a[3]), float(b[3]))
-    if min_lon >= max_lon or min_lat >= max_lat:
+    if min_lat >= max_lat:
         return None
+    lon_bounds = _longitude_intersection(float(a[0]), float(a[2]), float(b[0]), float(b[2]))
+    if lon_bounds is None:
+        return None
+    min_lon, max_lon = lon_bounds
     return min_lon, min_lat, max_lon, max_lat
 
 
@@ -498,21 +573,26 @@ def _cover_codes(
     max_lat: float,
     bbox_cache: dict[str, list[float]],
 ) -> list[tuple[GridAddress, list[float]]]:
-    cells = sdk.cover_compact(
-        grid_type=grid_type,
-        requested_grid_level=grid_level,
-        cover_mode=cover_mode,
-        bbox=[min_lon, min_lat, max_lon, max_lat],
-        crs="EPSG:4326",
-    )
     covered: list[tuple[GridAddress, list[float]]] = []
-    for cell in cells:
-        cache_key = cell.topology_code or f"{cell.grid_type}:{cell.grid_level}:{cell.space_code}"
-        bbox = bbox_cache.get(cache_key)
-        if bbox is None:
-            bbox = sdk.code_to_bbox(address=cell)
-            bbox_cache[cache_key] = bbox
-        covered.append((cell, bbox))
+    seen: set[str] = set()
+    for segment_min_lon, segment_max_lon in _wgs84_lon_segments(min_lon, max_lon):
+        cells = sdk.cover_compact(
+            grid_type=grid_type,
+            requested_grid_level=grid_level,
+            cover_mode=cover_mode,
+            bbox=[segment_min_lon, min_lat, segment_max_lon, max_lat],
+            crs="EPSG:4326",
+        )
+        for cell in cells:
+            cache_key = cell.topology_code or f"{cell.grid_type}:{cell.grid_level}:{cell.space_code}"
+            if cache_key in seen:
+                continue
+            seen.add(cache_key)
+            bbox = bbox_cache.get(cache_key)
+            if bbox is None:
+                bbox = sdk.code_to_bbox(address=cell)
+                bbox_cache[cache_key] = bbox
+            covered.append((cell, bbox))
     return covered
 
 
@@ -592,21 +672,24 @@ def _wgs84_to_dataset_bounds(
     max_lat: float,
     transformer: Transformer | None = None,
 ) -> tuple[float, float, float, float]:
-    if transformer is not None:
-        xs = [min_lon, min_lon, max_lon, max_lon]
-        ys = [min_lat, max_lat, min_lat, max_lat]
-        px, py = transformer.transform(xs, ys)
-        return min(px), min(py), max(px), max(py)
-    if ds.crs and str(ds.crs).upper() != "EPSG:4326":
-        return _wgs84_to_dataset_bounds(
-            ds,
-            min_lon,
-            min_lat,
-            max_lon,
-            max_lat,
-            transformer=Transformer.from_crs("EPSG:4326", ds.crs, always_xy=True),
-        )
-    return min_lon, min_lat, max_lon, max_lat
+    start_lon = float(min_lon)
+    end_lon = float(max_lon)
+    if end_lon < start_lon:
+        end_lon += 360.0
+    if transformer is None:
+        if ds.crs and str(ds.crs).upper() != "EPSG:4326":
+            transformer = Transformer.from_crs("EPSG:4326", ds.crs, always_xy=True)
+        else:
+            return start_lon, float(min_lat), end_lon, float(max_lat)
+
+    sample_xs: list[float] = []
+    sample_ys: list[float] = []
+    for segment_min_lon, segment_max_lon in _wgs84_lon_segments(start_lon, end_lon):
+        xs, ys = _densify_bounds(segment_min_lon, float(min_lat), segment_max_lon, float(max_lat))
+        sample_xs.extend(xs)
+        sample_ys.extend(ys)
+    px, py = transformer.transform(sample_xs, sample_ys)
+    return min(px), min(py), max(px), max(py)
 
 
 def _safe_window_from_bounds(ds: rasterio.DatasetReader, left: float, bottom: float, right: float, top: float) -> Optional[Window]:
@@ -614,12 +697,26 @@ def _safe_window_from_bounds(ds: rasterio.DatasetReader, left: float, bottom: fl
         return None
 
     win = rasterio.windows.from_bounds(left=left, bottom=bottom, right=right, top=top, transform=ds.transform)
-    rounded = win.round_offsets().round_lengths()
+    col_start = max(0.0, float(win.col_off))
+    row_start = max(0.0, float(win.row_off))
+    col_stop = min(float(ds.width), float(win.col_off) + float(win.width))
+    row_stop = min(float(ds.height), float(win.row_off) + float(win.height))
+    if not (col_start < col_stop and row_start < row_stop):
+        return None
+
+    rounded = Window(
+        col_off=col_start,
+        row_off=row_start,
+        width=col_stop - col_start,
+        height=row_stop - row_start,
+    ).round_offsets().round_lengths()
 
     col_off = max(0, int(rounded.col_off))
     row_off = max(0, int(rounded.row_off))
-    width = int(min(ds.width - col_off, max(0, int(rounded.width))))
-    height = int(min(ds.height - row_off, max(0, int(rounded.height))))
+    col_end = min(ds.width, int(rounded.col_off) + int(rounded.width))
+    row_end = min(ds.height, int(rounded.row_off) + int(rounded.height))
+    width = col_end - col_off
+    height = row_end - row_off
 
     if width <= 0 or height <= 0:
         return None
