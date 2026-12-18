@@ -171,3 +171,67 @@ def test_degenerate_cell_size_does_not_divide_by_zero(monkeypatch, env) -> None:
 
     assert plan.chunk_count >= 1
     assert plan.shard_width > 0 and plan.shard_height > 0
+
+def test_iter_shards_exact_division_has_no_drift_sliver() -> None:
+    bbox = [0.0, 0.0, 1.0, 1.0]
+    shards = list(iter_shards(bbox, 0.1, 0.1))
+
+    # Repeated addition of 0.1 stops at 0.9999999999999999 and used to add an 11th sliver.
+    assert len(shards) == 100
+    assert all(shard[2] > shard[0] and shard[3] > shard[1] for shard in shards)
+    assert sum(_bbox_area(shard) for shard in shards) == pytest.approx(_bbox_area(bbox))
+    assert max(shard[2] for shard in shards) == bbox[2]
+    assert max(shard[3] for shard in shards) == bbox[3]
+
+
+def test_iter_shards_non_divisible_span_tiles_with_last_remainder() -> None:
+    bbox = [10.3, -5.2, 11.3, -3.7]  # 1.0 x 1.5 degrees
+    shards = list(iter_shards(bbox, 0.3, 0.4))
+
+    assert len(shards) == math.ceil(1.0 / 0.3) * math.ceil(1.5 / 0.4) == 16
+    assert all(shard[2] > shard[0] and shard[3] > shard[1] for shard in shards)
+    assert min(shard[0] for shard in shards) == bbox[0]
+    assert min(shard[1] for shard in shards) == bbox[1]
+    assert max(shard[2] for shard in shards) == bbox[2]
+    assert max(shard[3] for shard in shards) == bbox[3]
+    assert sum(_bbox_area(shard) for shard in shards) == pytest.approx(_bbox_area(bbox))
+
+
+@pytest.mark.parametrize("mode", ["auto", "legacy"])
+def test_plan_shard_and_chunk_counts_match_actual_shards(env, mode) -> None:
+    bbox = [0.0, 0.0, 11.0, 7.0]
+    if mode == logical_sharding.LEGACY_MODE:
+        env["CUBE_LOGICAL_SHARD_DEGREES"] = "0.7"
+    plan = plan_logical_shards(
+        sdk=_FakeSDK(cell_degrees=0.4), bbox=bbox, grid_type="mgrs", grid_level=0, bands=1,
+        shards_per_task=4, parallelism=2, mode=mode,
+    )
+    shards = list(iter_shards(bbox, plan.shard_width, plan.shard_height))
+
+    assert plan.shard_count == plan.shards_x * plan.shards_y
+    assert len(shards) == plan.shard_count
+    assert plan.chunk_count == math.ceil(len(shards) / 4)
+    assert sum(_bbox_area(shard) for shard in shards) == pytest.approx(_bbox_area(bbox))
+
+
+@pytest.mark.parametrize("mode", ["auto", "legacy"])
+def test_narrow_extent_plan_matches_iter_shards(env, mode) -> None:
+    bbox = [116.0, 39.0, 116.0000000001, 39.0000000001]
+    if mode == logical_sharding.LEGACY_MODE:
+        env["CUBE_LOGICAL_SHARD_DEGREES"] = "4e-11"
+        cell_degrees = 0.9
+    else:
+        cell_degrees = 1e-11
+    plan = plan_logical_shards(
+        sdk=_FakeSDK(cell_degrees=cell_degrees), bbox=bbox, grid_type="mgrs", grid_level=0, bands=1,
+        shards_per_task=4, parallelism=2, mode=mode,
+    )
+    shards = list(iter_shards(bbox, plan.shard_width, plan.shard_height))
+
+    assert plan.shard_width < 1e-9 and plan.shard_height < 1e-9
+    assert len(shards) == plan.shard_count > 1
+    assert plan.chunk_count == math.ceil(len(shards) / 4)
+    assert all(shard[2] > shard[0] and shard[3] > shard[1] for shard in shards)
+    assert min(shard[0] for shard in shards) == bbox[0]
+    assert max(shard[2] for shard in shards) == bbox[2]
+    assert sum(_bbox_area(shard) for shard in shards) == pytest.approx(_bbox_area(bbox))

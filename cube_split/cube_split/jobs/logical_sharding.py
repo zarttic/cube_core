@@ -159,6 +159,23 @@ def _analytic_cell_degrees(grid_type: str, grid_level: int, lat: float) -> tuple
         return side_km / (111.32 * cos_lat), side_km / 110.57
     return 360.0 / (2 ** level), 180.0 / (2 ** level)
 
+def _axis_shard_count(span: float, size: float) -> int:
+    """Intervals of at most ``size`` that cover ``span``.
+
+    ``span / size`` can land a few ulps above a whole number even when the two values
+    are mathematically an exact multiple (for example a shard width derived as
+    ``span / n``).  Snapping those near-integer ratios keeps the planner and
+    ``iter_shards`` in agreement and avoids a hairline extra shard.
+    """
+    if span <= 0.0 or size <= 0.0:
+        return 0
+    ratio = span / size
+    nearest = round(ratio)
+    if nearest >= 1 and abs(ratio - nearest) <= 8.0 * math.ulp(ratio):
+        return int(nearest)
+    return max(1, int(math.ceil(ratio)))
+
+
 
 def plan_logical_shards(
     *,
@@ -175,8 +192,12 @@ def plan_logical_shards(
 ) -> LogicalShardPlan:
     """Decide the shard grid for one logical partition extent."""
     west, south, east, north = (float(value) for value in bbox)
-    span_x = max(east - west, 1e-9)
-    span_y = max(north - south, 1e-9)
+    raw_span_x = east - west
+    raw_span_y = north - south
+    # Keep a positive planning span for degenerate extents, but never inflate a real
+    # narrow extent: the shard grid must match what iter_shards tiles.
+    span_x = raw_span_x if raw_span_x > 0.0 else 1e-9
+    span_y = raw_span_y if raw_span_y > 0.0 else 1e-9
     per_task = max(1, int(shards_per_task))
     resolved_mode = (mode or shard_mode()).strip().lower()
     rows_per_cell = 1 + 2 * max(1, int(bands))
@@ -185,8 +206,8 @@ def plan_logical_shards(
         degrees = _env_float("CUBE_LOGICAL_SHARD_DEGREES", DEFAULT_SHARD_DEGREES)
         if degrees > 10:
             degrees = DEFAULT_SHARD_DEGREES
-        shards_x = max(1, math.ceil(span_x / degrees))
-        shards_y = max(1, math.ceil(span_y / degrees))
+        shards_x = max(1, _axis_shard_count(span_x, degrees))
+        shards_y = max(1, _axis_shard_count(span_y, degrees))
         cell_x, cell_y = measure_cell_degrees(sdk, grid_type=grid_type, grid_level=grid_level, lon=(west + east) / 2, lat=(south + north) / 2)
         cells = _estimate_cells(span_x, span_y, cell_x, cell_y)
         return LogicalShardPlan(
@@ -301,17 +322,25 @@ def iter_shards(
     west, south, east, north = (float(value) for value in bbox)
     if not -180 <= west <= 180 or not -180 <= east <= 180 or not -90 <= south <= 90 or not -90 <= north <= 90 or west > east or south > north:
         raise ValueError("logical chunk source bbox must be a non-wrapping WGS84 bbox")
-    width = max(float(shard_width), 1e-9)
-    height = max(float(shard_height), 1e-9)
-    lat = south
-    while lat < north:
-        next_lat = min(north, lat + height)
-        lon = west
-        while lon < east:
-            next_lon = min(east, lon + width)
-            yield lon, lat, next_lon, next_lat
-            lon = next_lon
-        lat = next_lat
+    span_x = east - west
+    span_y = north - south
+    width = float(shard_width)
+    height = float(shard_height)
+    if not math.isfinite(width) or width <= 0.0:
+        width = span_x if span_x > 0.0 else 1.0
+    if not math.isfinite(height) or height <= 0.0:
+        height = span_y if span_y > 0.0 else 1.0
+    columns = _axis_shard_count(span_x, width)
+    rows = _axis_shard_count(span_y, height)
+    # Compute every boundary from the origin instead of accumulating steps: repeated
+    # addition drifts and can add or drop a hairline shard at the far edge.
+    for row in range(rows):
+        lat0 = south if row == 0 else min(north, south + row * height)
+        lat1 = north if row == rows - 1 else min(north, south + (row + 1) * height)
+        for column in range(columns):
+            lon0 = west if column == 0 else min(east, west + column * width)
+            lon1 = east if column == columns - 1 else min(east, west + (column + 1) * width)
+            yield lon0, lat0, lon1, lat1
 
 
 def existing_cells_estimate(sdk: Any, *, grid_type: str, grid_level: int, bbox: list[float] | tuple[float, float, float, float]) -> int:
