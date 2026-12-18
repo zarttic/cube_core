@@ -9,6 +9,14 @@ from typing import Any, Callable
 
 
 @dataclass(frozen=True)
+class RayCapacityNode:
+    node_id: str
+    ip_address: str
+    total_slots: int
+    available_slots: int
+
+
+@dataclass(frozen=True)
 class RayCapacity:
     """Only nodes eligible for this task shape; demand is cluster-wide."""
 
@@ -17,6 +25,7 @@ class RayCapacity:
     total_slots: int
     available_slots: int
     pending_task_bundles: int
+    nodes: tuple[RayCapacityNode, ...] = ()
 
 
 def _positive(value: object) -> float:
@@ -38,6 +47,7 @@ def task_capacity(status: Any, options: dict[str, Any]) -> RayCapacity:
     total_cpu = available_cpu = 0.0
     total_slots = available_slots = 0
     seen: set[str] = set()
+    eligible: list[RayCapacityNode] = []
     for node in (*status.active_nodes, *status.idle_nodes):
         if not node.node_id or node.node_id in seen or node.node_status not in {"RUNNING", "IDLE"}:
             continue
@@ -56,12 +66,13 @@ def task_capacity(status: Any, options: dict[str, Any]) -> RayCapacity:
         available_cpu += free["CPU"]
         total_slots += slots
         available_slots += free_slots
+        eligible.append(RayCapacityNode(node.node_id, str(getattr(node, "ip_address", "") or ""), slots, free_slots))
     pending = sum(
         max(0, request.count)
         for demand in status.resource_demands.ray_task_actor_demand
         for request in demand.bundles_by_count
     )
-    return RayCapacity(total_cpu, available_cpu, total_slots, available_slots, pending)
+    return RayCapacity(total_cpu, available_cpu, total_slots, available_slots, pending, tuple(eligible))
 
 
 def read_ray_capacity(ray: Any, options: dict[str, Any]) -> RayCapacity:

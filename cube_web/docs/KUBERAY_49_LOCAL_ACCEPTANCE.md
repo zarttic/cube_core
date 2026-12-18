@@ -86,3 +86,21 @@ dry-run 成功不证明扩缩容已生效。确认对象仍是隔离集群且队
 应用；资源版本变化会导致 patch 失败，重新读取快照，不要删除并发检查后重试。回滚时用最新
 快照和预先保存的旧字段（原本未设的字段需移除），先排空隔离工作，再执行 server dry-run。
 始终保留 apply 前后的版本、Worker 实际领取任务和闲置缩回记录。
+
+## #54 实体剖分的弹性局部性试验
+
+只在隔离观察中同时设置 `CUBE_ENTITY_CAPACITY_REFRESH_SECONDS=5`、
+`CUBE_ENTITY_ELASTIC_LOCALITY=1` 和测试节点对应的
+`CUBE_ENTITY_PREFERRED_NODE_CIDRS`。未显式开启时保留原行为。
+先选同一四波段场景，对比默认调度、原固定偏好和动态偏好；固定任务投递上限和缓存条件。
+在近端 Worker 饱和时注册同样符合资源要求的远端 Worker。下一次容量刷新后，有空闲槽位的
+近端优先；近端满时才给可用的远端节点软提示。当前没有可用节点或观测丢失时不固定到旧
+节点，普通任务需求继续交给 Ray。动态模式在 Ray 2.55 上允许偏好节点变忙后溢出；
+若 Ray 不支持这个选项就不加亲和限制，避免陈旧快照把新任务困在忙节点。
+缩容只影响后续派发，不取消已有引用。
+
+`ray_locality_hint_near`、`ray_locality_hint_spill` 和 `ray_locality_default` 是
+Driver 的选择计数，**不是实际执行节点或性能结果**。用 Ray 实际任务/Worker 记录核对新
+节点是否接活，另记缓存命中、MinIO 下载量、长尾和逐景结果一致性。此功能没给部署端写
+节点地址，也不代替 #52 的多 Driver 全局预算。关闭 `CUBE_ENTITY_ELASTIC_LOCALITY`
+后新 Job 回到原路径。

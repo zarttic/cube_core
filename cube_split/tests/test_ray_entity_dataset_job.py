@@ -433,9 +433,10 @@ class _FakeRemote:
 
 
 class _FakeNodeAffinityStrategy:
-    def __init__(self, *, node_id: str, soft: bool = False) -> None:
+    def __init__(self, *, node_id: str, soft: bool = False, _spill_on_unavailable: bool = False) -> None:
         self.node_id = node_id
         self.soft = soft
+        self._spill_on_unavailable = _spill_on_unavailable
 
 
 class _FakeSchedulerRay:
@@ -1262,6 +1263,56 @@ def test_entity_scheduler_refreshes_while_waiting_and_dispatches_to_added_slots(
     assert attrs["ray_eligible_slots_total"] == 8
     assert attrs["ray_capacity_refreshes"] == 2
     assert attrs["in_flight_peak"] == 3
+
+
+def test_entity_dynamic_locality_spills_and_drops_hints_when_slots_are_used(monkeypatch):
+    from cube_split.jobs.ray_capacity import RayCapacity, RayCapacityNode
+
+    monkeypatch.setenv("CUBE_ENTITY_CAPACITY_REFRESH_SECONDS", "1")
+    monkeypatch.setenv("CUBE_ENTITY_ELASTIC_LOCALITY", "1")
+    monkeypatch.setenv("CUBE_ENTITY_PREFERRED_NODE_CIDRS", "192.0.2.0/24")
+    monkeypatch.setenv("CUBE_ENTITY_MAX_IN_FLIGHT", "3")
+    monkeypatch.setenv("CUBE_ENTITY_ADAPTIVE_SUBDIVISION", "0")
+    monkeypatch.setenv("CUBE_ENTITY_RAY_PARALLELISM", "4")
+    monkeypatch.setattr(
+        entity_module, "read_ray_capacity",
+        lambda _ray, _options: RayCapacity(3, 2, 3, 2, 0, (
+            RayCapacityNode("near", "192.0.2.1", 1, 1),
+            RayCapacityNode("new", "198.51.100.1", 1, 1),
+            RayCapacityNode("busy", "198.51.100.2", 1, 0),
+        )),
+    )
+    ray = _FakeSchedulerRay()
+    monkeypatch.setitem(sys.modules, "ray", ray)
+    _install_multi_asset_cover(monkeypatch)
+    outcomes = run_entity_dataset_jobs([_multi_asset_payload("dynamic-locality", asset_count=1)], None)
+    hints = [options.get("scheduling_strategy") for options in ray.remote_handle.options_log]
+    assert [hint.node_id if hint else None for hint in hints[:3]] == ["near", "new", None]
+    assert all(hint.soft and hint._spill_on_unavailable for hint in hints if hint)
+    attrs = outcomes[0]["result"]["timings"]["batch_driver"]["attributes"]
+    assert attrs["in_flight_peak"] == 3
+
+
+def test_dynamic_locality_uses_installed_ray_spill_flag_and_fails_open_to_default():
+    from ray.util import scheduling_strategies
+
+    node = "ab" * 28
+    current = SimpleNamespace(util=SimpleNamespace(scheduling_strategies=scheduling_strategies))
+    dynamic = entity_module._entity_node_affinity_strategy(current, node, spill_if_busy=True)
+    legacy = entity_module._entity_node_affinity_strategy(current, node)
+    assert dynamic.soft and dynamic._spill_on_unavailable
+    assert legacy.soft and not legacy._spill_on_unavailable
+
+    class EarlierRayStrategy:
+        def __init__(self, *, node_id, soft):
+            self.node_id = node_id
+            self.soft = soft
+
+    old = SimpleNamespace(util=SimpleNamespace(
+        scheduling_strategies=SimpleNamespace(NodeAffinitySchedulingStrategy=EarlierRayStrategy)
+    ))
+    assert entity_module._entity_node_affinity_strategy(old, node, spill_if_busy=True) is None
+    assert entity_module._entity_node_affinity_strategy(old, node).soft
 
 
 def test_entity_scheduler_obeys_hard_cap_and_explicit_limits(monkeypatch) -> None:

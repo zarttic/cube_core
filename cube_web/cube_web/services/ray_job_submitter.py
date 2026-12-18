@@ -125,6 +125,7 @@ class RayJobPartitionSubmitter:
             "CUBE_ENTITY_MINIO_PARALLEL_UPLOADS",
             "CUBE_ENTITY_NODE_RESOURCE",
             "CUBE_ENTITY_PREFERRED_NODE_CIDRS",
+            "CUBE_ENTITY_ELASTIC_LOCALITY",
             "CUBE_ENTITY_READ_BLOCK_PIXELS",
             "CUBE_ENTITY_TILE_TMP_DIR",
             "CUBE_SOURCE_CACHE_DIR",

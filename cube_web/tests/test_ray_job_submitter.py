@@ -73,6 +73,7 @@ def test_submit_propagates_ray_batch_runtime_options(monkeypatch) -> None:
         "CUBE_ENTITY_MINIO_PARALLEL_UPLOADS": "1",
         "CUBE_ENTITY_NODE_RESOURCE": "cube_partition_worker_large",
         "CUBE_ENTITY_PREFERRED_NODE_CIDRS": "192.0.2.0/24",
+        "CUBE_ENTITY_ELASTIC_LOCALITY": "1",
         "CUBE_ENTITY_MAX_IN_FLIGHT": "6",
         "CUBE_ENTITY_WAIT_TIMEOUT_SECONDS": "0.5",
         "CUBE_ENTITY_CAPACITY_REFRESH_SECONDS": "5",
@@ -102,6 +103,7 @@ def test_submit_propagates_ray_batch_runtime_options(monkeypatch) -> None:
     assert env_vars["CUBE_ENTITY_MINIO_PARALLEL_UPLOADS"] == "1"
     assert env_vars["CUBE_ENTITY_NODE_RESOURCE"] == "cube_partition_worker_large"
     assert env_vars["CUBE_ENTITY_PREFERRED_NODE_CIDRS"] == "192.0.2.0/24"
+    assert env_vars["CUBE_ENTITY_ELASTIC_LOCALITY"] == "1"
     assert env_vars["CUBE_ENTITY_MAX_IN_FLIGHT"] == "6"
     assert env_vars["CUBE_ENTITY_WAIT_TIMEOUT_SECONDS"] == "0.5"
     assert env_vars["CUBE_ENTITY_CAPACITY_REFRESH_SECONDS"] == "5"

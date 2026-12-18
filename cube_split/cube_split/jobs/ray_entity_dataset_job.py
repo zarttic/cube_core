@@ -25,6 +25,7 @@ from urllib.parse import urlparse
 from cube_split import runtime_config
 from cube_split.jobs.cancellation import PartitionCancelledError
 from cube_split.jobs.ray_capacity import RayCapacityPoll, read_ray_capacity
+from cube_split.jobs.ray_entity_locality import preferred_target
 from cube_split.logging_config import ray_logging_level
 from cube_split.partition_timing import TimingRecorder
 
@@ -200,7 +201,7 @@ def _entity_preferred_node_selector(
     return _EntityPreferredNodeSelector(matched)
 
 
-def _entity_node_affinity_strategy(ray: Any, node_id: str) -> Any | None:
+def _entity_node_affinity_strategy(ray: Any, node_id: str, *, spill_if_busy: bool = False) -> Any | None:
     """Build a soft Ray node affinity strategy for one entity task."""
     strategy_cls = getattr(
         getattr(getattr(ray, "util", None), "scheduling_strategies", None),
@@ -214,6 +215,8 @@ def _entity_node_affinity_strategy(ray: Any, node_id: str) -> Any | None:
             return None
         strategy_cls = NodeAffinitySchedulingStrategy
     try:
+        if spill_if_busy:
+            return strategy_cls(node_id=node_id, soft=True, _spill_on_unavailable=True)
         return strategy_cls(node_id=node_id, soft=True)
     except Exception:
         return None
@@ -2038,7 +2041,11 @@ def run_entity_dataset_jobs(
         timing.set_attribute("batch_unit_count", len(payloads))
 
     execute_fn = ray.remote(_execute_raster_dataset)
-    preferred_nodes = _entity_preferred_node_selector(ray, options)
+    dynamic_locality = capacity_poll is not None and runtime_config.bool_option(
+        runtime_config.env_text("CUBE_ENTITY_ELASTIC_LOCALITY", "0"), default=False
+    )
+    locality_networks = _entity_preferred_node_cidrs() if dynamic_locality else []
+    preferred_nodes = None if dynamic_locality else _entity_preferred_node_selector(ray, options)
     unit_to_group: dict[int, int] = {
         unit_index: group_index
         for group_index, group in enumerate(groups)
@@ -2094,6 +2101,7 @@ def run_entity_dataset_jobs(
         cancellation_check=cancellation_check,
     )
     pending: dict[Any, dict[str, Any]] = {}
+    affinity_hints: dict[Any, str] = {}
     exhausted = False
     peak_in_flight = 0
     planning_elapsed = 0.0
@@ -2145,13 +2153,32 @@ def run_entity_dataset_jobs(
                 if execution_started is None:
                     execution_started = perf_counter()
                 task_options = options
-                if preferred_nodes is not None:
-                    strategy = _entity_node_affinity_strategy(ray, preferred_nodes.next_node_id())
+                target_node: str | None = None
+                route: str | None = None
+                if dynamic_locality and capacity_poll is not None:
+                    # Retain hints only for live references. A hint is not a
+                    # placement guarantee: Ray may choose a different node.
+                    for stale_ref in affinity_hints.keys() - pending.keys():
+                        affinity_hints.pop(stale_ref)
+                    target = preferred_target(capacity_poll.snapshot, locality_networks, affinity_hints.values())
+                    if target is not None:
+                        target_node, route = target
+                elif preferred_nodes is not None:
+                    target_node = preferred_nodes.next_node_id()
+                if target_node is not None:
+                    strategy = _entity_node_affinity_strategy(ray, target_node, spill_if_busy=dynamic_locality)
                     if strategy is not None:
                         task_options = {**options, "scheduling_strategy": strategy}
+                    else:
+                        target_node = None
+                if dynamic_locality:
+                    counter = f"ray_locality_hint_{route}" if target_node is not None else "ray_locality_default"
+                    batch_timing.add_counter(counter)
                 with batch_timing.phase("ray.task_submit"):
                     reference = execute_fn.options(**task_options).remote(task_payload)
                 pending[reference] = meta
+                if dynamic_locality and target_node is not None:
+                    affinity_hints[reference] = target_node
                 peak_in_flight = max(peak_in_flight, len(pending))
                 batch_timing.add_counter("ray_task_submit_count")
             _cancel_failed_group_pending(ray, pending, group_errors)
@@ -2178,6 +2205,7 @@ def run_entity_dataset_jobs(
                 if reference not in pending:
                     continue
                 meta = pending.pop(reference)
+                affinity_hints.pop(reference, None)
                 group_index = meta["group_index"]
                 try:
                     with batch_timing.phase("ray.result_get"):

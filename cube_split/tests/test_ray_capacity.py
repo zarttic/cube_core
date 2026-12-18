@@ -2,7 +2,7 @@ from types import SimpleNamespace
 
 import pytest
 
-from cube_split.jobs.ray_capacity import RayCapacity, RayCapacityPoll, read_ray_capacity, task_capacity
+from cube_split.jobs.ray_capacity import RayCapacity, RayCapacityNode, RayCapacityPoll, read_ray_capacity, task_capacity
 
 
 def node(name, state, total, available=None):
@@ -30,7 +30,7 @@ def test_capacity_requires_cpu_and_slot_on_same_healthy_node():
             ray_task_actor_demand=[SimpleNamespace(bundles_by_count=[SimpleNamespace(count=3)])]
         ),
     )
-    assert task_capacity(status, {"num_cpus": 1, "resources": {slot: 1}}) == RayCapacity(10, 7, 4, 2, 3)
+    assert task_capacity(status, {"num_cpus": 1, "resources": {slot: 1}}) == RayCapacity(10, 7, 4, 2, 3, (RayCapacityNode("matching", "", 2, 0), RayCapacityNode("new", "", 2, 2)))
     assert task_capacity(status, {"num_cpus": 1, "resources": {"wrong": 1}}).total_slots == 0
 
 
@@ -123,6 +123,7 @@ def test_ray_255_reply_uses_existing_client_with_a_one_second_rpc_timeout():
         row = reply.cluster_resource_state.node_states.add()
         row.node_id = bytes([i + 1]) * 28
         row.status = mode
+        row.node_ip_address = f"192.0.2.{i+10}"
         row.total_resources.update({"CPU": 2, "slot": 1})
         row.available_resources.update({"CPU": 2, "slot": 1})
 
@@ -133,4 +134,6 @@ def test_ray_255_reply_uses_existing_client_with_a_one_second_rpc_timeout():
     client = SimpleNamespace(get_cluster_status=get_status)
     context = SimpleNamespace(worker=SimpleNamespace(gcs_client=client))
     ray = SimpleNamespace(get_runtime_context=lambda: context)
-    assert read_ray_capacity(ray, {"resources": {"slot": 1}}) == RayCapacity(4, 4, 2, 2, 0)
+    result = read_ray_capacity(ray, {"resources": {"slot": 1}})
+    assert (result.total_cpu, result.available_cpu, result.total_slots, result.available_slots) == (4, 4, 2, 2)
+    assert [node.ip_address for node in result.nodes] == ["192.0.2.10", "192.0.2.11"]
