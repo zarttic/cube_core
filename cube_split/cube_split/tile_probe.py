@@ -5,7 +5,7 @@ from dataclasses import dataclass
 from typing import Any, Iterable, Mapping
 from urllib import request
 
-TRACE_URL = "http://10.3.100.182:6000/api/v1/traces"
+TRACE_URL = "http://10.136.1.14:6000/api/v1/traces"
 TRACE_TIMEOUT_SEC = 2.0
 TRACE_BATCH_SIZE = 200
 
