@@ -2,7 +2,11 @@
 
 from __future__ import annotations
 
+import os
 import sys
+import time
+from datetime import UTC, datetime
+from types import SimpleNamespace
 
 import pytest
 
@@ -16,12 +20,14 @@ from cube_split.jobs.ray_entity_dataset_job import (
     _entity_task_options,
     _group_entity_payloads,
     _normalize_wgs84_bbox,
+    _parse_utc_timestamp,
     _plan_entity_tasks,
     _sha256_file,
     _sha256_file_cached,
     _source_band_index,
     _time_bucket,
     _wait_for_ray_result,
+    run_dataset_on_ray,
     run_entity_dataset_jobs,
 )
 
@@ -53,6 +59,37 @@ def entity_env(monkeypatch):
 
 def test_time_bucket_uses_utc_date() -> None:
     assert _time_bucket("2026-07-21T07:15:25+08:00", "day") == "20260720"
+
+
+def test_time_bucket_boundaries_treat_naive_as_utc() -> None:
+    assert _time_bucket("2026-07-21T00:15:25+08:00", "hour") == "2026072016"
+    assert _time_bucket("2026-07-21T23:30:00-05:00", "day") == "20260722"
+    assert _time_bucket("2026-07-31T23:59:59-01:00", "month") == "202608"
+    assert _time_bucket("2026-07-21T23:59:59", "second") == "20260721235959"
+    assert _time_bucket("2026-07-21T23:30:00Z", "day") == "20260721"
+    assert _time_bucket("2026-07-21T23:30:00", "day") == "20260721"
+    assert _parse_utc_timestamp("2026-07-21T07:15:25+08:00") == datetime(2026, 7, 20, 23, 15, 25, tzinfo=UTC)
+    parsed = _parse_utc_timestamp("2026-07-21T07:15:25")
+    assert parsed.tzinfo is UTC
+    assert parsed == datetime(2026, 7, 21, 7, 15, 25, tzinfo=UTC)
+
+
+def test_entity_naive_time_does_not_depend_on_machine_timezone() -> None:
+    assert _time_bucket("2026-07-21T01:30:00", "day") == "20260721"
+    if not hasattr(time, "tzset"):
+        return
+    previous = os.environ.get("TZ")
+    os.environ["TZ"] = "Pacific/Kiritimati"
+    time.tzset()
+    try:
+        assert _time_bucket("2026-07-21T01:30:00", "day") == "20260721"
+        assert _parse_utc_timestamp("2026-07-21T01:30:00").hour == 1
+    finally:
+        if previous is None:
+            os.environ.pop("TZ", None)
+        else:
+            os.environ["TZ"] = previous
+        time.tzset()
 
 
 def test_normalize_wgs84_bbox_clamps_raster_edges() -> None:
@@ -1005,3 +1042,321 @@ def test_entity_scheduler_cancels_pending_refs_when_wait_raises(monkeypatch) -> 
         run_entity_dataset_jobs([payload], None)
 
     assert len(ray_obj.cancelled) == len(ray_obj.submitted)
+
+
+class _MissingMinioObject(Exception):
+    code = "NoSuchKey"
+
+
+class _EntityWorkerSDK:
+    def __init__(self) -> None:
+        self.st_calls: list[tuple[object, datetime, str]] = []
+
+    def generate_st_code(self, *, address, timestamp, time_granularity):
+        self.st_calls.append((address, timestamp, time_granularity))
+        time_code = timestamp.astimezone(UTC).strftime("%Y%m%d%H%M%S")
+        return SimpleNamespace(
+            st_code=f"st:{address.grid_type}:{address.grid_level}:{address.space_code}:{time_code}"
+        )
+
+
+def _write_entity_source(path, band_count: int) -> None:
+    import numpy as np
+    import rasterio
+    from rasterio.transform import from_bounds
+
+    pixels = np.arange(8 * 8 * band_count, dtype="uint16").reshape(band_count, 8, 8) % 512
+    with rasterio.open(
+        path, "w", driver="GTiff", width=8, height=8, count=band_count, dtype="uint16",
+        crs="EPSG:4326", transform=from_bounds(0.0, 0.0, 1.0, 1.0, 8, 8), nodata=0,
+    ) as destination:
+        destination.write(pixels)
+
+
+def _run_entity_worker(
+    monkeypatch,
+    tmp_path,
+    *,
+    band_count: int = 1,
+    time_start: str = "2026-07-21T07:15:25+08:00",
+    cell_levels: tuple[int, ...] = (5,),
+    requested_level: int = 6,
+):
+    source_path = tmp_path / f"source-{band_count}-{len(cell_levels)}.tif"
+    _write_entity_source(source_path, band_count)
+    digest, size = _sha256_file(source_path)
+    geometry = {
+        "type": "Polygon",
+        "coordinates": [[[0.1, 0.1], [0.9, 0.1], [0.9, 0.9], [0.1, 0.9], [0.1, 0.1]]],
+    }
+    cells = [
+        {
+            "grid_type": "isea4h", "grid_level": level, "space_code": f"cell-{index:02d}",
+            "topology_code": None, "bbox": [0.0, 0.0, 1.0, 1.0],
+            "center": [0.5, 0.5], "geometry": geometry,
+        }
+        for index, level in enumerate(cell_levels)
+    ]
+    bands = [
+        {
+            "source_asset_id": "asset-w", "band_code": f"B{index + 1:02d}",
+            "attributes": {"band_unit_id": f"unit-{index + 1}", "source_band_index": index + 1},
+        }
+        for index in range(band_count)
+    ]
+    payload = {
+        "dataset": {
+            "dataset_id": "dataset-worker",
+            "data_type": "optical",
+            "assets": [{
+                "source_asset_id": "asset-w", "cog_uri": "s3://cube/source/source.tif",
+                "checksum": digest, "bbox": [0.0, 0.0, 1.0, 1.0], "time_start": time_start,
+            }],
+            "bands": bands,
+        },
+        "task_id": "task-1",
+        "output_version": "version-1",
+        "grid_type": "isea4h",
+        "requested_grid_level": requested_level,
+        "cover_mode": "intersect",
+        "max_cells_per_asset": 0,
+        "time_granularity": "day",
+        "max_observations": None,
+        "ray_address": "ray-address",
+        "entity_cover_cells": cells,
+        "entity_upload_workers": 1,
+        "entity_minio_parallel_uploads": 1,
+    }
+    sdk = _EntityWorkerSDK()
+    encoded_bands: list[int] = []
+    parsed_values: list[datetime] = []
+    minio_clients: list[object] = []
+
+    class _RecordingMinio:
+        def __init__(self, *_args, **_kwargs) -> None:
+            self.puts: list[tuple[str, str, bytes, dict]] = []
+            minio_clients.append(self)
+
+        def stat_object(self, bucket, key):
+            raise _MissingMinioObject(key)
+
+        def put_object(self, bucket, key, data, length, **kwargs):
+            self.puts.append((bucket, key, data.getvalue(), kwargs))
+
+    def fake_cache_source_cog(_uri, _cache_dir, _client, _bucket, *, metrics=None):
+        if metrics is not None:
+            metrics["cache_hit"] = True
+            metrics["download_elapsed_sec"] = 0.0
+        return source_path
+
+    def fake_encode(**kwargs):
+        encoded_bands.append(int(kwargs["source_band_index"]))
+        return f"tile-band-{kwargs['source_band_index']}".encode()
+
+    original_parse = entity_module._parse_utc_timestamp
+
+    def spy_parse(value: str) -> datetime:
+        parsed = original_parse(value)
+        parsed_values.append(parsed)
+        return parsed
+
+    monkeypatch.setattr("grid_core.sdk.CubeEncoderSDK", lambda: sdk)
+    monkeypatch.setattr(
+        "cube_split.runtime_config.minio_settings",
+        lambda: SimpleNamespace(
+            endpoint="localhost:9000", access_key="key", secret_key="secret", bucket="cube", secure=False,
+        ),
+    )
+    monkeypatch.setattr("minio.Minio", _RecordingMinio)
+    monkeypatch.setattr("cube_split.jobs.ray_partition_core.cache_source_cog", fake_cache_source_cog)
+    monkeypatch.setattr(entity_module, "_sha256_file_cached", lambda _path: (digest, size, False))
+    monkeypatch.setattr(entity_module, "_encode_entity_tile", fake_encode)
+    monkeypatch.setattr(entity_module, "_parse_utc_timestamp", spy_parse)
+
+    result = entity_module._execute_raster_dataset(payload)
+    return result, sdk, encoded_bands, parsed_values, minio_clients[0].puts
+
+
+@pytest.mark.parametrize("band_count", [1, 2])
+def test_entity_worker_single_and_multi_band_reuse_time_and_real_st_level(
+    monkeypatch, tmp_path, band_count
+) -> None:
+    result, sdk, encoded_bands, parsed_values, puts = _run_entity_worker(
+        monkeypatch,
+        tmp_path,
+        band_count=band_count,
+        time_start="2026-07-21T07:15:25+08:00",
+        cell_levels=(5, 7),
+        requested_level=6,
+    )
+
+    expected_timestamp = datetime(2026, 7, 20, 23, 15, 25, tzinfo=UTC)
+    assert parsed_values == [expected_timestamp]
+    assert [(call[0].space_code, call[0].grid_level) for call in sdk.st_calls] == [
+        ("cell-00", 5), ("cell-01", 7),
+    ]
+    for _address, timestamp, granularity in sdk.st_calls:
+        assert timestamp is expected_timestamp
+        assert timestamp.tzinfo is UTC
+        assert granularity == "day"
+    assert sorted(encoded_bands) == [
+        band_index for band_index in range(1, band_count + 1) for _ in range(2)
+    ]
+    assert len(puts) == 2 * band_count
+    assert len(result["tiles"]) == 2 * band_count
+    assert len(result["indexes"]) == 2 * band_count
+    for row in result["tiles"]:
+        assert row["tile_kind"] == "entity_file"
+        assert row["time_bucket"] == "20260720"
+    for row in result["indexes"]:
+        assert row["acquisition_time"] == "2026-07-21T07:15:25+08:00"
+        assert row["time_bucket"] == "20260720"
+        assert row["st_code"] == f"st:isea4h:{row['grid_level']}:{row['space_code']}:20260720231525"
+        assert row["tile_output_id"] is not None
+    assert {row["grid_level"] for row in result["indexes"]} == {5, 7}
+    assert result["timings"]["worker"]["scope"] == "raster_worker"
+    assert result["timings"]["worker"]["attributes"]["partition_method"] == "entity"
+
+
+def test_entity_worker_naive_acquisition_time_is_utc_not_machine_local(monkeypatch, tmp_path) -> None:
+    result, sdk, _encoded_bands, parsed_values, _puts = _run_entity_worker(
+        monkeypatch,
+        tmp_path,
+        band_count=1,
+        time_start="2026-07-21T01:30:00",
+        cell_levels=(6,),
+    )
+
+    assert parsed_values == [datetime(2026, 7, 21, 1, 30, tzinfo=UTC)]
+    assert sdk.st_calls[0][1] == datetime(2026, 7, 21, 1, 30, tzinfo=UTC)
+    assert sdk.st_calls[0][1].tzinfo is UTC
+    assert result["tiles"][0]["time_bucket"] == "20260721"
+    index = result["indexes"][0]
+    assert index["acquisition_time"] == "2026-07-21T01:30:00"
+    assert index["time_bucket"] == "20260721"
+
+
+def test_entity_batch_timing_records_once_with_budget_peak_and_completed_tasks(monkeypatch) -> None:
+    monkeypatch.setenv("CUBE_ENTITY_RAY_PARALLELISM", "3")
+    monkeypatch.delenv("CUBE_ENTITY_MAX_IN_FLIGHT", raising=False)
+    monkeypatch.delenv("CUBE_ENTITY_BANDS_PER_TASK", raising=False)
+
+    class _HugeWorkerTimingRay(_FakeSchedulerRay):
+        def get(self, ref):
+            result = super().get(ref)
+            result["timings"]["worker"] = {
+                "scope": "raster_worker",
+                "started_at": "2026-07-21T00:00:00Z",
+                "finished_at": "2026-07-21T00:10:00Z",
+                "elapsed_sec": 600.0,
+                "phases": {},
+                "counters": {},
+                "attributes": {"partition_method": "entity"},
+            }
+            return result
+
+    ray_obj = _HugeWorkerTimingRay(ready_order="forward", nodes=_cluster_nodes())
+    monkeypatch.setitem(sys.modules, "ray", ray_obj)
+    _install_scheduler_ray(monkeypatch, ray_obj)
+
+    outcomes = run_entity_dataset_jobs(_band_unit_payloads("bands", 4), None)
+
+    batch_records = [
+        outcome["result"]["timings"]["batch_driver"]
+        for outcome in outcomes
+        if "batch_driver" in outcome.get("result", {}).get("timings", {})
+    ]
+    assert len(batch_records) == 1
+    batch = batch_records[0]
+    assert batch["scope"] == "raster_batch_driver"
+    assert batch["attributes"]["partition_method"] == "entity"
+    assert batch["attributes"]["in_flight_budget"] == 12
+    assert batch["attributes"]["in_flight_peak"] == 12
+    assert batch["attributes"]["planning_elapsed_sec"] >= 0.0
+    assert batch["attributes"]["execution_elapsed_sec"] >= 0.0
+    assert batch["counters"]["ray_task_submit_count"] == 12
+    assert batch["counters"]["ray_task_completed_count"] == 12
+    assert batch["elapsed_sec"] >= 0.0
+    assert batch["elapsed_sec"] < 600.0
+    assert batch["attributes"]["execution_elapsed_sec"] < 600.0
+    for outcome in outcomes:
+        assert outcome["result"]["timings"]["driver"]["attributes"]["partition_method"] == "entity"
+
+
+def test_entity_batch_completed_task_count_deduplicates_grouped_band_units(monkeypatch) -> None:
+    monkeypatch.setenv("CUBE_ENTITY_RAY_PARALLELISM", "2")
+    monkeypatch.setenv("CUBE_ENTITY_BANDS_PER_TASK", "4")
+    monkeypatch.delenv("CUBE_ENTITY_MAX_IN_FLIGHT", raising=False)
+    ray_obj = _FakeSchedulerRay(ready_order="forward", nodes=_cluster_nodes())
+    monkeypatch.setitem(sys.modules, "ray", ray_obj)
+    _install_scheduler_ray(monkeypatch, ray_obj)
+
+    outcomes = run_entity_dataset_jobs(_band_unit_payloads("bands", 4), None)
+
+    batch_records = [
+        outcome["result"]["timings"]["batch_driver"]
+        for outcome in outcomes
+        if "batch_driver" in outcome.get("result", {}).get("timings", {})
+    ]
+    assert len(batch_records) == 1
+    batch = batch_records[0]
+    assert batch["attributes"]["entity_unit_count"] == 4
+    assert batch["attributes"]["entity_group_count"] == 1
+    assert len(ray_obj.submitted) == 2
+    assert batch["counters"]["ray_task_submit_count"] == 2
+    assert batch["counters"]["ray_task_completed_count"] == 2
+    assert batch["attributes"]["in_flight_budget"] == 12
+    assert batch["attributes"]["in_flight_peak"] == 2
+
+
+def test_entity_batch_rejects_non_entity_payloads() -> None:
+    payload = _scheduler_payload("logical", [0.0, 20.0, 2.0, 21.0])
+    payload["grid_type"] = "geohash"
+
+    with pytest.raises(ValueError, match="isea4h"):
+        run_entity_dataset_jobs([payload], None)
+
+
+def test_run_dataset_on_ray_keeps_non_entity_single_task_boundary(monkeypatch) -> None:
+    class _Remote:
+        def __init__(self) -> None:
+            self.payload = None
+            self.options_value = None
+
+        def options(self, **kwargs):
+            self.options_value = kwargs
+            return self
+
+        def remote(self, value):
+            self.payload = value
+            return "ref"
+
+    class _Ray:
+        def __init__(self) -> None:
+            self.handle = _Remote()
+
+        def remote(self, _function):
+            return self.handle
+
+        def is_initialized(self) -> bool:
+            return True
+
+        def get(self, ref):
+            assert ref == "ref"
+            return {
+                "dataset_id": "legacy",
+                "timings": {
+                    "worker": {"scope": "raster_worker", "attributes": {"partition_method": "logical"}},
+                },
+            }
+
+    ray_obj = _Ray()
+    monkeypatch.setitem(sys.modules, "ray", ray_obj)
+    result = run_dataset_on_ray(
+        {"grid_type": "geohash", "ray_address": "ray-address", "worker_container_limit": 0}, None,
+    )
+
+    assert ray_obj.handle.payload["grid_type"] == "geohash"
+    assert result["timings"]["driver"]["scope"] == "raster_driver"
+    assert result["timings"]["driver"]["attributes"]["partition_method"] == "logical"
+    assert result["timings"]["workers"][0]["scope"] == "raster_worker"

@@ -250,10 +250,35 @@ def _normalize_wgs84_bbox(bbox: list[float] | tuple[float, ...]) -> list[float]:
     return [west, south, east, north]
 
 
+_TIME_BUCKET_FORMATS = {
+    "second": "%Y%m%d%H%M%S",
+    "minute": "%Y%m%d%H%M",
+    "hour": "%Y%m%d%H",
+    "day": "%Y%m%d",
+    "month": "%Y%m",
+}
+
+
+def _parse_utc_timestamp(value: str) -> datetime:
+    """Parse an ISO acquisition time as aware UTC; naive values are UTC."""
+    text = str(value).strip()
+    if text.endswith(("Z", "z")):
+        text = f"{text[:-1]}+00:00"
+    parsed = datetime.fromisoformat(text)
+    if parsed.tzinfo is None:
+        return parsed.replace(tzinfo=UTC)
+    return parsed.astimezone(UTC)
+
+
+def _time_bucket_from_timestamp(timestamp: datetime, granularity: str) -> str:
+    """Format one already parsed acquisition timestamp as its UTC bucket."""
+    if timestamp.tzinfo is None:
+        timestamp = timestamp.replace(tzinfo=UTC)
+    return timestamp.astimezone(UTC).strftime(_TIME_BUCKET_FORMATS[granularity])
+
+
 def _time_bucket(value: str, granularity: str) -> str:
-    parsed = datetime.fromisoformat(value.replace("Z", "+00:00")).astimezone(UTC)
-    formats = {"second": "%Y%m%d%H%M%S", "minute": "%Y%m%d%H%M", "hour": "%Y%m%d%H", "day": "%Y%m%d", "month": "%Y%m"}
-    return parsed.strftime(formats[granularity])
+    return _time_bucket_from_timestamp(_parse_utc_timestamp(value), granularity)
 
 
 def _source_band_index(band: dict[str, Any], source_band_count: int) -> int:
@@ -825,7 +850,12 @@ def _persist_entity_tile_path(
 
 
 def _execute_raster_dataset(value: dict[str, Any]) -> dict[str, Any]:
-    """Ray worker body for one raster/entity task payload."""
+    """Ray worker body for one entity task payload or the single-task fallback.
+
+    Entity batches always carry ``grid_type == "isea4h"`` payloads; the
+    non-entity ``logical-window`` branch is the explicit compatibility boundary
+    retained for non-entity raster payloads submitted via ``run_dataset_on_ray``.
+    """
     import socket
     from concurrent.futures import ThreadPoolExecutor
 
@@ -873,6 +903,7 @@ def _execute_raster_dataset(value: dict[str, Any]) -> dict[str, Any]:
     requested_grid_level = int(value["requested_grid_level"])
     entity = grid_type == "isea4h"
     timing = TimingRecorder("raster_worker")
+    timing.set_attribute("partition_method", "entity" if entity else "logical")
     timing.set_attribute("worker_hostname", socket.gethostname())
     timing.set_attribute("grid_type", grid_type)
     timing.set_attribute("requested_grid_level", requested_grid_level)
@@ -882,6 +913,9 @@ def _execute_raster_dataset(value: dict[str, Any]) -> dict[str, Any]:
     tiles: list[dict[str, Any]] = []
     indexes: list[dict[str, Any]] = []
     for asset in dataset["assets"]:
+        acquisition_time = asset["time_start"]
+        timestamp = _parse_utc_timestamp(acquisition_time)
+        bucket = _time_bucket_from_timestamp(timestamp, value["time_granularity"])
         source_uri = str(asset["cog_uri"])
         parsed = urlparse(source_uri)
         if parsed.scheme != "s3" or not parsed.netloc:
@@ -949,7 +983,6 @@ def _execute_raster_dataset(value: dict[str, Any]) -> dict[str, Any]:
                 for band in dataset["bands"]
                 if band["source_asset_id"] == asset["source_asset_id"]
             ]
-            bucket = _time_bucket(asset["time_start"], value["time_granularity"])
             for cell in covered:
                 timing.add_counter("grid_cell_count")
                 if source.crs and str(source.crs).upper() != "EPSG:4326":
@@ -990,9 +1023,11 @@ def _execute_raster_dataset(value: dict[str, Any]) -> dict[str, Any]:
                     },
                 )
                 band_records: list[tuple[dict[str, Any], int, dict[str, Any], dict[str, Any]]] = []
+                # ST depends on the cell's real grid_level (cover cells can differ
+                # from requested_grid_level) and the timestamp parsed once per asset.
                 st_code = sdk.generate_st_code(
                     address=address,
-                    timestamp=datetime.fromisoformat(asset["time_start"].replace("Z", "+00:00")),
+                    timestamp=timestamp,
                     time_granularity=value["time_granularity"],
                 ).st_code
                 for band, source_band_index in asset_bands:
@@ -1012,7 +1047,8 @@ def _execute_raster_dataset(value: dict[str, Any]) -> dict[str, Any]:
                     }
                     index: dict[str, Any] = {
                         "output_id": output_id + "-index", "tile_output_id": output_id if entity else None,
-                        "source_asset_id": asset["source_asset_id"], "band_code": band["band_code"], "grid_type": grid_type,
+                        "source_asset_id": asset["source_asset_id"], "band_code": band["band_code"],
+                        "acquisition_time": acquisition_time, "grid_type": grid_type,
                         "grid_level": int(cell.grid_level), "space_code": cell.space_code,
                         "topology_code": cell.topology_code, "time_bucket": bucket, "value_ref_uri": source_uri,
                         "attributes": {
@@ -1024,6 +1060,7 @@ def _execute_raster_dataset(value: dict[str, Any]) -> dict[str, Any]:
                     band_records.append((band, source_band_index, tile, index))
 
                 if entity:
+                    # Entity batch tasks always take this branch.
                     geometry = cell_geometry
                     if source.crs and str(source.crs).upper() != "EPSG:4326":
                         geometry = transform_geom("EPSG:4326", source.crs, geometry)
@@ -1104,6 +1141,8 @@ def _execute_raster_dataset(value: dict[str, Any]) -> dict[str, Any]:
                             except OSError:
                                 logger.warning("unable to remove streamed entity tile %s", staged_path)
                 else:
+                    # Explicit compatibility boundary: only non-entity payloads
+                    # routed through run_dataset_on_ray reach this logical reference path.
                     for band, _source_band_index_value, tile, index in band_records:
                         tile["tile_uri"] = source_uri
                         index.update({
@@ -1401,9 +1440,20 @@ def run_entity_dataset_jobs(
     """Plan and execute entity units lazily through one bounded, cancellable Ray queue."""
     if not payloads:
         return []
+    non_entity_grid_types = sorted({
+        str(payload.get("grid_type") or "")
+        for payload in payloads
+        if str(payload.get("grid_type") or "") != "isea4h"
+    })
+    if non_entity_grid_types:
+        raise ValueError(
+            "entity batch execution requires isea4h payloads; "
+            f"use run_dataset_on_ray for {', '.join(item or '<missing>' for item in non_entity_grid_types)}"
+        )
     import ray
 
     batch_timing = TimingRecorder("raster_batch_driver")
+    batch_timing.set_attribute("partition_method", "entity")
     batch_timing.set_attribute("ray_address", payloads[0]["ray_address"])
     groups = _group_entity_payloads(payloads)
     batch_timing.set_attribute("entity_unit_count", len(payloads))
@@ -1447,6 +1497,7 @@ def run_entity_dataset_jobs(
     batch_timing.set_attribute("ray_cpu_capacity", cpu_capacity)
     unit_timings = [TimingRecorder("raster_driver") for _ in payloads]
     for index, (timing, payload) in enumerate(zip(unit_timings, payloads, strict=True)):
+        timing.set_attribute("partition_method", "entity")
         timing.set_attribute("ray_address", payload["ray_address"])
         timing.set_attribute("grid_type", payload.get("grid_type"))
         timing.set_attribute("ray_parallelism", ray_parallelism)
@@ -1511,6 +1562,8 @@ def run_entity_dataset_jobs(
     pending: dict[Any, dict[str, Any]] = {}
     exhausted = False
     peak_in_flight = 0
+    planning_elapsed = 0.0
+    execution_started: float | None = None
     wait_timeout = _entity_wait_timeout()
     try:
         while not exhausted or pending:
@@ -1522,17 +1575,22 @@ def run_entity_dataset_jobs(
                 if cancellation_check is not None and cancellation_check():
                     _cancel_pending(ray, pending)
                     raise PartitionCancelledError("Partition task cancelled")
+                planning_started = perf_counter()
                 try:
                     task_payload, meta = next(task_iterator)
                 except StopIteration:
+                    planning_elapsed += max(0.0, perf_counter() - planning_started)
                     exhausted = True
                     break
+                planning_elapsed += max(0.0, perf_counter() - planning_started)
                 _cancel_failed_group_pending(ray, pending, group_errors)
                 if cancellation_check is not None and cancellation_check():
                     _cancel_pending(ray, pending)
                     raise PartitionCancelledError("Partition task cancelled")
                 if group_errors[meta["group_index"]] is not None:
                     continue
+                if execution_started is None:
+                    execution_started = perf_counter()
                 with batch_timing.phase("ray.task_submit"):
                     reference = execute_fn.options(**options).remote(task_payload)
                 pending[reference] = meta
@@ -1563,6 +1621,7 @@ def run_entity_dataset_jobs(
                     with batch_timing.phase("ray.result_get"):
                         result = ray.get(reference)
                     merge_ready_result(group_index, meta, result)
+                    batch_timing.add_counter("ray_task_completed_count")
                 except PartitionCancelledError:
                     raise
                 except Exception as exc:
@@ -1575,6 +1634,12 @@ def run_entity_dataset_jobs(
         _cancel_pending(ray, pending)
         raise
 
+    execution_finished = perf_counter()
+    batch_timing.set_attribute("planning_elapsed_sec", round(planning_elapsed, 6))
+    batch_timing.set_attribute(
+        "execution_elapsed_sec",
+        round(max(0.0, execution_finished - execution_started), 6) if execution_started is not None else 0.0,
+    )
     batch_timing.set_attribute("in_flight_peak", peak_in_flight)
     for timing in unit_timings:
         timing.set_attribute("max_in_flight", max_in_flight)
@@ -1603,6 +1668,13 @@ def run_entity_dataset_jobs(
         timings_map = group_worker_timings[group_index]
         ordered_worker_timings.append([timings_map[index] for index in sorted(timings_map)])
 
+    first_success_unit = next(
+        (
+            unit_index for unit_index in range(len(payloads))
+            if group_errors[unit_to_group[unit_index]] is None
+        ),
+        None,
+    )
     outcomes: list[dict[str, Any]] = []
     for unit_index, payload in enumerate(payloads):
         group_index = unit_to_group[unit_index]
@@ -1637,8 +1709,10 @@ def run_entity_dataset_jobs(
             },
         }
         if unit_index == first_unit_index:
-            result["timings"]["batch_driver"] = batch_record
             result.update(merged_extra[group_index])
+        if unit_index == first_success_unit:
+            # Record the batch driver wall clock once per batch, never per unit/group.
+            result["timings"]["batch_driver"] = batch_record
         outcomes.append({"result": result})
     return outcomes
 
@@ -1658,7 +1732,9 @@ def run_dataset_on_ray(
             raise RuntimeError(str(outcome["error"]))
         return outcome["result"]
 
+    partition_method = "entity" if payload.get("grid_type") == "isea4h" else "logical"
     driver_timing = TimingRecorder("raster_driver")
+    driver_timing.set_attribute("partition_method", partition_method)
     driver_timing.set_attribute("ray_address", payload["ray_address"])
     driver_timing.set_attribute("grid_type", payload.get("grid_type"))
     with _RAY_INIT_LOCK:
@@ -1673,6 +1749,9 @@ def run_dataset_on_ray(
                 )
         else:
             driver_timing.add_counter("ray_init_reused")
+    # Non-isea4h payloads keep the single-task raster compatibility path; the
+    # residual logical-window branch in _execute_raster_dataset is only reached
+    # through this explicit boundary.
     execute = ray.remote(_execute_raster_dataset)
     with driver_timing.phase("ray.task_submit"):
         reference = execute.options(**_entity_task_options(
