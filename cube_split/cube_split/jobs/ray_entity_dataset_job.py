@@ -33,6 +33,7 @@ DEFAULT_ENTITY_MAX_IN_FLIGHT_CAP = 64
 ENTITY_PLANNING_OVERLAP_DEGREES = 0.02
 DEFAULT_ENTITY_READ_BLOCK_PIXELS = 4_000_000
 DEFAULT_ENTITY_WAIT_TIMEOUT_SECONDS = 1.0
+DEFAULT_ENTITY_MIN_TASK_PIXELS = 262_144
 
 _ENTITY_COVER_CACHE: dict[tuple[str, int, str, tuple[float, ...]], list[dict[str, Any]]] = {}
 _ENTITY_COVER_CACHE_LOCK = Lock()
@@ -53,6 +54,12 @@ def _entity_ray_parallelism(default: int = DEFAULT_ENTITY_RAY_PARALLELISM) -> in
 
 
 ENTITY_RAY_PARALLELISM = _entity_ray_parallelism()
+
+
+def _entity_adaptive_subdivision_enabled() -> bool:
+    """Allow entity planning to subdivide work when few streams use the budget."""
+    raw = runtime_config.env_text("CUBE_ENTITY_ADAPTIVE_SUBDIVISION", "1")
+    return str(raw or "").strip().lower() not in {"0", "false", "off", "no"}
 
 
 def _entity_node_resource() -> str | None:
@@ -176,6 +183,40 @@ def _entity_max_in_flight(
     if limit is not None:
         budget = min(budget, limit)
     return max(1, budget)
+
+
+def _entity_planning_stream_count(groups: list[dict[str, Any]]) -> int:
+    """Count independent asset/band planning streams across entity groups."""
+    streams = 0
+    for group in groups:
+        payload = group.get("payload") if isinstance(group, dict) else None
+        dataset = payload.get("dataset") if isinstance(payload, dict) else None
+        assets = dataset.get("assets") if isinstance(dataset, dict) else None
+        if isinstance(assets, (list, tuple)):
+            streams += len(assets)
+    return max(1, streams)
+
+
+def _entity_adaptive_planning_parallelism(
+    *,
+    ray_parallelism: int,
+    max_in_flight: int,
+    stream_count: int,
+    cpu_capacity: float | None = None,
+    enabled: bool = True,
+) -> int:
+    """Raise per-stream spatial fan-out when independent streams underuse the budget."""
+    base = max(1, int(ray_parallelism))
+    if not enabled:
+        return base
+    budget = max(1, int(max_in_flight))
+    if cpu_capacity is not None and cpu_capacity > 0.0:
+        budget = min(budget, max(1, int(math.floor(cpu_capacity))))
+    streams = max(1, int(stream_count))
+    if streams >= budget:
+        return base
+    share = int(math.ceil(budget / streams))
+    return max(base, min(budget, share))
 
 
 def _entity_read_block_pixels() -> int:
@@ -541,6 +582,44 @@ def _cell_identity(cell: dict[str, Any]) -> tuple[Any, ...] | None:
     return None
 
 
+def _entity_has_pixel_weight_scale(
+    cells: Sequence[dict[str, Any]],
+    asset: dict[str, Any] | None = None,
+) -> bool:
+    """Return whether cell weights are backed by source pixel metadata."""
+    pixel_keys = (
+        "actual_pixels", "intersecting_pixels", "intersecting_pixel_count",
+        "pixel_count", "pixel_area",
+    )
+    for cell in cells:
+        metadata = cell.get("metadata") if isinstance(cell.get("metadata"), dict) else {}
+        for key in pixel_keys:
+            for value in (cell.get(key), metadata.get(key)):
+                if value is None:
+                    continue
+                try:
+                    if float(value) > 0.0:
+                        return True
+                except (TypeError, ValueError):
+                    continue
+    asset_info = asset or {}
+    attributes = asset_info.get("attributes") if isinstance(asset_info.get("attributes"), dict) else {}
+    for source in (asset_info, attributes):
+        for key in ("pixel_count", "total_pixels"):
+            try:
+                value = source.get(key)
+                if value is not None and float(value) > 0.0:
+                    return True
+            except (TypeError, ValueError):
+                pass
+    try:
+        width = float(asset_info.get("width", attributes.get("width")))
+        height = float(asset_info.get("height", attributes.get("height")))
+    except (TypeError, ValueError):
+        return False
+    return width > 0.0 and height > 0.0
+
+
 def _entity_cell_pixel_weight(
     cell: dict[str, Any],
     asset_bbox: Sequence[float],
@@ -669,6 +748,55 @@ def _expand_planning_bbox(bbox: Sequence[float], overlap: float) -> list[float]:
     ]
 
 
+def _adaptive_entity_entry_groups(
+    entries: list[dict[str, Any]],
+    target: int,
+    *,
+    has_pixel_scale: bool,
+    min_task_pixels: int,
+) -> list[list[dict[str, Any]]]:
+    """Isolate estimated-heavy cells first and merge remaining small cells."""
+    if target <= 1 or len(entries) <= 1:
+        return [list(entries)]
+    floor_weight = float(max(1, int(min_task_pixels)))
+    total_weight = sum(max(0.0, float(entry["weight"])) for entry in entries)
+    if has_pixel_scale:
+        meaningful = max(1, int(math.floor(total_weight / floor_weight)))
+        target = min(target, meaningful)
+    if target <= 1:
+        return [list(entries)]
+    remaining = sorted(
+        entries,
+        key=lambda entry: (-max(0.0, float(entry["weight"])), int(entry["index"])),
+    )
+    groups: list[list[dict[str, Any]]] = []
+    remaining_target = target
+    remaining_weight = sum(max(0.0, float(entry["weight"])) for entry in remaining)
+    while remaining and remaining_target > 1 and remaining_weight > 0.0:
+        mean_weight = remaining_weight / remaining_target
+        candidate = remaining[0]
+        weight = max(0.0, float(candidate["weight"]))
+        if weight >= mean_weight and (not has_pixel_scale or weight >= floor_weight):
+            groups.append([candidate])
+            remaining.pop(0)
+            remaining_target -= 1
+            remaining_weight -= weight
+            continue
+        break
+    if remaining:
+        bins = min(remaining_target, len(remaining))
+        if has_pixel_scale and bins > 1:
+            remaining_weight = sum(max(0.0, float(entry["weight"])) for entry in remaining)
+            meaningful = max(1, int(math.floor(remaining_weight / floor_weight)))
+            bins = min(bins, meaningful)
+        bins = max(1, bins)
+        if bins <= 1 or len(remaining) <= 1:
+            groups.append(list(remaining))
+        else:
+            groups.extend(_partition_entries(remaining, bins))
+    return groups
+
+
 def _plan_entity_tasks(
     cells: list[dict[str, Any]],
     *,
@@ -676,6 +804,8 @@ def _plan_entity_tasks(
     parallelism: int | None = None,
     asset: dict[str, Any] | None = None,
     overlap_degrees: float = ENTITY_PLANNING_OVERLAP_DEGREES,
+    adaptive: bool = False,
+    min_task_pixels: int = DEFAULT_ENTITY_MIN_TASK_PIXELS,
 ) -> list[dict[str, Any]]:
     """Partition cover cells into balanced, uniquely owned entity tasks."""
     normalized_bbox = _normalize_wgs84_bbox(asset_bbox)
@@ -703,7 +833,15 @@ def _plan_entity_tasks(
             "weight": weight,
         })
     target = min(max(1, int(parallelism if parallelism is not None else _entity_ray_parallelism())), len(entries))
-    groups = _partition_entries(entries, target)
+    if adaptive:
+        groups = _adaptive_entity_entry_groups(
+            entries,
+            target,
+            has_pixel_scale=_entity_has_pixel_weight_scale(unique_cells, asset),
+            min_task_pixels=min_task_pixels,
+        )
+    else:
+        groups = _partition_entries(entries, target)
 
     tasks: list[dict[str, Any]] = []
     for group in groups:
@@ -725,7 +863,11 @@ def _plan_entity_tasks(
             "cell_count": len(group),
             "_first_index": min(entry["index"] for entry in group),
         })
-    tasks.sort(key=lambda task: task["_first_index"])
+    if adaptive:
+        # Submit heavier independent cells first; merged small-cell tasks trail.
+        tasks.sort(key=lambda task: (-float(task["estimated_pixels"]), task["_first_index"]))
+    else:
+        tasks.sort(key=lambda task: task["_first_index"])
     for task in tasks:
         task.pop("_first_index", None)
     return tasks
@@ -1362,6 +1504,7 @@ def _iter_entity_tasks(
     group_errors: list[str | None],
     unit_timings: list[TimingRecorder],
     cancellation_check: Callable[[], bool] | None,
+    adaptive_subdivision: bool = False,
 ):
     """Yield entity task payloads lazily: one asset plan at a time."""
     def check_cancelled() -> None:
@@ -1397,6 +1540,7 @@ def _iter_entity_tasks(
                     asset_bbox=asset_bbox,
                     parallelism=ray_parallelism,
                     asset=asset,
+                    adaptive=adaptive_subdivision,
                 )
                 check_cancelled()
                 if not tasks:
@@ -1462,12 +1606,11 @@ def run_entity_dataset_jobs(
     batch_timing.set_attribute("entity_upload_workers", _entity_upload_workers())
     batch_timing.set_attribute("entity_minio_parallel_uploads", _entity_minio_parallel_uploads())
     worker_container_limit = _requested_worker_container_limit(payloads[0])
-    # Per-asset planning granularity is independent from the batch-wide
-    # in-flight budget: p4 over three assets plans 4 tasks per asset while the
-    # driver may run up to the cluster's matching CPU capacity concurrently.
+    # The explicit per-asset planning granularity stays independent from the
+    # batch-wide budget; adaptive subdivision may raise it when few asset/band
+    # streams leave the recognized CPU capacity and in-flight budget idle.
     ray_parallelism = _entity_ray_parallelism()
     batch_timing.set_attribute("ray_parallelism", ray_parallelism)
-    batch_timing.set_attribute("asset_parallelism", ray_parallelism)
 
     with _RAY_INIT_LOCK:
         if not ray.is_initialized():
@@ -1492,15 +1635,30 @@ def run_entity_dataset_jobs(
         ray=ray,
         cpu_capacity=cpu_capacity,
     )
+    adaptive_enabled = _entity_adaptive_subdivision_enabled()
+    stream_count = _entity_planning_stream_count(groups)
+    asset_parallelism = _entity_adaptive_planning_parallelism(
+        ray_parallelism=ray_parallelism,
+        max_in_flight=max_in_flight,
+        stream_count=stream_count,
+        cpu_capacity=cpu_capacity,
+        enabled=adaptive_enabled,
+    )
     batch_timing.set_attribute("max_in_flight", max_in_flight)
     batch_timing.set_attribute("in_flight_budget", max_in_flight)
     batch_timing.set_attribute("ray_cpu_capacity", cpu_capacity)
+    batch_timing.set_attribute("asset_parallelism", asset_parallelism)
+    batch_timing.set_attribute("entity_planning_stream_count", stream_count)
+    batch_timing.set_attribute("entity_adaptive_subdivision", adaptive_enabled)
     unit_timings = [TimingRecorder("raster_driver") for _ in payloads]
     for index, (timing, payload) in enumerate(zip(unit_timings, payloads, strict=True)):
         timing.set_attribute("partition_method", "entity")
         timing.set_attribute("ray_address", payload["ray_address"])
         timing.set_attribute("grid_type", payload.get("grid_type"))
         timing.set_attribute("ray_parallelism", ray_parallelism)
+        timing.set_attribute("asset_parallelism", asset_parallelism)
+        timing.set_attribute("entity_planning_stream_count", stream_count)
+        timing.set_attribute("entity_adaptive_subdivision", adaptive_enabled)
         timing.set_attribute("batch_unit_index", index)
         timing.set_attribute("batch_unit_count", len(payloads))
 
@@ -1554,7 +1712,8 @@ def run_entity_dataset_jobs(
 
     task_iterator = _iter_entity_tasks(
         groups,
-        ray_parallelism=ray_parallelism,
+        ray_parallelism=asset_parallelism,
+        adaptive_subdivision=adaptive_enabled,
         group_errors=group_errors,
         unit_timings=unit_timings,
         cancellation_check=cancellation_check,

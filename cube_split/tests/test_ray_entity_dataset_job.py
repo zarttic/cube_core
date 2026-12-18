@@ -609,6 +609,12 @@ def _multi_asset_payload(dataset_id: str, asset_count: int = 3) -> dict[str, obj
     }
 
 
+def _pixel_asset_payload(dataset_id: str, *, width: int, height: int) -> dict[str, object]:
+    payload = _multi_asset_payload(dataset_id, asset_count=1)
+    payload["dataset"]["assets"][0]["attributes"] = {"width": width, "height": height}
+    return payload
+
+
 def _band_unit_payloads(dataset_id: str, band_count: int) -> list[dict]:
     asset_id = f"asset-{dataset_id}"
     asset = {
@@ -659,6 +665,7 @@ def _cluster_nodes(cpu_per_node: float = 4.0, count: int = 3, **extra_resources:
 @pytest.mark.parametrize("parallelism", [1, 3, 4])
 def test_entity_scheduler_uses_per_asset_granularity_and_cluster_budget(monkeypatch, parallelism) -> None:
     monkeypatch.setenv("CUBE_ENTITY_RAY_PARALLELISM", str(parallelism))
+    monkeypatch.setenv("CUBE_ENTITY_ADAPTIVE_SUBDIVISION", "0")
     monkeypatch.delenv("CUBE_ENTITY_MAX_IN_FLIGHT", raising=False)
     monkeypatch.delenv("CUBE_ENTITY_NODE_RESOURCE", raising=False)
     monkeypatch.delenv("RAY_ACTOR_NODE_RESOURCE", raising=False)
@@ -689,6 +696,7 @@ def test_entity_scheduler_uses_per_asset_granularity_and_cluster_budget(monkeypa
 
 def test_entity_scheduler_single_asset_keeps_batch_budget(monkeypatch) -> None:
     monkeypatch.setenv("CUBE_ENTITY_RAY_PARALLELISM", "4")
+    monkeypatch.setenv("CUBE_ENTITY_ADAPTIVE_SUBDIVISION", "0")
     monkeypatch.delenv("CUBE_ENTITY_MAX_IN_FLIGHT", raising=False)
     ray_obj = _FakeSchedulerRay(ready_order="forward", nodes=_cluster_nodes())
     monkeypatch.setitem(sys.modules, "ray", ray_obj)
@@ -703,8 +711,249 @@ def test_entity_scheduler_single_asset_keeps_batch_budget(monkeypatch) -> None:
     assert timing["attributes"]["in_flight_peak"] == 4
 
 
+def test_entity_adaptive_subdivision_env_switch(monkeypatch) -> None:
+    monkeypatch.delenv("CUBE_ENTITY_ADAPTIVE_SUBDIVISION", raising=False)
+    assert entity_module._entity_adaptive_subdivision_enabled() is True
+    for raw in ("0", "false", "OFF", "no"):
+        monkeypatch.setenv("CUBE_ENTITY_ADAPTIVE_SUBDIVISION", raw)
+        assert entity_module._entity_adaptive_subdivision_enabled() is False
+    for raw in ("1", "true", "on"):
+        monkeypatch.setenv("CUBE_ENTITY_ADAPTIVE_SUBDIVISION", raw)
+        assert entity_module._entity_adaptive_subdivision_enabled() is True
+
+
+def test_entity_adaptive_planning_parallelism_uses_budget_capacity_and_limits() -> None:
+    assert entity_module._entity_adaptive_planning_parallelism(
+        ray_parallelism=1, max_in_flight=12, stream_count=4, cpu_capacity=12.0, enabled=True,
+    ) == 3
+    assert entity_module._entity_adaptive_planning_parallelism(
+        ray_parallelism=1, max_in_flight=12, stream_count=1, cpu_capacity=12.0, enabled=True,
+    ) == 12
+    assert entity_module._entity_adaptive_planning_parallelism(
+        ray_parallelism=1, max_in_flight=12, stream_count=1, cpu_capacity=6.0, enabled=True,
+    ) == 6
+    assert entity_module._entity_adaptive_planning_parallelism(
+        ray_parallelism=4, max_in_flight=3, stream_count=1, cpu_capacity=12.0, enabled=True,
+    ) == 4
+    assert entity_module._entity_adaptive_planning_parallelism(
+        ray_parallelism=1, max_in_flight=12, stream_count=1, cpu_capacity=12.0, enabled=False,
+    ) == 1
+
+
+def test_plan_entity_tasks_adaptive_isolates_heavy_cells_merges_small_and_dedups() -> None:
+    cells = [
+        {
+            "grid_type": "isea4h", "grid_level": 6, "space_code": "heavy",
+            "bbox": [0.0, 20.0, 2.0, 21.0], "center": [1.0, 20.5], "actual_pixels": 4_000_000.0,
+        },
+        {
+            "grid_type": "isea4h", "grid_level": 6, "space_code": "heavy",
+            "bbox": [0.0, 20.0, 2.0, 21.0], "center": [1.0, 20.5], "actual_pixels": 4_000_000.0,
+        },
+        {
+            "grid_type": "isea4h", "grid_level": 6, "space_code": "medium",
+            "bbox": [2.0, 20.0, 3.0, 21.0], "center": [2.5, 20.5], "actual_pixels": 1_200_000.0,
+        },
+        {
+            "grid_type": "isea4h", "grid_level": 6, "space_code": "small-a",
+            "bbox": [3.0, 20.0, 3.5, 21.0], "center": [3.25, 20.5], "actual_pixels": 40_000.0,
+        },
+        {
+            "grid_type": "isea4h", "grid_level": 6, "space_code": "small-b",
+            "bbox": [3.5, 20.0, 4.0, 21.0], "center": [3.75, 20.5], "actual_pixels": 30_000.0,
+        },
+        {
+            "grid_type": "isea4h", "grid_level": 6, "space_code": "small-c",
+            "bbox": [4.0, 20.0, 4.5, 21.0], "center": [4.25, 20.5], "actual_pixels": 50_000.0,
+        },
+    ]
+
+    tasks = _plan_entity_tasks(cells, asset_bbox=[0.0, 20.0, 5.0, 21.0], parallelism=3, adaptive=True)
+
+    assert [task["estimated_pixels"] for task in tasks] == pytest.approx(
+        [4_000_000.0, 1_200_000.0, 120_000.0]
+    )
+    assert [task["cell_count"] for task in tasks] == [1, 1, 3]
+    assert tasks[0]["cells"][0]["space_code"] == "heavy"
+    flattened = [cell["space_code"] for task in tasks for cell in task["cells"]]
+    assert sorted(flattened) == ["heavy", "medium", "small-a", "small-b", "small-c"]
+    assert len(flattened) == len(set(flattened))
+    for task in tasks:
+        for cell in task["cells"]:
+            bbox = cell["bbox"]
+            planning_bbox = task["planning_bbox"]
+            assert planning_bbox[0] <= bbox[0] and planning_bbox[1] <= bbox[1]
+            assert planning_bbox[2] >= bbox[2] and planning_bbox[3] >= bbox[3]
+
+
+def test_plan_entity_tasks_adaptive_avoids_small_dataset_over_split() -> None:
+    cells = [
+        {
+            "grid_type": "isea4h", "grid_level": 6, "space_code": "a",
+            "bbox": [0.0, 20.0, 1.0, 21.0], "center": [0.5, 20.5], "actual_pixels": 40_000.0,
+        },
+        {
+            "grid_type": "isea4h", "grid_level": 6, "space_code": "b",
+            "bbox": [1.0, 20.0, 2.0, 21.0], "center": [1.5, 20.5], "actual_pixels": 30_000.0,
+        },
+    ]
+
+    tasks = _plan_entity_tasks(cells, asset_bbox=[0.0, 20.0, 2.0, 21.0], parallelism=4, adaptive=True)
+
+    assert len(tasks) == 1
+    assert tasks[0]["cell_count"] == 2
+    assert tasks[0]["estimated_pixels"] == pytest.approx(70_000.0)
+
+
+@pytest.mark.parametrize(
+    ("nodes", "capacity", "expected_tasks", "expected_asset_parallelism"),
+    [
+        (_cluster_nodes(cpu_per_node=2.0, count=2), 4.0, 4, 4),
+        (_cluster_nodes(cpu_per_node=4.0, count=3), 12.0, 8, 12),
+    ],
+)
+def test_entity_scheduler_adaptive_subdivision_tracks_capacity_and_covers_cells(
+    monkeypatch, nodes, capacity, expected_tasks, expected_asset_parallelism
+) -> None:
+    monkeypatch.setenv("CUBE_ENTITY_RAY_PARALLELISM", "1")
+    monkeypatch.delenv("CUBE_ENTITY_ADAPTIVE_SUBDIVISION", raising=False)
+    monkeypatch.delenv("CUBE_ENTITY_MAX_IN_FLIGHT", raising=False)
+    monkeypatch.delenv("CUBE_ENTITY_NODE_RESOURCE", raising=False)
+    monkeypatch.delenv("RAY_ACTOR_NODE_RESOURCE", raising=False)
+    ray_obj = _FakeSchedulerRay(ready_order="forward", nodes=nodes)
+    monkeypatch.setitem(sys.modules, "ray", ray_obj)
+    _install_multi_asset_cover(monkeypatch)
+
+    outcomes = run_entity_dataset_jobs([_pixel_asset_payload("adaptive", width=4000, height=4000)], None)
+
+    assert len(ray_obj.submitted) == expected_tasks
+    assert ray_obj.max_active == expected_tasks
+    attributes = outcomes[0]["result"]["timings"]["batch_driver"]["attributes"]
+    assert attributes["ray_cpu_capacity"] == capacity
+    assert attributes["in_flight_budget"] == int(capacity)
+    assert attributes["asset_parallelism"] == expected_asset_parallelism
+    assert attributes["entity_planning_stream_count"] == 1
+    assert attributes["entity_adaptive_subdivision"] is True
+    submitted_cells = [
+        cell["space_code"]
+        for _ref, value in ray_obj.submitted
+        for cell in value.get("entity_cover_cells") or []
+    ]
+    expected_cells = [cell["space_code"] for cell in _scheduler_cells("m0", 8, west_start=0.0)]
+    assert sorted(submitted_cells) == sorted(expected_cells)
+    assert len(submitted_cells) == len(set(submitted_cells))
+
+
+@pytest.mark.parametrize(
+    ("worker_container_limit", "env_limit", "expected_budget"),
+    [(None, "3", 3), (2, None, 2)],
+)
+def test_entity_scheduler_adaptive_subdivision_respects_explicit_limits(
+    monkeypatch, worker_container_limit, env_limit, expected_budget
+) -> None:
+    monkeypatch.setenv("CUBE_ENTITY_RAY_PARALLELISM", "1")
+    monkeypatch.delenv("CUBE_ENTITY_ADAPTIVE_SUBDIVISION", raising=False)
+    monkeypatch.delenv("CUBE_ENTITY_MAX_IN_FLIGHT", raising=False)
+    if env_limit is not None:
+        monkeypatch.setenv("CUBE_ENTITY_MAX_IN_FLIGHT", env_limit)
+    monkeypatch.delenv("CUBE_ENTITY_NODE_RESOURCE", raising=False)
+    monkeypatch.delenv("RAY_ACTOR_NODE_RESOURCE", raising=False)
+    ray_obj = _FakeSchedulerRay(ready_order="forward", nodes=_cluster_nodes(cpu_per_node=4.0, count=3))
+    monkeypatch.setitem(sys.modules, "ray", ray_obj)
+    _install_multi_asset_cover(monkeypatch)
+    payload = _pixel_asset_payload("adaptive-limit", width=4000, height=4000)
+    if worker_container_limit is not None:
+        payload["worker_container_limit"] = worker_container_limit
+
+    outcomes = run_entity_dataset_jobs([payload], None)
+
+    assert len(ray_obj.submitted) == expected_budget
+    assert ray_obj.max_active == expected_budget
+    attributes = outcomes[0]["result"]["timings"]["batch_driver"]["attributes"]
+    assert attributes["in_flight_budget"] == expected_budget
+    assert attributes["asset_parallelism"] == expected_budget
+    submitted_cells = [
+        cell["space_code"]
+        for _ref, value in ray_obj.submitted
+        for cell in value.get("entity_cover_cells") or []
+    ]
+    assert sorted(submitted_cells) == sorted(
+        cell["space_code"] for cell in _scheduler_cells("m0", 8, west_start=0.0)
+    )
+    assert len(submitted_cells) == len(set(submitted_cells))
+
+
+def test_entity_scheduler_adaptive_subdivision_can_be_disabled(monkeypatch) -> None:
+    monkeypatch.setenv("CUBE_ENTITY_RAY_PARALLELISM", "1")
+    monkeypatch.setenv("CUBE_ENTITY_ADAPTIVE_SUBDIVISION", "0")
+    monkeypatch.delenv("CUBE_ENTITY_MAX_IN_FLIGHT", raising=False)
+    monkeypatch.delenv("CUBE_ENTITY_NODE_RESOURCE", raising=False)
+    monkeypatch.delenv("RAY_ACTOR_NODE_RESOURCE", raising=False)
+    ray_obj = _FakeSchedulerRay(ready_order="forward", nodes=_cluster_nodes(cpu_per_node=4.0, count=3))
+    monkeypatch.setitem(sys.modules, "ray", ray_obj)
+    _install_multi_asset_cover(monkeypatch)
+
+    outcomes = run_entity_dataset_jobs([_pixel_asset_payload("adaptive-off", width=4000, height=4000)], None)
+
+    assert len(ray_obj.submitted) == 1
+    assert ray_obj.max_active == 1
+    assert len(ray_obj.submitted[0][1]["entity_cover_cells"]) == 8
+    attributes = outcomes[0]["result"]["timings"]["batch_driver"]["attributes"]
+    assert attributes["entity_adaptive_subdivision"] is False
+    assert attributes["asset_parallelism"] == 1
+
+
+def test_entity_scheduler_adaptive_subdivision_avoids_small_dataset_over_split(monkeypatch) -> None:
+    monkeypatch.setenv("CUBE_ENTITY_RAY_PARALLELISM", "1")
+    monkeypatch.delenv("CUBE_ENTITY_ADAPTIVE_SUBDIVISION", raising=False)
+    monkeypatch.delenv("CUBE_ENTITY_MAX_IN_FLIGHT", raising=False)
+    monkeypatch.delenv("CUBE_ENTITY_NODE_RESOURCE", raising=False)
+    monkeypatch.delenv("RAY_ACTOR_NODE_RESOURCE", raising=False)
+    ray_obj = _FakeSchedulerRay(ready_order="forward", nodes=_cluster_nodes(cpu_per_node=4.0, count=3))
+    monkeypatch.setitem(sys.modules, "ray", ray_obj)
+    _install_multi_asset_cover(monkeypatch)
+
+    outcomes = run_entity_dataset_jobs([_pixel_asset_payload("adaptive-small", width=100, height=100)], None)
+
+    assert len(ray_obj.submitted) == 1
+    assert len(ray_obj.submitted[0][1]["entity_cover_cells"]) == 8
+    attributes = outcomes[0]["result"]["timings"]["batch_driver"]["attributes"]
+    assert attributes["entity_adaptive_subdivision"] is True
+
+
+def test_entity_scheduler_adaptive_subdivision_fills_budget_across_band_groups(monkeypatch) -> None:
+    monkeypatch.setenv("CUBE_ENTITY_RAY_PARALLELISM", "1")
+    monkeypatch.delenv("CUBE_ENTITY_ADAPTIVE_SUBDIVISION", raising=False)
+    monkeypatch.delenv("CUBE_ENTITY_BANDS_PER_TASK", raising=False)
+    monkeypatch.delenv("CUBE_ENTITY_MAX_IN_FLIGHT", raising=False)
+    monkeypatch.delenv("CUBE_ENTITY_NODE_RESOURCE", raising=False)
+    monkeypatch.delenv("RAY_ACTOR_NODE_RESOURCE", raising=False)
+    ray_obj = _FakeSchedulerRay(ready_order="forward", nodes=_cluster_nodes(cpu_per_node=4.0, count=3))
+    _install_scheduler_ray(monkeypatch, ray_obj)
+    payloads = _band_unit_payloads("bands-adaptive", 4)
+    for payload in payloads:
+        payload["dataset"]["assets"][0]["attributes"] = {"width": 4000, "height": 4000}
+
+    outcomes = run_entity_dataset_jobs(payloads, None)
+
+    assert len(ray_obj.submitted) == 12
+    assert ray_obj.max_active == 12
+    attributes = outcomes[0]["result"]["timings"]["batch_driver"]["attributes"]
+    assert attributes["entity_planning_stream_count"] == 4
+    assert attributes["asset_parallelism"] == 3
+    assert attributes["in_flight_peak"] == 12
+    submitted_pairs = [
+        (str(value["dataset"]["bands"][0]["band_code"]), str(cell["space_code"]))
+        for _ref, value in ray_obj.submitted
+        for cell in value.get("entity_cover_cells") or []
+    ]
+    assert len(submitted_pairs) == 12
+    assert len(set(submitted_pairs)) == 12
+
+
 def test_entity_scheduler_queries_capacity_after_ray_init_and_parallelizes_band_tasks(monkeypatch) -> None:
     monkeypatch.setenv("CUBE_ENTITY_RAY_PARALLELISM", "1")
+    monkeypatch.setenv("CUBE_ENTITY_ADAPTIVE_SUBDIVISION", "0")
     monkeypatch.delenv("CUBE_ENTITY_BANDS_PER_TASK", raising=False)
     monkeypatch.delenv("CUBE_ENTITY_MAX_IN_FLIGHT", raising=False)
     monkeypatch.setenv("CUBE_ENTITY_NODE_RESOURCE", "cube_partition_worker")
@@ -1285,6 +1534,7 @@ def test_entity_batch_timing_records_once_with_budget_peak_and_completed_tasks(m
 
 def test_entity_batch_completed_task_count_deduplicates_grouped_band_units(monkeypatch) -> None:
     monkeypatch.setenv("CUBE_ENTITY_RAY_PARALLELISM", "2")
+    monkeypatch.setenv("CUBE_ENTITY_ADAPTIVE_SUBDIVISION", "0")
     monkeypatch.setenv("CUBE_ENTITY_BANDS_PER_TASK", "4")
     monkeypatch.delenv("CUBE_ENTITY_MAX_IN_FLIGHT", raising=False)
     ray_obj = _FakeSchedulerRay(ready_order="forward", nodes=_cluster_nodes())

@@ -112,6 +112,7 @@ class RayJobPartitionSubmitter:
         for name in (
             "CUBE_WEB_RAY_BATCH_SCHEDULER",
             "CUBE_ENTITY_RAY_PARALLELISM",
+            "CUBE_ENTITY_ADAPTIVE_SUBDIVISION",
             "CUBE_ENTITY_BANDS_PER_TASK",
             "CUBE_ENTITY_UPLOAD_WORKERS",
             "CUBE_ENTITY_MINIO_PARALLEL_UPLOADS",
