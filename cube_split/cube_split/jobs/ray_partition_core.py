@@ -8,6 +8,7 @@ import json
 import math
 import os
 import shutil
+import threading
 import time
 from collections import defaultdict
 from dataclasses import dataclass
@@ -102,6 +103,21 @@ def _clear_source_cache(cache_dir: Path) -> None:
     shutil.rmtree(resolved, ignore_errors=True)
 
 
+_SOURCE_CACHE_LOCAL_LOCKS: dict[str, threading.Lock] = {}
+_SOURCE_CACHE_LOCAL_LOCKS_GUARD = threading.Lock()
+
+
+def _source_cache_local_lock(path: Path) -> threading.Lock:
+    """Serialize same-process callers before taking the cross-process flock."""
+    key = str(path)
+    with _SOURCE_CACHE_LOCAL_LOCKS_GUARD:
+        lock = _SOURCE_CACHE_LOCAL_LOCKS.get(key)
+        if lock is None:
+            lock = threading.Lock()
+            _SOURCE_CACHE_LOCAL_LOCKS[key] = lock
+        return lock
+
+
 def cache_source_cog(
     cog_uri: str,
     cache_dir: Path,
@@ -117,17 +133,19 @@ def cache_source_cog(
     source_bucket = parsed.netloc
     key = unquote(parsed.path).lstrip("/")
     cache_dir.mkdir(parents=True, exist_ok=True)
-    target = cache_dir / hashlib.sha256(cog_uri.encode("utf-8")).hexdigest() / Path(key).name
+    uri_digest = hashlib.sha256(cog_uri.encode("utf-8")).hexdigest()
+    target = cache_dir / uri_digest / Path(key).name
     target.parent.mkdir(parents=True, exist_ok=True)
-    lock_path = target.with_name(f"{target.name}.lock")
-    # Keep the coordination inode outside the directory that ENOSPC cleanup
-    # removes; otherwise a concurrent caller could recreate a new lock file
-    # while the purge still holds the old inode.
+    # Keep both target and root coordination inodes outside cache_dir: ENOSPC
+    # cleanup removes cache_dir, and deleting lock files would let a waiter
+    # recreate a new inode and download the same immutable object twice.
+    lock_path = _cache_lock_path_for_target(target)
+    lock_path.parent.mkdir(parents=True, exist_ok=True)
     cache_lock_path = cache_dir.parent / f".{cache_dir.name}.cache.lock"
     cache_started = time.perf_counter()
     cache_hit = False
     download_elapsed = 0.0
-    with lock_path.open("a+") as lock, cache_lock_path.open("a+") as cache_lock:
+    with _source_cache_local_lock(lock_path), lock_path.open("a+") as lock, cache_lock_path.open("a+") as cache_lock:
         fcntl.flock(lock.fileno(), fcntl.LOCK_EX)
         # Acquire the shared root lock only after the target lock.  This keeps
         # the lock order deadlock-free when an ENOSPC retry upgrades to an
@@ -136,17 +154,33 @@ def cache_source_cog(
         try:
             remote_identity = _object_identity(minio_client.stat_object(source_bucket, key))
             identity = _read_identity_sidecar(target) if target.exists() else {}
-            local_identity = ""
-            if target.exists():
+            local_ref = str(identity.get("local") or "")
+            cache_hit = False
+            if target.exists() and remote_identity and identity.get("remote") == remote_identity:
                 try:
-                    local_identity = _local_file_identity(target)
+                    current_stat = _local_stat_identity(target)
                 except OSError:
-                    local_identity = ""
-            cache_hit = bool(
-                local_identity
-                and identity.get("remote") == remote_identity
-                and identity.get("local") == local_identity
-            )
+                    current_stat = ""
+                # The cache file is immutable between atomic replaces; a
+                # matching stat fingerprint proves the bytes described by the
+                # sidecar without rereading the whole source.
+                if current_stat and identity.get("stat") == current_stat:
+                    cache_hit = True
+                elif local_ref:
+                    # Legacy sidecar (or metadata-only change): content was not
+                    # fingerprinted yet, so verify it once and store the cheap
+                    # stat identity for all later hits.
+                    try:
+                        cache_hit = _local_file_identity(target) == local_ref
+                    except OSError:
+                        cache_hit = False
+                    if cache_hit:
+                        _write_identity_sidecar(
+                            target,
+                            remote=remote_identity,
+                            local=local_ref,
+                            stat=current_stat,
+                        )
             if not cache_hit:
                 target.unlink(missing_ok=True)
                 _identity_sidecar_path(target).unlink(missing_ok=True)
@@ -166,10 +200,13 @@ def cache_source_cog(
                     minio_client.fget_object(source_bucket, key, str(temporary))
                 download_elapsed = time.perf_counter() - download_started
                 temporary.replace(target)
+                # Hash lazily: preview/quality caches never need a content
+                # digest, while entity/carbon checksum callers compute and
+                # persist it once through cached_source_checksum().
                 _write_identity_sidecar(
                     target,
                     remote=remote_identity,
-                    local=_local_file_identity(target),
+                    stat=_local_stat_identity(target),
                 )
         finally:
             # Release the target lock before the root lock so a purge cannot
@@ -220,8 +257,14 @@ def _read_identity_sidecar(target: Path) -> dict[str, str]:
 
 
 def _write_identity_sidecar(target: Path, **identity: str) -> None:
+    sidecar = _identity_sidecar_path(target)
     lines = [f"{key}={value}" for key, value in sorted(identity.items()) if value]
-    _identity_sidecar_path(target).write_text("\n".join(lines), encoding="utf-8")
+    temporary = sidecar.with_name(f"{sidecar.name}.{os.getpid()}.{threading.get_ident()}.tmp")
+    try:
+        temporary.write_text("\n".join(lines), encoding="utf-8")
+        temporary.replace(sidecar)
+    finally:
+        temporary.unlink(missing_ok=True)
 
 
 def _local_file_identity(path: Path) -> str:
@@ -230,6 +273,102 @@ def _local_file_identity(path: Path) -> str:
         for chunk in iter(lambda: stream.read(1024 * 1024), b""):
             digest.update(chunk)
     return f"sha256:{digest.hexdigest()}"
+
+
+def _stat_identity_from_stat(stat: os.stat_result) -> str:
+    return f"stat:{stat.st_dev}:{stat.st_ino}:{stat.st_size}:{stat.st_mtime_ns}:{stat.st_ctime_ns}"
+
+
+def _local_stat_identity(path: Path) -> str:
+    """Cheap identity for an immutable cache file between atomic replaces."""
+    return _stat_identity_from_stat(path.stat())
+
+
+def _cache_lock_path_for_target(target: Path) -> Path:
+    """Match the lock path shared with ``cache_source_cog`` for one target."""
+    cache_dir = target.parent.parent
+    return cache_dir.parent / f".{cache_dir.name}.locks" / f"{target.parent.name}.lock"
+
+
+def _compute_cached_source_checksum(path: Path) -> tuple[str, int, bool] | None:
+    """Verify or compute the digest of one cache target while holding its lock."""
+    try:
+        identity = _read_identity_sidecar(path)
+        if not identity:
+            return None
+        stat = path.stat()
+        stat_identity = _stat_identity_from_stat(stat)
+    except OSError:
+        return None
+    remote = str(identity.get("remote") or "")
+    local_ref = str(identity.get("local") or "")
+    if local_ref.startswith("sha256:"):
+        if identity.get("stat") == stat_identity:
+            return local_ref[len("sha256:"):], int(stat.st_size), True
+        try:
+            observed = _local_file_identity(path)
+            current = path.stat()
+        except OSError:
+            return None
+        if observed != local_ref:
+            return None
+        current_identity = _stat_identity_from_stat(current)
+        if current_identity != stat_identity:
+            return None
+        _write_identity_sidecar(path, remote=remote, local=local_ref, stat=current_identity)
+        return local_ref[len("sha256:"):], int(current.st_size), False
+    stat_ref = str(identity.get("stat") or "")
+    if stat_ref and stat_ref != stat_identity:
+        # The target changed outside the cache lock; never bless those bytes.
+        return None
+    try:
+        observed = _local_file_identity(path)
+        after = path.stat()
+    except OSError:
+        return None
+    if _stat_identity_from_stat(after) != stat_identity:
+        return None
+    _write_identity_sidecar(path, remote=remote, local=observed, stat=stat_identity)
+    return observed[len("sha256:"):], int(stat.st_size), False
+
+
+def cached_source_checksum(path: Path) -> tuple[str, int, bool] | None:
+    """Return (sha256, size, reused) for a cache file, computing lazily once.
+
+    ``reused`` is true only when the sidecar already held a verified digest for
+    the unchanged stat fingerprint; a freshly computed digest is persisted
+    under the same per-target lock as ``cache_source_cog`` so sibling worker
+    processes reuse it without hashing the immutable source again.
+    """
+    if not _identity_sidecar_path(path).exists():
+        return None
+    try:
+        identity = _read_identity_sidecar(path)
+        stat = path.stat()
+    except OSError:
+        return None
+    local_ref = str(identity.get("local") or "")
+    if local_ref.startswith("sha256:") and identity.get("stat") == _stat_identity_from_stat(stat):
+        return local_ref[len("sha256:"):], int(stat.st_size), True
+    lock_path = _cache_lock_path_for_target(path)
+    try:
+        lock_path.parent.mkdir(parents=True, exist_ok=True)
+        with _source_cache_local_lock(lock_path), lock_path.open("a+") as lock:
+            fcntl.flock(lock.fileno(), fcntl.LOCK_EX)
+            try:
+                return _compute_cached_source_checksum(path)
+            finally:
+                fcntl.flock(lock.fileno(), fcntl.LOCK_UN)
+    except OSError:
+        return _compute_cached_source_checksum(path)
+
+
+def cached_source_sha256(path: Path) -> tuple[str, int] | None:
+    """Return (sha256, size) for a cached source file, computing lazily once."""
+    record = cached_source_checksum(path)
+    if record is None:
+        return None
+    return record[0], record[1]
 
 
 def create_unique_run_dir(output_dir: Path, *, prefix: str = "run") -> Path:

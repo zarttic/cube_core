@@ -38,7 +38,8 @@ DEFAULT_ENTITY_MIN_TASK_PIXELS = 262_144
 _ENTITY_COVER_CACHE: dict[tuple[str, int, str, tuple[float, ...]], list[dict[str, Any]]] = {}
 _ENTITY_COVER_CACHE_LOCK = Lock()
 _RAY_INIT_LOCK = Lock()
-_SOURCE_CHECKSUM_CACHE: dict[tuple[str, int, int], tuple[str, int]] = {}
+_SOURCE_CHECKSUM_CACHE: dict[tuple[str, int, int, int, int], tuple[str, int]] = {}
+_SOURCE_CHECKSUM_INFLIGHT: dict[tuple[str, int, int, int, int], Lock] = {}
 _SOURCE_CHECKSUM_CACHE_LOCK = Lock()
 
 
@@ -237,6 +238,12 @@ def _entity_tile_tmp_dir() -> Path:
     return Path(cache_dir or "/tmp/cube_split_source_cache") / "entity_tiles"
 
 
+def _entity_source_cache_dir() -> Path:
+    """Where loader-owned source COGs are cached for this worker."""
+    cache_dir = runtime_config.env_text("CUBE_SOURCE_CACHE_DIR", "/tmp/cube_split_source_cache")
+    return Path(cache_dir or "/tmp/cube_split_source_cache") / "loader"
+
+
 def _requested_worker_container_limit(payload: dict[str, Any]) -> int | None:
     """Return an explicit per-task Worker limit; zero keeps legacy defaults."""
     try:
@@ -258,16 +265,45 @@ def _sha256_file(path: Path) -> tuple[str, int]:
 
 def _sha256_file_cached(path: Path) -> tuple[str, int, bool]:
     """Reuse a checksum for an unchanged worker-local source cache file."""
-    stat = path.stat()
-    key = (str(path), int(stat.st_size), int(stat.st_mtime_ns))
-    with _SOURCE_CHECKSUM_CACHE_LOCK:
-        cached = _SOURCE_CHECKSUM_CACHE.get(key)
+    from cube_split.jobs.ray_partition_core import cached_source_checksum
+
+    cached = cached_source_checksum(path)
     if cached is not None:
-        return cached[0], cached[1], True
-    digest, size = _sha256_file(path)
-    with _SOURCE_CHECKSUM_CACHE_LOCK:
-        _SOURCE_CHECKSUM_CACHE[key] = (digest, size)
-    return digest, size, False
+        return cached
+    stat = path.stat()
+    key = (
+        str(path),
+        int(stat.st_size),
+        int(stat.st_mtime_ns),
+        int(stat.st_ino),
+        int(stat.st_ctime_ns),
+    )
+    while True:
+        with _SOURCE_CHECKSUM_CACHE_LOCK:
+            cached = _SOURCE_CHECKSUM_CACHE.get(key)
+            if cached is not None:
+                return cached[0], cached[1], True
+            inflight = _SOURCE_CHECKSUM_INFLIGHT.get(key)
+            if inflight is None:
+                inflight = Lock()
+                inflight.acquire()
+                _SOURCE_CHECKSUM_INFLIGHT[key] = inflight
+                owner = True
+            else:
+                owner = False
+        if owner:
+            break
+        with inflight:
+            pass
+    try:
+        digest, size = _sha256_file(path)
+        with _SOURCE_CHECKSUM_CACHE_LOCK:
+            _SOURCE_CHECKSUM_CACHE[key] = (digest, size)
+        return digest, size, False
+    finally:
+        with _SOURCE_CHECKSUM_CACHE_LOCK:
+            _SOURCE_CHECKSUM_INFLIGHT.pop(key, None)
+        inflight.release()
 
 
 def _ray_init_runtime_env(runtime_env: dict[str, Any] | None) -> dict[str, Any] | None:
@@ -403,14 +439,107 @@ def _entity_block_windows(window: Any, max_pixels: int) -> list[Any]:
 
 def _entity_tile_profile(source: Any, dest_window: Any, profile: dict[str, Any]) -> dict[str, Any]:
     dest_profile = profile.copy()
+    # Lossless ZSTD level 1 is substantially faster to close than the source
+    # COG's default deflate level while staying a standard GeoTIFF codec.
+    for option in ("compress", "zlevel", "zstd_level", "predictor"):
+        dest_profile.pop(option, None)
     dest_profile.update(
         driver="GTiff",
         count=1,
         width=int(dest_window.width),
         height=int(dest_window.height),
         transform=source.window_transform(dest_window),
+        compress="ZSTD",
+        zstd_level=1,
     )
     return dest_profile
+
+
+def _entity_tile_blocks(
+    source: Any,
+    dest_window: Any,
+    source_band_index: int,
+    block_pixels: int,
+) -> list[Any]:
+    """Split the tile into bounded blocks without splitting source tile rows."""
+    from rasterio.windows import Window
+
+    width, height = int(dest_window.width), int(dest_window.height)
+    if width <= 0 or height <= 0:
+        return []
+    col_off = int(dest_window.col_off)
+    row_off = int(dest_window.row_off)
+    non_integer_window = (
+        float(dest_window.col_off) != col_off
+        or float(dest_window.row_off) != row_off
+        or float(dest_window.width) != width
+        or float(dest_window.height) != height
+    )
+    try:
+        block_rows = int(source.block_shapes[source_band_index - 1][0])
+    except (AttributeError, IndexError, TypeError, ValueError):
+        block_rows = 0
+    # Splitting inside a source tile row decodes the same source blocks again
+    # for each adjacent block. Align splits to source tile boundaries whenever
+    # one full source tile row fits the read budget.
+    if (
+        non_integer_window
+        or block_rows <= 1
+        or width > block_pixels
+        or block_rows * width > block_pixels
+    ):
+        return _entity_block_windows(dest_window, block_pixels)
+    max_rows = max(1, block_pixels // width)
+    blocks: list[Any] = []
+    row = row_off
+    row_end = row_off + height
+    while row < row_end:
+        remainder = (block_rows - (row % block_rows)) % block_rows
+        if remainder:
+            rows = min(remainder, row_end - row)
+        else:
+            rows = min((max_rows // block_rows) * block_rows, row_end - row)
+        blocks.append(Window(0, row - row_off, width, rows))
+        row += rows
+    return blocks
+
+
+def _record_entity_phase(timing: TimingRecorder | None, name: str, started: float) -> None:
+    if timing is not None:
+        timing.add_phase(name, perf_counter() - started)
+
+
+_ENTITY_GEOMETRY_MASK_PIXEL_BUDGET = 16_000_000
+
+
+def _entity_direct_nodata_value(source: Any, source_band_index: int, nodata: Any) -> int | None:
+    """Return an exact integer nodata value safe for direct array comparison.
+
+    Floating-point dtypes, non-integral nodata and values outside the band
+    integer range keep GDAL's ``read_masks`` semantics instead.
+    """
+    import numpy as np
+
+    try:
+        dtype = np.dtype(source.dtypes[source_band_index - 1])
+    except (AttributeError, IndexError, TypeError, ValueError):
+        return None
+    if not np.issubdtype(dtype, np.integer):
+        return None
+    if isinstance(nodata, (bool, np.bool_)):
+        return None
+    if isinstance(nodata, (int, np.integer)):
+        value = int(nodata)
+    elif isinstance(nodata, (float, np.floating)):
+        if not math.isfinite(float(nodata)) or float(nodata) != math.trunc(float(nodata)):
+            return None
+        value = int(nodata)
+    else:
+        return None
+    bounds = np.iinfo(dtype)
+    if value < int(bounds.min) or value > int(bounds.max):
+        return None
+    return value
 
 
 def _write_entity_tile_band(
@@ -421,37 +550,95 @@ def _write_entity_tile_band(
     dest_window: Any,
     source_band_index: int,
     block_pixels: int,
+    timing: TimingRecorder | None = None,
 ) -> None:
     """Write one entity band with its combined source and geometry mask."""
     import numpy as np
+    from rasterio.enums import MaskFlags
     from rasterio.features import geometry_mask
     from rasterio.windows import Window
 
     fill = source.nodata if source.nodata is not None else 0
-    for block in _entity_block_windows(dest_window, block_pixels):
+    all_valid_flags = {MaskFlags.all_valid}
+    nodata_flags = {MaskFlags.nodata}
+    width, height = int(dest_window.width), int(dest_window.height)
+    use_full_geometry_mask = width * height <= _ENTITY_GEOMETRY_MASK_PIXEL_BUDGET
+    geometry_inside = None
+    if use_full_geometry_mask:
+        geometry_started = perf_counter()
+        geometry_inside = geometry_mask(
+            [geometry],
+            out_shape=(height, width),
+            transform=source.window_transform(dest_window),
+            invert=True,
+        )
+        _record_entity_phase(timing, "entity.tile_geometry", geometry_started)
+    elif timing is not None:
+        timing.add_counter("entity.tile_geometry_block_fallback_count")
+    for block in _entity_tile_blocks(source, dest_window, source_band_index, block_pixels):
         source_window = Window(
             dest_window.col_off + block.col_off,
             dest_window.row_off + block.row_off,
             block.width,
             block.height,
         )
+        started = perf_counter()
         data = source.read(indexes=[source_band_index], window=source_window)
-        source_mask = source.read_masks(source_band_index, window=source_window)
-        inside = geometry_mask(
-            [geometry],
-            out_shape=data.shape[1:],
-            transform=source.window_transform(source_window),
-            invert=True,
-        )
-        # Both masks and the data block are owned by this read. Reuse them
-        # instead of allocating another data block and an int64 mask.
-        np.logical_and(inside, source_mask, out=inside)
-        source_mask.fill(0)
-        source_mask[inside] = 255
-        np.logical_not(inside, out=inside)
-        data[0, inside] = fill
+        _record_entity_phase(timing, "entity.tile_read", started)
+        started = perf_counter()
+        if geometry_inside is not None:
+            row_start = int(block.row_off)
+            col_start = int(block.col_off)
+            inside = geometry_inside[
+                row_start:row_start + int(block.height),
+                col_start:col_start + int(block.width),
+            ].copy()
+        else:
+            geometry_started = perf_counter()
+            inside = geometry_mask(
+                [geometry],
+                out_shape=(int(block.height), int(block.width)),
+                transform=source.window_transform(source_window),
+                invert=True,
+            )
+            _record_entity_phase(timing, "entity.tile_geometry", geometry_started)
+        flags = set(source.mask_flag_enums[source_band_index - 1])
+        direct_nodata = None
+        if flags == nodata_flags and source.nodata is not None:
+            direct_nodata = _entity_direct_nodata_value(source, source_band_index, source.nodata)
+        if flags == all_valid_flags:
+            # No source mask or nodata: the geometry mask is the whole mask.
+            source_mask = inside.astype(np.uint8)
+            source_mask *= 255
+            np.logical_not(inside, out=inside)
+            data[0][inside] = fill
+            if timing is not None:
+                timing.add_counter("entity.tile_source_mask_skipped_count")
+        elif direct_nodata is not None:
+            # Derive an exact integer nodata mask from the decoded block
+            # instead of asking GDAL for a mask band, avoiding a second decode.
+            source_valid = data[0] != direct_nodata
+            np.logical_and(inside, source_valid, out=inside)
+            source_mask = inside.astype(np.uint8)
+            source_mask *= 255
+            np.logical_not(inside, out=inside)
+            data[0][inside] = fill
+        else:
+            source_mask = source.read_masks(source_band_index, window=source_window)
+            np.logical_and(inside, source_mask, out=inside)
+            source_mask.fill(0)
+            np.copyto(source_mask, np.uint8(255), where=inside)
+            np.logical_not(inside, out=inside)
+            data[0][inside] = fill
+        _record_entity_phase(timing, "entity.tile_mask", started)
+        started = perf_counter()
         destination.write(data, window=block)
+        _record_entity_phase(timing, "entity.tile_data_write", started)
+        started = perf_counter()
         destination.write_mask(source_mask, window=block)
+        _record_entity_phase(timing, "entity.tile_mask_write", started)
+        if timing is not None:
+            timing.add_counter("entity.tile_block_count")
 
 
 def _stream_entity_tile(
@@ -463,6 +650,7 @@ def _stream_entity_tile(
     profile: dict[str, Any],
     path: Path,
     block_pixels: int,
+    timing: TimingRecorder | None = None,
 ) -> Path:
     """Write one entity tile band through bounded read blocks."""
     import rasterio
@@ -471,7 +659,10 @@ def _stream_entity_tile(
     path.parent.mkdir(parents=True, exist_ok=True)
     try:
         with rasterio.Env(GDAL_TIFF_INTERNAL_MASK="YES"):
-            with rasterio.open(path, "w", **dest_profile) as destination:
+            open_started = perf_counter()
+            destination = rasterio.open(path, "w", **dest_profile)
+            _record_entity_phase(timing, "entity.tile_open", open_started)
+            try:
                 _write_entity_tile_band(
                     destination,
                     source=source,
@@ -479,7 +670,12 @@ def _stream_entity_tile(
                     dest_window=dest_window,
                     source_band_index=source_band_index,
                     block_pixels=block_pixels,
+                    timing=timing,
                 )
+            finally:
+                close_started = perf_counter()
+                destination.close()
+                _record_entity_phase(timing, "entity.tile_close", close_started)
     except BaseException:
         path.unlink(missing_ok=True)
         raise
@@ -494,6 +690,7 @@ def _encode_entity_tile(
     source_band_index: int,
     profile: dict[str, Any],
     block_pixels: int,
+    timing: TimingRecorder | None = None,
 ) -> bytes:
     """Encode one small entity tile band as a single-file in-memory GeoTIFF."""
     import rasterio
@@ -503,7 +700,10 @@ def _encode_entity_tile(
     try:
         with rasterio.Env(GDAL_TIFF_INTERNAL_MASK="YES"):
             with MemoryFile() as memory:
-                with memory.open(**dest_profile) as destination:
+                open_started = perf_counter()
+                destination = memory.open(**dest_profile)
+                _record_entity_phase(timing, "entity.tile_open", open_started)
+                try:
                     _write_entity_tile_band(
                         destination,
                         source=source,
@@ -511,8 +711,16 @@ def _encode_entity_tile(
                         dest_window=dest_window,
                         source_band_index=source_band_index,
                         block_pixels=block_pixels,
+                        timing=timing,
                     )
-                return memory.read()
+                finally:
+                    close_started = perf_counter()
+                    destination.close()
+                    _record_entity_phase(timing, "entity.tile_close", close_started)
+                read_started = perf_counter()
+                payload = memory.read()
+                _record_entity_phase(timing, "entity.tile_memory_read", read_started)
+                return payload
     except OSError as exc:
         raise RuntimeError(f"entity tile encode failed: {exc}") from None
 
@@ -1071,7 +1279,7 @@ def _execute_raster_dataset(value: dict[str, Any]) -> dict[str, Any]:
         with timing.phase("source.cache"):
             local_path = cache_source_cog(
                 source_uri,
-                Path("/tmp/cube_split_source_cache") / "loader",
+                _entity_source_cache_dir(),
                 client,
                 parsed.netloc,
                 metrics=cache_metrics,
@@ -1238,6 +1446,7 @@ def _execute_raster_dataset(value: dict[str, Any]) -> dict[str, Any]:
                                         profile=source.profile,
                                         path=_entity_tile_tmp_dir() / f"{tile['output_id']}.tif",
                                         block_pixels=block_pixels,
+                                        timing=timing,
                                     )
                                 staged_paths.append(payload)
                                 with timing.phase("entity.tile_checksum"):
@@ -1251,6 +1460,7 @@ def _execute_raster_dataset(value: dict[str, Any]) -> dict[str, Any]:
                                         source_band_index=source_band_index,
                                         profile=source.profile,
                                         block_pixels=block_pixels,
+                                        timing=timing,
                                     )
                                 with timing.phase("entity.tile_checksum"):
                                     checksum = sha256(payload).hexdigest()

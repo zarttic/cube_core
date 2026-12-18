@@ -119,6 +119,7 @@ class RayJobPartitionSubmitter:
             "CUBE_ENTITY_NODE_RESOURCE",
             "CUBE_ENTITY_READ_BLOCK_PIXELS",
             "CUBE_ENTITY_TILE_TMP_DIR",
+            "CUBE_SOURCE_CACHE_DIR",
             "CUBE_ENTITY_MAX_IN_FLIGHT",
             "CUBE_ENTITY_WAIT_TIMEOUT_SECONDS",
             "CUBE_WEB_RAY_WORKER_RESOURCE",
