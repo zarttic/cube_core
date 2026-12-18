@@ -24,6 +24,7 @@ from urllib.parse import urlparse
 
 from cube_split import runtime_config
 from cube_split.jobs.cancellation import PartitionCancelledError
+from cube_split.jobs.ray_capacity import RayCapacityPoll, read_ray_capacity
 from cube_split.logging_config import ray_logging_level
 from cube_split.partition_timing import TimingRecorder
 
@@ -224,6 +225,14 @@ def _entity_wait_timeout() -> float:
     except (TypeError, ValueError):
         return DEFAULT_ENTITY_WAIT_TIMEOUT_SECONDS
     return max(0.05, value)
+
+
+def _capacity_refresh_seconds(name: str, default: float) -> float:
+    try:
+        value = float(runtime_config.env_text(name, str(default)))
+    except (TypeError, ValueError):
+        return default
+    return value if math.isfinite(value) and value >= 0 else default
 
 
 def _ray_entity_cpu_capacity(ray: Any | None) -> float | None:
@@ -1976,13 +1985,31 @@ def run_entity_dataset_jobs(
     # Ray capacity is only queryable once ray.init() has attached this driver to
     # the cluster; querying before init leaves the budget on the parallelism
     # fallback and can serialize otherwise independent tasks.
-    cpu_capacity = _ray_entity_cpu_capacity(ray)
-    max_in_flight = _entity_max_in_flight(
-        worker_container_limit,
-        parallelism=ray_parallelism,
-        ray=ray,
-        cpu_capacity=cpu_capacity,
-    )
+    options = _entity_task_options(payloads[0].get("worker_container_limit"))
+    capacity_interval = _capacity_refresh_seconds("CUBE_ENTITY_CAPACITY_REFRESH_SECONDS", 0)
+    capacity_poll = None
+    capacity_ceiling = DEFAULT_ENTITY_MAX_IN_FLIGHT_CAP
+    if capacity_interval:
+        capacity_ceiling = _entity_max_in_flight(
+            worker_container_limit, cpu_capacity=float(DEFAULT_ENTITY_MAX_IN_FLIGHT_CAP)
+        )
+        capacity_poll = RayCapacityPoll(
+            lambda: read_ray_capacity(ray, options),
+            interval=max(1.0, capacity_interval),
+            unavailable_timeout=max(
+                1.0, _capacity_refresh_seconds("CUBE_ENTITY_CAPACITY_UNAVAILABLE_SECONDS", 300)
+            ),
+        )
+        max_in_flight = capacity_poll.budget(capacity_ceiling, pending=False)
+        cpu_capacity = capacity_poll.snapshot.total_cpu if capacity_poll.snapshot is not None else None
+    else:
+        cpu_capacity = _ray_entity_cpu_capacity(ray)
+        max_in_flight = _entity_max_in_flight(
+            worker_container_limit,
+            parallelism=ray_parallelism,
+            ray=ray,
+            cpu_capacity=cpu_capacity,
+        )
     adaptive_enabled = _entity_adaptive_subdivision_enabled()
     stream_count = _entity_planning_stream_count(groups)
     asset_parallelism = _entity_adaptive_planning_parallelism(
@@ -2011,7 +2038,6 @@ def run_entity_dataset_jobs(
         timing.set_attribute("batch_unit_count", len(payloads))
 
     execute_fn = ray.remote(_execute_raster_dataset)
-    options = _entity_task_options(payloads[0].get("worker_container_limit"))
     preferred_nodes = _entity_preferred_node_selector(ray, options)
     unit_to_group: dict[int, int] = {
         unit_index: group_index
@@ -2086,13 +2112,19 @@ def run_entity_dataset_jobs(
         planning_elapsed += perf_counter() - planning_started
     execution_started: float | None = None
     wait_timeout = _entity_wait_timeout()
+    if capacity_poll is not None:
+        wait_timeout = min(wait_timeout, max(1.0, capacity_interval))
+    active_budget = max_in_flight
     try:
         while not exhausted or pending:
             if cancellation_check is not None and cancellation_check():
                 _cancel_pending(ray, pending)
                 raise PartitionCancelledError("Partition task cancelled")
             _cancel_failed_group_pending(ray, pending, group_errors)
-            while not exhausted and len(pending) < max_in_flight:
+            if capacity_poll is not None and not exhausted:
+                active_budget = capacity_poll.budget(capacity_ceiling, pending=bool(pending))
+                max_in_flight = max(max_in_flight, active_budget)
+            while not exhausted and len(pending) < active_budget:
                 if cancellation_check is not None and cancellation_check():
                     _cancel_pending(ray, pending)
                     raise PartitionCancelledError("Partition task cancelled")
@@ -2135,8 +2167,12 @@ def run_entity_dataset_jobs(
                 with batch_timing.phase("ray.wait"):
                     ready, _ = ray.wait(list(pending), num_returns=1, timeout=wait_timeout)
                 batch_timing.add_counter("ray_wait_batch_count")
-                if ready:
+                if ready or capacity_poll is not None:
                     break
+            if capacity_poll is not None and not ready and exhausted:
+                # No more tasks to submit, but even the last pending reference
+                # needs the no-eligible-worker timeout and a current snapshot.
+                capacity_poll.budget(capacity_ceiling)
             batch_timing.add_counter("ray_ready_ref_count", len(ready))
             for reference in ready:
                 if reference not in pending:
@@ -2147,6 +2183,8 @@ def run_entity_dataset_jobs(
                     with batch_timing.phase("ray.result_get"):
                         result = ray.get(reference)
                     merge_ready_result(group_index, meta, result)
+                    if capacity_poll is not None:
+                        capacity_poll.record_progress()
                     batch_timing.add_counter("ray_task_completed_count")
                 except PartitionCancelledError:
                     raise
@@ -2161,6 +2199,18 @@ def run_entity_dataset_jobs(
         raise
 
     execution_finished = perf_counter()
+    if capacity_poll is not None:
+        batch_timing.set_attribute("max_in_flight", max_in_flight)
+        batch_timing.set_attribute("in_flight_budget", max_in_flight)
+        batch_timing.set_attribute("ray_capacity_refreshes", capacity_poll.refreshes)
+        batch_timing.set_attribute("ray_capacity_errors", capacity_poll.errors)
+        batch_timing.set_attribute("ray_capacity_ceiling", capacity_ceiling)
+        snapshot = capacity_poll.snapshot
+        batch_timing.set_attribute("ray_eligible_cpu_total", snapshot.total_cpu if snapshot else None)
+        batch_timing.set_attribute("ray_eligible_cpu_available", snapshot.available_cpu if snapshot else None)
+        batch_timing.set_attribute("ray_eligible_slots_total", snapshot.total_slots if snapshot else None)
+        batch_timing.set_attribute("ray_eligible_slots_available", snapshot.available_slots if snapshot else None)
+        batch_timing.set_attribute("ray_cluster_pending_task_bundles", snapshot.pending_task_bundles if snapshot else None)
     batch_timing.set_attribute("planning_elapsed_sec", round(planning_elapsed, 6))
     batch_timing.set_attribute(
         "execution_elapsed_sec",

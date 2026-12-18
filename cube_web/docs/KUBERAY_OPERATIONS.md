@@ -159,3 +159,25 @@ kubectl -n kuberay-system exec <worker-pod> -- bash -lc 'RAY_ADDRESS=auto ray st
 
 真实验收只使用独立命名空间的批次标识。运行完成后可关闭临时 API 或测试作业，
 但不得删除需要保留的业务输出。
+
+## #51 隔离验证：Driver 动态容量观测（可选）
+
+默认仍是启动时采样。隔离的 Autoscaler v2 集群可配置
+`CUBE_ENTITY_CAPACITY_REFRESH_SECONDS=5`，Web 会将它传给 Ray Job Driver。
+Driver 定期从当前 Ray 集群的 GCS 获取状态（请求超时 1 秒），分开记录有资格节点的
+CPU 总量、可用量、同时可容纳的任务槽位、以及整个集群未满足的 Task/Actor
+资源请求数。只有在同一节点上同时满足 CPU 和任务要求的自定义资源才计入，
+待启动、失效和回收中的节点不计入。可用量是观测值，不是为本 Driver 预留的容量。
+
+- 保留 `worker_container_limit`、`CUBE_ENTITY_MAX_IN_FLIGHT` 和代码硬上限。
+  扩容只扩大未提交任务的投递窗口；缩容不会取消已提交的工作。
+- 没有符合要求的 Worker 时仅允许一个待调度任务，让 Ray 看得到真实需求。
+  状态暂时不可用时沿用最近可信窗口；持续观测不到合格节点且作业没有推进时明确失败，
+  默认 `CUBE_ENTITY_CAPACITY_UNAVAILABLE_SECONDS=300`，不能把超时当成生产任务 SLA。
+- 这不是全局准入，也不会读写 RayCluster CR。业务积压到扩容的联动仍由 #52 跟踪，
+  存储局部性调度由 #54 跟踪；现有权限与发布流程不变。
+
+隔离验收时记录 Worker 组的 min/max、资源标签和集群配额，区分配置上限与观测到的
+总量、空闲量和未满足请求；用非生产的独立命名空间验证节点上下线、扩缩容和错误恢复。
+不将 2–16 个 Worker / 180 秒的试验建议复制到生产配置。关闭该功能将
+`CUBE_ENTITY_CAPACITY_REFRESH_SECONDS` 恢复为 0 后重启隔离环境的 Job。

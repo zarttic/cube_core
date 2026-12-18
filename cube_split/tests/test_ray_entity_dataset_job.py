@@ -1228,6 +1228,42 @@ def test_entity_cpu_capacity_respects_node_resource_and_cluster_fallback(monkeyp
     assert entity_module._entity_max_in_flight(None, ray=no_capacity_ray, parallelism=4) == 4
 
 
+def test_entity_scheduler_refreshes_while_waiting_and_dispatches_to_added_slots(monkeypatch) -> None:
+    from cube_split.jobs.ray_capacity import RayCapacity, RayCapacityPoll
+
+    now = [0.0]
+    monkeypatch.setenv("CUBE_ENTITY_CAPACITY_REFRESH_SECONDS", "1")
+    monkeypatch.setenv("CUBE_ENTITY_MAX_IN_FLIGHT", "3")
+    monkeypatch.setenv("CUBE_ENTITY_ADAPTIVE_SUBDIVISION", "0")
+    monkeypatch.setenv("CUBE_ENTITY_RAY_PARALLELISM", "4")
+    monkeypatch.setattr(
+        entity_module, "RayCapacityPoll",
+        lambda read, **kwargs: RayCapacityPoll(read, clock=lambda: now[0], **kwargs),
+    )
+    monkeypatch.setattr(
+        entity_module, "read_ray_capacity",
+        lambda _ray, _options: RayCapacity(8, 8, 8, 8, 0) if now[0] else RayCapacity(1, 0, 1, 0, 1),
+    )
+
+    class GrowingRay(_FakeSchedulerRay):
+        def wait(self, refs, *, num_returns=1, timeout=None):
+            if not now[0]:
+                assert self.active == 1
+                now[0] = 1.0
+                return [], list(refs)
+            return super().wait(refs, num_returns=num_returns, timeout=timeout)
+
+    ray = GrowingRay()
+    monkeypatch.setitem(sys.modules, "ray", ray)
+    _install_multi_asset_cover(monkeypatch)
+    outcomes = run_entity_dataset_jobs([_multi_asset_payload("growing", asset_count=1)], None)
+    attrs = outcomes[0]["result"]["timings"]["batch_driver"]["attributes"]
+    assert ray.max_active == 3
+    assert attrs["ray_eligible_slots_total"] == 8
+    assert attrs["ray_capacity_refreshes"] == 2
+    assert attrs["in_flight_peak"] == 3
+
+
 def test_entity_scheduler_obeys_hard_cap_and_explicit_limits(monkeypatch) -> None:
     monkeypatch.delenv("CUBE_ENTITY_MAX_IN_FLIGHT", raising=False)
     huge = _FakeSchedulerRay(nodes=_cluster_nodes(cpu_per_node=1000.0, count=2))
