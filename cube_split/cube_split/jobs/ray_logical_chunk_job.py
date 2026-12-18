@@ -8,12 +8,27 @@ import os
 from collections import deque
 from datetime import UTC, datetime
 from hashlib import sha256
+from types import SimpleNamespace
 from typing import Any, Callable, Iterator
 
 from grid_core.sdk import CubeEncoderSDK
 
 from cube_split import runtime_config
 from cube_split.jobs.logical_chunk_codec import compress_logical_chunk, logical_chunk_id, serialize_logical_chunk_rows
+from cube_split.jobs.logical_cover import (
+    asset_bbox_for_value,
+    asset_covers_cell,
+    asset_polygon,
+    bucket_minimal_cells_by_chunk,
+    cell_geometry_geojson,
+    cell_key,
+    cell_owner_point,
+    cell_record,
+    normalize_cover_mode,
+    plan_minimal_asset_cells,
+    shard_owns_point,
+    value_shards_own_minimal_cell,
+)
 from cube_split.jobs.logical_sharding import iter_shards, plan_logical_shards
 from cube_split.logging_config import ray_logging_level
 from cube_split.partition_timing import TimingRecorder
@@ -138,9 +153,20 @@ def _logical_task_limit(requested_limit: int | None = None) -> int:
         return 4
 
 
+def _shard_plan_summary(plan: Any) -> dict[str, Any]:
+    return {
+        "mode": plan.mode, "shards": plan.shard_count, "chunks": plan.chunk_count,
+        "est_cells": plan.estimated_cells, "est_rows": plan.estimated_rows,
+        "rows_per_chunk": plan.rows_per_chunk, "cells_per_shard": plan.cells_per_shard,
+        "shard_width_deg": round(plan.shard_width, 5), "shard_height_deg": round(plan.shard_height, 5),
+        "reason": plan.reason,
+    }
+
+
 def _logical_task_values(payload: dict[str, Any]) -> Iterator[dict[str, Any]]:
     per_task = max(1, int(runtime_config.env_text("CUBE_LOGICAL_SHARDS_PER_TASK", "16")))
     planner_sdk = CubeEncoderSDK()
+    cover_mode = normalize_cover_mode(payload.get("cover_mode"))
     for asset in payload["dataset"]["assets"]:
         bands = [band for band in payload["dataset"]["bands"] if band["source_asset_id"] == asset["source_asset_id"]]
         plan = plan_logical_shards(
@@ -151,6 +177,30 @@ def _logical_task_values(payload: dict[str, Any]) -> Iterator[dict[str, Any]]:
             bands=len(bands) or 1,
             shards_per_task=per_task,
         )
+        plan_summary = _shard_plan_summary(plan)
+        if cover_mode == "minimal":
+            shards = list(iter_shards(asset["bbox"], plan.shard_width, plan.shard_height))
+            asset_bbox = [float(value) for value in asset["bbox"][:4]]
+            cells = plan_minimal_asset_cells(
+                planner_sdk,
+                grid_type=str(payload["grid_type"]),
+                grid_level=int(payload["requested_grid_level"]),
+                asset_bbox=asset_bbox,
+            )
+            buckets = bucket_minimal_cells_by_chunk(
+                shards, cells, asset_bbox=asset_bbox, per_task=per_task,
+            )
+            for chunk_index, start in enumerate(range(0, len(shards), per_task)):
+                yield {
+                    **payload,
+                    "cover_mode": cover_mode,
+                    "asset": asset,
+                    "shards": shards[start : start + per_task],
+                    "shard_id": f"{asset['source_asset_id']}:{chunk_index}",
+                    "planned_cells": buckets.get(chunk_index, []),
+                    "shard_plan": plan_summary,
+                }
+            continue
         shards: list[tuple[float, float, float, float]] = []
         shard_number = 0
         for shard in iter_shards(asset["bbox"], plan.shard_width, plan.shard_height):
@@ -159,32 +209,22 @@ def _logical_task_values(payload: dict[str, Any]) -> Iterator[dict[str, Any]]:
                 continue
             yield {
                 **payload,
+                "cover_mode": cover_mode,
                 "asset": asset,
                 "shards": shards,
                 "shard_id": f"{asset['source_asset_id']}:{shard_number}",
-                "shard_plan": {
-                    "mode": plan.mode, "shards": plan.shard_count, "chunks": plan.chunk_count,
-                    "est_cells": plan.estimated_cells, "est_rows": plan.estimated_rows,
-                    "rows_per_chunk": plan.rows_per_chunk, "cells_per_shard": plan.cells_per_shard,
-                    "shard_width_deg": round(plan.shard_width, 5), "shard_height_deg": round(plan.shard_height, 5),
-                    "reason": plan.reason,
-                },
+                "shard_plan": plan_summary,
             }
             shard_number += 1
             shards = []
         if shards:
             yield {
                 **payload,
+                "cover_mode": cover_mode,
                 "asset": asset,
                 "shards": shards,
                 "shard_id": f"{asset['source_asset_id']}:{shard_number}",
-                "shard_plan": {
-                    "mode": plan.mode, "shards": plan.shard_count, "chunks": plan.chunk_count,
-                    "est_cells": plan.estimated_cells, "est_rows": plan.estimated_rows,
-                    "rows_per_chunk": plan.rows_per_chunk, "cells_per_shard": plan.cells_per_shard,
-                    "shard_width_deg": round(plan.shard_width, 5), "shard_height_deg": round(plan.shard_height, 5),
-                    "reason": plan.reason,
-                },
+                "shard_plan": plan_summary,
             }
 
 
@@ -204,48 +244,134 @@ def _plan_logical_chunk(value: dict[str, Any]) -> dict[str, Any]:
     timing.set_attribute("source_asset_id", asset["source_asset_id"])
     sdk = CubeEncoderSDK()
     grid_type, level = value["grid_type"], int(value["requested_grid_level"])
+    cover_mode = normalize_cover_mode(value.get("cover_mode"))
+    asset_bbox = asset_bbox_for_value(value)
+    asset_poly = asset_polygon(asset_bbox)
     bucket = _time_bucket(asset["time_start"], value["time_granularity"])
     timestamp = datetime.fromisoformat(asset["time_start"].replace("Z", "+00:00"))
     bands = [band for band in dataset["bands"] if band["source_asset_id"] == asset["source_asset_id"]]
     cells: dict[tuple[str, int, str | None], dict[str, Any]] = {}
     rows: list[dict[str, Any]] = []
-    for shard in value["shards"]:
+    geometry_cache: dict[tuple[str, int, str | None], dict[str, Any]] = {}
+    shape_cache: dict[tuple[str, int, str | None], Any] = {}
+    owner_point_cache: dict[tuple[str, int, str | None], tuple[float, float]] = {}
+    contain_cache: dict[tuple[str, int, str | None], bool] = {}
+
+    def remember_cell(cell: Any) -> None:
+        key = cell_key(cell)
+        if key in cells:
+            return
+        cell_geometry = cell_geometry_geojson(sdk, cell, grid_type, geometry_cache)
+        topology_code = getattr(cell, "topology_code", None)
+        cells[key] = {
+            "output_id": logical_output_id(
+                dataset_id=dataset["dataset_id"], output_version=value["output_version"],
+                source_asset_id="_grid", band_code="_cell", grid_type=grid_type,
+                grid_level=int(cell.grid_level), space_code=cell.space_code,
+                topology_code=topology_code, time_bucket="_", window_identity="cell",
+            ),
+            "grid_type": grid_type, "grid_level": int(cell.grid_level),
+            "space_code": cell.space_code, "topology_code": topology_code,
+            "bbox": cell.bbox, "geometry": cell_geometry,
+        }
+
+    if cover_mode == "minimal" and "planned_cells" in value:
         with timing.phase("grid.cover"):
-            covered = sdk.cover(
+            timing.add_counter("grid_shard_count", len(value["shards"]))
+            for record in value["planned_cells"]:
+                remember_cell(
+                    SimpleNamespace(
+                        grid_type=str(record.get("grid_type") or grid_type),
+                        grid_level=int(record["grid_level"]),
+                        space_code=str(record["space_code"]),
+                        topology_code=record.get("topology_code"),
+                        bbox=[float(item) for item in record["bbox"]],
+                        geometry=record.get("geometry"),
+                    )
+                )
+    elif cover_mode == "minimal":
+        # Direct worker invocation without planner-assigned cells: compute the whole
+        # compact cover once and keep only the cells owned by this chunk's shards.
+        with timing.phase("grid.cover"):
+            timing.add_counter("grid_shard_count", len(value["shards"]))
+            covered_cells = sdk.cover(
                 grid_type=grid_type,
                 requested_grid_level=level,
-                cover_mode=value["cover_mode"],
+                cover_mode="minimal",
                 boundary_type=BoundaryType.BBOX,
-                bbox=shard,
+                bbox=asset_bbox,
                 crs="EPSG:4326",
             )
-        timing.add_counter("grid_shard_count")
-        with timing.phase("logical.row_generation"):
+        for cell in covered_cells:
+            record = cell_record(cell, grid_type)
+            if value_shards_own_minimal_cell(value["shards"], record, asset_bbox=asset_bbox):
+                remember_cell(cell)
+    else:
+        for shard in value["shards"]:
+            with timing.phase("grid.cover"):
+                covered = sdk.cover(
+                    grid_type=grid_type,
+                    requested_grid_level=level,
+                    cover_mode="intersect",
+                    boundary_type=BoundaryType.BBOX,
+                    bbox=shard,
+                    crs="EPSG:4326",
+                )
+            timing.add_counter("grid_shard_count")
             for cell in covered:
-                timing.add_counter("grid_cell_count")
-                address = GridAddress(grid_type=grid_type, grid_level=int(cell.grid_level), space_code=cell.space_code, topology_code=cell.topology_code)
-                cell_key = (cell.space_code, int(cell.grid_level), cell.topology_code)
-                if cell_key not in cells:
-                    geometry = cell.geometry
-                    if geometry is None:
-                        with timing.phase("grid.geometry"):
-                            geometry = sdk.code_to_geometry(address=address)
-                    cells[cell_key] = {
-                        "output_id": logical_output_id(dataset_id=dataset["dataset_id"], output_version=value["output_version"], source_asset_id="_grid", band_code="_cell", grid_type=grid_type, grid_level=int(cell.grid_level), space_code=cell.space_code, topology_code=cell.topology_code, time_bucket="_", window_identity="cell"),
-                        "grid_type": grid_type, "grid_level": int(cell.grid_level), "space_code": cell.space_code, "topology_code": cell.topology_code,
-                        "bbox": cell.bbox, "geometry": geometry,
-                    }
-                # ST code is derived from (grid_type, grid_level, space_code, time_code) only, so all bands
-                # of one cell share a single computation: 2 bands save 1/2 and 4 bands save 3/4 of the
-                # segment (measured 4000 cells x 4 bands: 111ms -> 27ms; output bytes are unchanged).
-                st_code = sdk.generate_st_code(
-                    address=address, timestamp=timestamp, time_granularity=value["time_granularity"],
-                ).st_code
-                for band in bands:
-                    output_id = logical_output_id(dataset_id=dataset["dataset_id"], output_version=value["output_version"], source_asset_id=asset["source_asset_id"], band_code=band["band_code"], grid_type=grid_type, grid_level=int(cell.grid_level), space_code=cell.space_code, topology_code=cell.topology_code, time_bucket=bucket, window_identity="logical-reference")
-                    base = {"source_asset_id": asset["source_asset_id"], "band_code": band["band_code"], "grid_type": grid_type, "grid_level": int(cell.grid_level), "space_code": cell.space_code, "topology_code": cell.topology_code, "time_bucket": bucket}
-                    rows.append({"kind": "tiles", "row": {"output_id": output_id, **base, "tile_uri": asset["cog_uri"], "tile_kind": "logical_reference", "bbox": cell.bbox}})
-                    rows.append({"kind": "indexes", "row": {"output_id": f"{output_id}-index", "tile_output_id": None, **base, "acquisition_time": asset["time_start"], "st_code": st_code, "value_ref_uri": asset["cog_uri"], "window_col_off": None, "window_row_off": None, "window_width": None, "window_height": None, "attributes": {"band_unit_id": (band.get("attributes") or {}).get("band_unit_id")}}})
+                key = cell_key(cell)
+                if key in cells:
+                    continue
+                if cover_mode == "contain":
+                    contained = contain_cache.get(key)
+                    if contained is None:
+                        contained = asset_covers_cell(
+                            sdk, cell, grid_type=grid_type, asset_bbox=asset_bbox, asset_poly=asset_poly,
+                            geometry_cache=geometry_cache, shape_cache=shape_cache,
+                        )
+                        contain_cache[key] = contained
+                    if not contained:
+                        continue
+                point = owner_point_cache.get(key)
+                if point is None:
+                    point = cell_owner_point(
+                        sdk, cell, grid_type=grid_type, asset_bbox=asset_bbox, asset_poly=asset_poly,
+                        geometry_cache=geometry_cache, shape_cache=shape_cache,
+                    )
+                    owner_point_cache[key] = point
+                if not shard_owns_point(shard, point, asset_bbox):
+                    continue
+                remember_cell(cell)
+    with timing.phase("logical.row_generation"):
+        for cell_info in cells.values():
+            timing.add_counter("grid_cell_count")
+            cell_grid_level = int(cell_info["grid_level"])
+            address = GridAddress(
+                grid_type=grid_type, grid_level=cell_grid_level,
+                space_code=cell_info["space_code"], topology_code=cell_info["topology_code"],
+            )
+            # ST code is derived from (grid_type, grid_level, space_code, time_code) only, so all bands
+            # of one cell share a single computation: 2 bands save 1/2 and 4 bands save 3/4 of the
+            # segment (measured 4000 cells x 4 bands: 111ms -> 27ms; output bytes are unchanged).
+            st_code = sdk.generate_st_code(
+                address=address, timestamp=timestamp, time_granularity=value["time_granularity"],
+            ).st_code
+            for band in bands:
+                output_id = logical_output_id(
+                    dataset_id=dataset["dataset_id"], output_version=value["output_version"],
+                    source_asset_id=asset["source_asset_id"], band_code=band["band_code"],
+                    grid_type=grid_type, grid_level=cell_grid_level,
+                    space_code=cell_info["space_code"], topology_code=cell_info["topology_code"],
+                    time_bucket=bucket, window_identity="logical-reference",
+                )
+                base = {
+                    "source_asset_id": asset["source_asset_id"], "band_code": band["band_code"],
+                    "grid_type": grid_type, "grid_level": cell_grid_level,
+                    "space_code": cell_info["space_code"], "topology_code": cell_info["topology_code"],
+                    "time_bucket": bucket,
+                }
+                rows.append({"kind": "tiles", "row": {"output_id": output_id, **base, "tile_uri": asset["cog_uri"], "tile_kind": "logical_reference", "bbox": cell_info["bbox"]}})
+                rows.append({"kind": "indexes", "row": {"output_id": f"{output_id}-index", "tile_output_id": None, **base, "acquisition_time": asset["time_start"], "st_code": st_code, "value_ref_uri": asset["cog_uri"], "window_col_off": None, "window_row_off": None, "window_width": None, "window_height": None, "attributes": {"band_unit_id": (band.get("attributes") or {}).get("band_unit_id")}}})
     rows = [{"kind": "grid_cells", "row": row} for row in cells.values()] + rows
     with timing.phase("logical.chunk_serialize"):
         content = serialize_logical_chunk_rows(rows)

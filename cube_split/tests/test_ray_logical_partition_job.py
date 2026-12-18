@@ -1,11 +1,18 @@
 from __future__ import annotations
 
 import json
+import sys
 from argparse import Namespace
 from pathlib import Path
+from types import SimpleNamespace
+
+import pytest
+from grid_core.app.core.enums import BoundaryType
+from grid_core.sdk import CubeEncoderSDK
 
 from cube_web.services.partition_contracts import OutputIdentity, make_output_id
 
+import cube_split.jobs.ray_logical_chunk_job as logical_chunk_job
 from cube_split.jobs.cancellation import shutdown_ray_if_needed
 from cube_split.jobs.logical_chunk_codec import compress_logical_chunk, logical_chunk_id, serialize_logical_chunk_rows
 from cube_split.jobs.ray_logical_chunk_job import (
@@ -576,3 +583,225 @@ def test_staging_persist_reports_no_counts(monkeypatch):
 
     assert counts is None
     assert len(staged) == 1
+
+
+def _run_production_logical_case(
+    monkeypatch,
+    *,
+    grid_type: str,
+    grid_level: int,
+    asset_bbox: list[float],
+    cover_mode: str,
+    shards_per_task: int,
+):
+    monkeypatch.setenv("CUBE_LOGICAL_SHARDS_PER_TASK", str(shards_per_task))
+    monkeypatch.setenv("CUBE_LOGICAL_CHUNK_PERSIST", "direct")
+    monkeypatch.setattr(
+        "cube_split.runtime_config.minio_settings",
+        lambda: SimpleNamespace(
+            endpoint="localhost:9000", access_key="key", secret_key="secret",
+            secure=False, bucket="cube",
+        ),
+    )
+
+    uploads: dict[str, bytes] = {}
+
+    class _MissingObject(Exception):
+        code = "NoSuchKey"
+
+    class _FakeMinio:
+        def __init__(self, *args, **kwargs) -> None:
+            pass
+
+        def stat_object(self, bucket, key):
+            raise _MissingObject(key)
+
+        def put_object(self, bucket, key, data, length, content_type=None, metadata=None):
+            uploads[key] = data.getvalue()
+
+    monkeypatch.setitem(sys.modules, "minio", SimpleNamespace(Minio=_FakeMinio))
+
+    persisted: list[dict] = []
+    monkeypatch.setattr(
+        logical_chunk_job,
+        "_persist_chunk_rows",
+        lambda **kwargs: persisted.append(kwargs) or {"grid_cells": 0, "tiles": 0, "indexes": 0},
+    )
+
+    cover_calls: list[dict] = []
+
+    class _RecordingSDK(CubeEncoderSDK):
+        def cover(self, *args, **kwargs):
+            cover_calls.append(dict(kwargs))
+            return super().cover(*args, **kwargs)
+
+    monkeypatch.setattr(logical_chunk_job, "CubeEncoderSDK", lambda: _RecordingSDK())
+    monkeypatch.setattr("grid_core.sdk.CubeEncoderSDK", lambda: _RecordingSDK())
+
+    dataset_bands = [
+        {"source_asset_id": "asset-a", "band_code": "B01", "attributes": {"band_unit_id": "unit-b01"}},
+        {"source_asset_id": "asset-a", "band_code": "B02", "attributes": {"band_unit_id": "unit-b02"}},
+    ]
+    payload = {
+        "dataset": {
+            "dataset_id": "dataset-logical",
+            "assets": [{
+                "source_asset_id": "asset-a",
+                "bbox": asset_bbox,
+                "time_start": "2020-07-01T00:00:00Z",
+                "cog_uri": "s3://cube/cube/source/asset-a.tif",
+            }],
+            "bands": dataset_bands,
+        },
+        "task_id": "task-logical",
+        "output_version": "version-a",
+        "grid_type": grid_type,
+        "requested_grid_level": grid_level,
+        "cover_mode": cover_mode,
+        "time_granularity": "day",
+    }
+
+    values = list(logical_chunk_job._logical_task_values(payload))
+    results = [logical_chunk_job._plan_logical_chunk(value) for value in values]
+
+    baseline_sdk = CubeEncoderSDK()
+    expected_cells = [
+        (str(cell.space_code), int(cell.grid_level), cell.topology_code)
+        for cell in baseline_sdk.cover(
+            grid_type=grid_type,
+            requested_grid_level=grid_level,
+            cover_mode=cover_mode,
+            boundary_type=BoundaryType.BBOX,
+            bbox=asset_bbox,
+            crs="EPSG:4326",
+        )
+    ]
+    expected_keys = set(expected_cells)
+    assert len(expected_cells) == len(expected_keys)
+
+    all_rows = [row for entry in persisted for row in entry["rows"]]
+    grid_rows = [row for row in all_rows if row["kind"] == "grid_cells"]
+    grid_keys = [(row["space_code"], int(row["grid_level"]), row["topology_code"]) for row in grid_rows]
+    assert set(grid_keys) == expected_keys
+    assert len(grid_keys) == len(expected_keys)
+
+    all_tiles = [row["row"] for row in all_rows if row["kind"] == "tiles"]
+    all_indexes = [row["row"] for row in all_rows if row["kind"] == "indexes"]
+    assert len(all_tiles) == len(expected_keys) * len(dataset_bands)
+    assert len(all_indexes) == len(expected_keys) * len(dataset_bands)
+    for band in dataset_bands:
+        band_code = band["band_code"]
+        tiles = [row for row in all_tiles if row["band_code"] == band_code]
+        indexes = [row for row in all_indexes if row["band_code"] == band_code]
+        assert len(tiles) == len(expected_keys)
+        assert len(indexes) == len(expected_keys)
+        assert {(row["space_code"], int(row["grid_level"]), row["topology_code"]) for row in tiles} == expected_keys
+        assert {(row["space_code"], int(row["grid_level"]), row["topology_code"]) for row in indexes} == expected_keys
+    st_codes_by_cell: dict[tuple[str, int, str | None], set[str]] = {}
+    for row in all_indexes:
+        st_codes_by_cell.setdefault((row["space_code"], int(row["grid_level"]), row["topology_code"]), set()).add(row["st_code"])
+    assert all(len(codes) == 1 for codes in st_codes_by_cell.values())
+
+    assert len(results) == len(values)
+    assert uploads
+    return values, persisted, cover_calls, expected_keys
+
+
+@pytest.mark.parametrize("shards_per_task", [1, 4])
+@pytest.mark.parametrize("cover_mode", ["intersect", "contain", "minimal"])
+@pytest.mark.parametrize(
+    ("grid_type", "grid_level", "asset_bbox"),
+    [
+        ("geohash", 4, [116.0, 39.0, 117.2, 40.0]),
+        ("geohash", 5, [116.3, 39.8, 116.5, 40.0]),
+        ("mgrs", 0, [5.8, 47.8, 6.4, 48.2]),
+        ("mgrs", 1, [5.9, 47.9, 6.2, 48.1]),
+    ],
+)
+def test_logical_cover_modes_match_whole_sdk_across_shards(
+    monkeypatch, grid_type, grid_level, asset_bbox, cover_mode, shards_per_task,
+):
+    values, _persisted, cover_calls, expected_keys = _run_production_logical_case(
+        monkeypatch,
+        grid_type=grid_type,
+        grid_level=grid_level,
+        asset_bbox=asset_bbox,
+        cover_mode=cover_mode,
+        shards_per_task=shards_per_task,
+    )
+    if cover_mode == "minimal":
+        assert len(cover_calls) == 1
+        assert cover_calls[0]["cover_mode"] == "minimal"
+        assert [float(value) for value in cover_calls[0]["bbox"]] == asset_bbox
+        assigned = [
+            (record["space_code"], int(record["grid_level"]), record.get("topology_code"))
+            for value in values
+            for record in value["planned_cells"]
+        ]
+        assert set(assigned) == expected_keys
+        assert len(assigned) == len(expected_keys)
+    else:
+        assert cover_calls
+        assert all(call["cover_mode"] == "intersect" for call in cover_calls)
+        shard_bboxes = sorted(
+            tuple(float(item) for item in shard)
+            for value in values
+            for shard in value["shards"]
+        )
+        called_bboxes = sorted(tuple(float(item) for item in call["bbox"]) for call in cover_calls)
+        assert called_bboxes == shard_bboxes
+
+
+def test_geohash_minimal_compacts_across_shards(monkeypatch):
+    asset_bbox = [115.0, 38.0, 118.0, 41.0]
+    values, _persisted, cover_calls, expected_keys = _run_production_logical_case(
+        monkeypatch,
+        grid_type="geohash",
+        grid_level=4,
+        asset_bbox=asset_bbox,
+        cover_mode="minimal",
+        shards_per_task=4,
+    )
+    assert len(cover_calls) == 1
+    intersect_keys = {
+        (str(cell.space_code), int(cell.grid_level), cell.topology_code)
+        for cell in CubeEncoderSDK().cover(
+            grid_type="geohash", requested_grid_level=4, cover_mode="intersect",
+            boundary_type=BoundaryType.BBOX, bbox=asset_bbox, crs="EPSG:4326",
+        )
+    }
+    assert expected_keys != intersect_keys
+    assigned = {
+        (record["space_code"], int(record["grid_level"]), record.get("topology_code"))
+        for value in values
+        for record in value["planned_cells"]
+    }
+    assert assigned == expected_keys
+
+
+def test_mgrs_minimal_uses_sdk_encoding_set_as_baseline(monkeypatch):
+    asset_bbox = [178.0, -1.0, 179.9, 0.2]
+    values, _persisted, cover_calls, expected_keys = _run_production_logical_case(
+        monkeypatch,
+        grid_type="mgrs",
+        grid_level=1,
+        asset_bbox=asset_bbox,
+        cover_mode="minimal",
+        shards_per_task=4,
+    )
+    assert len(cover_calls) == 1
+    assert cover_calls[0]["cover_mode"] == "minimal"
+    intersect_keys = {
+        (str(cell.space_code), int(cell.grid_level), cell.topology_code)
+        for cell in CubeEncoderSDK().cover(
+            grid_type="mgrs", requested_grid_level=1, cover_mode="intersect",
+            boundary_type=BoundaryType.BBOX, bbox=asset_bbox, crs="EPSG:4326",
+        )
+    }
+    assert expected_keys != intersect_keys
+    assigned = {
+        (record["space_code"], int(record["grid_level"]), record.get("topology_code"))
+        for value in values
+        for record in value["planned_cells"]
+    }
+    assert assigned == expected_keys
