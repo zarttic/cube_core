@@ -69,6 +69,8 @@ CUBE_TEST_DISPATCH_DATABASE_DSN='<local isolated PostgreSQL DSN>' \
 
 ## 微批尚未接入
 
+现有隔离基础见 [#53 微批资格快照与建议清单](PARTITION_MICROBATCH_DEVELOPMENT.md)。
+
 文件中的纯兼容判断不创建 Ray Job；只返回锚任务表示退回单独运行，不是一个可提交的微批。
 接入前必须由服务端计算权限与执行契约指纹，只考虑
 同一认证账号、同一单一类目、同优先级且同授权/输出契约；质检、入库或混合剖分不能拼进。

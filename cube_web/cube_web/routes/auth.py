@@ -1,7 +1,8 @@
 from __future__ import annotations
 
 import logging
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
+from datetime import UTC, datetime
 from typing import Any
 
 from fastapi import APIRouter, Header, HTTPException, Request
@@ -10,6 +11,11 @@ from fastapi.responses import RedirectResponse
 from cube_web.services import auth_service, runtime_config
 from cube_web.services.access_control import is_admin_role
 from cube_web.services.api_errors import detail_code, detail_message, error_response, request_id_from_header
+from cube_web.services.partition_microbatch import (
+    VerifiedMicrobatchPrincipal,
+    configured_capture,
+    principal_from_verified_oauth,
+)
 
 logger = logging.getLogger(__name__)
 
@@ -22,6 +28,7 @@ OPTIONAL_AUTH_V1_PATHS = {"/v1/client-errors"}
 class Actor:
     username: str
     role: str
+    microbatch_principal: VerifiedMicrobatchPrincipal | None = None
 
 
 def actor_from_payload(payload: dict[str, Any]) -> Actor:
@@ -139,7 +146,15 @@ async def require_auth_for_api(request: Request, call_next):
         try:
             token = auth_service.bearer_token(request.headers.get("Authorization"))
             payload = auth_service.verify_access_token(token, settings)
-            request.state.actor = actor_from_payload(payload)
+            actor = actor_from_payload(payload)
+            capture = configured_capture()
+            if capture is not None:
+                principal = principal_from_verified_oauth(
+                    payload, verified_role=actor.role, profile=capture, now=datetime.now(UTC),
+                )
+                if principal is not None:
+                    actor = replace(actor, microbatch_principal=principal)
+            request.state.actor = actor
         except HTTPException as exc:
             if exc.status_code >= 500:
                 code = {502: "bad_gateway", 503: "service_unavailable"}.get(exc.status_code, "internal_error")

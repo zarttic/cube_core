@@ -14,6 +14,13 @@ from grid_core.sdk import CubeEncoderSDK
 from cube_web.services.http_errors import HTTPException
 from cube_web.services.partition_contracts import DatasetInput, StrictPartitionRequest
 from cube_web.services.partition_defaults import default_grid_level_for_resolution, resolution_metadata_from_assets
+from cube_web.services.partition_job_store import PostgresPartitionJobStore
+from cube_web.services.partition_microbatch import (
+    VerifiedMicrobatchPrincipal,
+    capture_eligible_scene,
+    configured_capture,
+    ensure_microbatch_schema,
+)
 from cube_web.services.partition_workflow import _safe_dataset_error
 from cube_web.services.scene_contracts import (
     CarbonFootprintPreviewRequest,
@@ -372,12 +379,21 @@ class SceneDomainService:
             "cell_limit_reached": False,
         }
 
-    def submit_partition_run(self, request: ScenePartitionRunRequest, *, requested_by: str = "system") -> dict[str, Any]:
+    def submit_partition_run(
+        self, request: ScenePartitionRunRequest, *, requested_by: str = "system",
+        microbatch_principal: VerifiedMicrobatchPrincipal | None = None,
+    ) -> dict[str, Any]:
         enable_deferred = getattr(self.workflow, "deferred_admission_enabled", None)
         durable = bool(callable(enable_deferred) and enable_deferred())
         bind_in_transaction = getattr(self.repository, "bind_initial_partition_task_in_transaction", None)
         if durable and not callable(bind_in_transaction):
             raise HTTPException(status_code=503, detail="Transactional scene binding is not configured")
+        store = self.workflow.store if durable and microbatch_principal is not None else None
+        capture = configured_capture() if isinstance(store, PostgresPartitionJobStore) else None
+        if capture is not None and microbatch_principal is not None and microbatch_principal.realm == capture.realm():
+            ensure_microbatch_schema(store)
+        else:
+            capture = None
         try:
             if durable:
                 run = self.repository.create_partition_run(
@@ -440,6 +456,11 @@ class SceneDomainService:
             if durable:
                 def bind(cursor: Any, task_id: str) -> None:
                     bind_in_transaction(cursor, partition_run_id, task_id, expected_claim_token=claim_token)
+                    if capture is not None and microbatch_principal is not None:
+                        capture_eligible_scene(
+                            cursor, task_id=task_id, partition_run_id=partition_run_id,
+                            principal=microbatch_principal, profile=capture,
+                        )
 
                 submission_kwargs["bind_dispatch_attempt"] = bind
                 submission_kwargs["requested_by"] = requested_by

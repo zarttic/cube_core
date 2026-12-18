@@ -158,6 +158,10 @@ def create_scene_partition_router(
     def submit_partition_run(payload: ScenePartitionRunRequest, request: Request) -> dict:
         actor = require_admin(current_actor(request))
         try:
+            if actor.microbatch_principal is not None:
+                return service.submit_partition_run(
+                    payload, requested_by=actor.username, microbatch_principal=actor.microbatch_principal,
+                )
             return service.submit_partition_run(payload, requested_by=actor.username)
         except ValueError as exc:
             raise HTTPException(status_code=422, detail=str(exc)) from exc

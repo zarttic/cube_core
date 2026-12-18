@@ -45,6 +45,13 @@ from cube_split.jobs.logical_cover import (
     shard_owns_point,
     value_shards_own_minimal_cell,
 )
+from cube_split.jobs.logical_member_fence import (
+    LogicalMemberBoundaryUncertain,
+    begin_logical_member_scheduler,
+    finish_logical_references,
+    logical_submission_unknown,
+    track_logical_reference,
+)
 from cube_split.jobs.logical_sharding import iter_shards, plan_logical_shards
 from cube_split.jobs.ray_capacity import RayCapacityPoll, read_ray_capacity
 from cube_split.logging_config import ray_logging_level
@@ -712,6 +719,7 @@ def run_logical_chunk_jobs(
     """Plan all logical dataset chunks through one bounded Ray queue."""
     if not payloads:
         return []
+    begin_logical_member_scheduler()
     import ray
 
     driver_timing = TimingRecorder("logical_batch_driver")
@@ -770,8 +778,17 @@ def run_logical_chunk_jobs(
             try:
                 with driver_timing.phase("ray.task_submit"):
                     options = _ray_partition_task_options(value.get("worker_container_limit"))
-                    ref = plan_chunk.options(**options).remote(value)
+                    executable = plan_chunk.options(**options)
+                    try:
+                        ref = executable.remote(value)
+                    except BaseException as exc:
+                        if logical_submission_unknown():
+                            raise LogicalMemberBoundaryUncertain("logical task submission became uncertain") from exc
+                        raise
+                    track_logical_reference(ray, ref)
                 break
+            except LogicalMemberBoundaryUncertain:
+                raise
             except Exception as exc:  # noqa: BLE001 - synchronous test doubles may raise here
                 if (
                     _is_retryable_chunk_error(exc)
@@ -858,6 +875,7 @@ def run_logical_chunk_jobs(
             continue
         with driver_timing.phase("ray.wait"):
             ready, _ = ray.wait(list(pending), num_returns=1, timeout=1.0)
+            finish_logical_references(ready)
         driver_timing.add_counter("ray_wait_batch_count")
         driver_timing.add_counter("ray_ready_ref_count", len(ready))
         check_cancelled()
