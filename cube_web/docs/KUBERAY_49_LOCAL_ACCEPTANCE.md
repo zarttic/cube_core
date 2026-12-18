@@ -57,3 +57,32 @@
   失败的剖分不填成功的输出时间，未成功入库或发布要分别记录，不能把完成剖分视为产物已发布。
 
 用 [合成回归样例](../tests/test_scheduler_evidence.py) 检查数据格式即可，样例不是生产成绩。
+
+## #51 生成隔离集群的 Worker 范围修改计划
+
+脚本只接受已开启 Autoscaler v2 的 `ray.io/v1 RayCluster` JSON 快照，按目标集群 UID、
+resourceVersion 和 Worker 组名生成带并发保护的 JSON Patch。它不调用 kubectl，也不应用配置；
+只改 `minReplicas`、`maxReplicas` 和组级 `idleTimeoutSeconds`，不覆盖由 Autoscaler
+管理的 `replicas`。本工具只处理本仓库目前使用的 Ray 2.55 旧式 `rayStartParams` 资源声明；若 Worker 组使用
+覆盖它的顶层 `resources`，会拒绝生成补丁，不按错误资源计算。字段定义见
+[KubeRay CRD 参考](https://docs.ray.io/en/latest/cluster/kubernetes/references/api.html#workergroupspec)。
+
+先在**隔离的本地集群**核对节点可分配量、命名空间配额、节点选择/污点、其他 Worker 组与 Head
+占用，再设这个 Worker 组独享的可承受上限；`--approved-group-pod-limit` 是你核对的上限，
+脚本不会拿理论 CPU 代替实际 Pod 可调度性。当前期望 Worker 副本数比候选上限高时脚本拒绝生成计划。
+
+```bash
+# 这些值只示例 #49 的试验范围，换成你核对过的隔离环境参数。
+kubectl --context <local-test> -n <test-ns> get raycluster <test-raycluster> -o json > ray-before.json
+PYTHONPATH=cube_encoder:cube_split:cube_web python3.11 cube_web/scripts/plan_kuberay_worker_range.py \
+  ray-before.json --namespace <test-ns> --name <test-raycluster> --group <test-worker-group> \
+  --minimum 2 --maximum 16 --idle-seconds 180 --approved-group-pod-limit 16 \
+  --require-resource cube_partition_worker --patch-only > plan.json
+kubectl --context <local-test> -n <test-ns> patch raycluster <test-raycluster> \
+  --type=json --patch-file plan.json --dry-run=server -o yaml
+```
+
+dry-run 成功不证明扩缩容已生效。确认对象仍是隔离集群且队列没有其他业务后，再决定是否实际
+应用；资源版本变化会导致 patch 失败，重新读取快照，不要删除并发检查后重试。回滚时用最新
+快照和预先保存的旧字段（原本未设的字段需移除），先排空隔离工作，再执行 server dry-run。
+始终保留 apply 前后的版本、Worker 实际领取任务和闲置缩回记录。
