@@ -24,6 +24,7 @@ from cube_web.services.scene_repository import (
     _partition_batch_timing,
     _partition_compute_timing,
     _partition_execution_timing,
+    _partition_method_timings,
     _partition_scene_idempotency_key,
     _partition_submission_changes,
     _partition_worker_timing,
@@ -926,6 +927,553 @@ def test_partition_worker_timing_uses_first_start_and_last_finish() -> None:
     assert timing["elapsed_sec"] == 5.0
     assert timing["worker_count"] == 3
     assert timing["attributes"]["worker_scopes"] == ["raster_worker"]
+
+
+def _method_worker(scope: str, started_at: str, finished_at: str, method: str, hostname: str) -> dict:
+    return {
+        "scope": scope,
+        "started_at": started_at,
+        "finished_at": finished_at,
+        "elapsed_sec": 1.0,
+        "attributes": {"partition_method": method, "worker_hostname": hostname},
+    }
+
+
+def test_partition_method_timings_split_mixed_routes_without_gap() -> None:
+    logical_driver = {
+        "scope": "logical_batch_driver",
+        "started_at": "2026-08-25T10:00:00Z",
+        "finished_at": "2026-08-25T10:00:09Z",
+        "elapsed_sec": 1.5,
+        "attributes": {
+            "partition_method": "logical",
+            "in_flight_peak": 2,
+            "in_flight_budget": 4,
+        },
+        "counters": {"ray_task_completed_count": 3, "ray_task_submit_count": 5},
+    }
+    entity_driver = {
+        "scope": "raster_batch_driver",
+        "started_at": "2026-08-25T11:00:00Z",
+        "finished_at": "2026-08-25T11:00:10Z",
+        "elapsed_sec": 7.25,
+        "attributes": {
+            "partition_method": "entity",
+            "in_flight_peak": 5,
+            "in_flight_budget": 6,
+        },
+        "counters": {"ray_task_completed_count": 8, "ray_task_submit_count": 9},
+    }
+    attempt = {
+        "status": "succeeded",
+        "runner_result": {
+            "timings": {
+                "workflow": {
+                    "scope": "workflow_dataset",
+                    "started_at": "2026-08-25T09:59:59Z",
+                    "finished_at": "2026-08-25T11:10:00Z",
+                    "elapsed_sec": 4201.0,
+                },
+                "driver": {
+                    "scope": "ray_job_driver",
+                    "started_at": "2026-08-25T09:59:58Z",
+                    "finished_at": "2026-08-25T11:10:01Z",
+                    "elapsed_sec": 4203.0,
+                },
+                "units": [
+                    {
+                        "driver": logical_driver,
+                        "workers": [
+                            _method_worker(
+                                "logical_worker",
+                                "2026-08-25T10:00:00.500000Z",
+                                "2026-08-25T10:00:01Z",
+                                "logical",
+                                "logical-host-a",
+                            ),
+                            _method_worker(
+                                "logical_worker",
+                                "2026-08-25T10:00:01.200000Z",
+                                "2026-08-25T10:00:02Z",
+                                "logical",
+                                "logical-host-b",
+                            ),
+                        ],
+                    },
+                    {
+                        "driver": entity_driver,
+                        "workers": [
+                            _method_worker(
+                                "raster_worker",
+                                "2026-08-25T11:00:00.200000Z",
+                                "2026-08-25T11:00:02Z",
+                                "entity",
+                                "entity-host-a",
+                            ),
+                            _method_worker(
+                                "raster_worker",
+                                "2026-08-25T11:00:03Z",
+                                "2026-08-25T11:00:03.800000Z",
+                                "entity",
+                                "entity-host-b",
+                            ),
+                        ],
+                    },
+                ],
+                "public": [
+                    {
+                        "scope": "source_preflight",
+                        "started_at": "2026-08-25T09:59:58Z",
+                        "finished_at": "2026-08-25T09:59:59Z",
+                        "elapsed_sec": 1.0,
+                    },
+                    {
+                        "scope": "carbon_driver",
+                        "started_at": "2026-08-25T12:00:00Z",
+                        "finished_at": "2026-08-25T12:01:00Z",
+                        "elapsed_sec": 60.0,
+                    },
+                    {
+                        "scope": "carbon_worker",
+                        "started_at": "2026-08-25T12:00:01Z",
+                        "finished_at": "2026-08-25T12:00:02Z",
+                        "elapsed_sec": 1.0,
+                    },
+                ],
+            },
+        },
+    }
+
+    timing = _partition_method_timings([attempt])
+
+    logical = timing["logical"]
+    entity = timing["entity"]
+    assert logical is not None and entity is not None
+    assert logical["partition_method"] == "logical"
+    assert logical["batch_scope"] == "mixed_method_batch"
+    assert logical["elapsed_sec"] is None
+    assert logical["basis"] == "driver_compute_diagnostic"
+    assert logical["start_condition"] is None
+    assert logical["end_condition"] is None
+    assert logical["driver_elapsed_sec"] == 1.5
+    assert logical["driver_scopes"] == ["logical_batch_driver"]
+    assert logical["driver_count"] == 1
+    assert logical["started_at"] == "2026-08-25T10:00:00Z"
+    assert logical["finished_at"] == "2026-08-25T10:00:09Z"
+    assert logical["driver_started_at"] == "2026-08-25T10:00:00Z"
+    assert logical["driver_finished_at"] == "2026-08-25T10:00:09Z"
+    assert logical["worker_started_at"] == "2026-08-25T10:00:00.500000Z"
+    assert logical["worker_finished_at"] == "2026-08-25T10:00:02Z"
+    assert logical["worker_elapsed_sec"] == 1.5
+    assert logical["worker_count"] == 2
+    assert logical["task_count"] == 3
+    assert logical["in_flight_peak"] == 2
+    assert logical["in_flight_budget"] == 4
+    assert entity["partition_method"] == "entity"
+    assert entity["batch_scope"] == "mixed_method_batch"
+    assert entity["elapsed_sec"] is None
+    assert entity["basis"] == "raster_worker_window"
+    assert entity["start_condition"] == "first_raster_worker_started"
+    assert entity["end_condition"] == "last_raster_worker_finished"
+    assert entity["driver_elapsed_sec"] == 7.25
+    assert entity["driver_scopes"] == ["raster_batch_driver"]
+    assert entity["worker_elapsed_sec"] == 3.6
+    assert entity["worker_count"] == 2
+    assert entity["task_count"] == 8
+    assert entity["in_flight_peak"] == 5
+    assert entity["in_flight_budget"] == 6
+    assert entity["worker_started_at"] == "2026-08-25T11:00:00.200000Z"
+    assert entity["worker_finished_at"] == "2026-08-25T11:00:03.800000Z"
+
+
+def test_partition_method_timings_deduplicates_attached_records_and_prefers_batch_driver() -> None:
+    batch_driver = {
+        "scope": "logical_batch_driver",
+        "started_at": "2026-08-25T10:00:00Z",
+        "finished_at": "2026-08-25T10:00:02Z",
+        "elapsed_sec": 2.0,
+        "attributes": {"partition_method": "logical", "in_flight_peak": 4, "in_flight_budget": 8},
+        "counters": {"ray_task_completed_count": 4},
+    }
+    individual_driver = {
+        "scope": "logical_driver",
+        "started_at": "2026-08-25T10:00:00Z",
+        "finished_at": "2026-08-25T10:00:20Z",
+        "elapsed_sec": 20.0,
+        "attributes": {"partition_method": "logical"},
+    }
+    worker = _method_worker(
+        "logical_worker",
+        "2026-08-25T10:00:00.250000Z",
+        "2026-08-25T10:00:01.750000Z",
+        "logical",
+        "logical-host",
+    )
+    attempt = {
+        "status": "succeeded",
+        "runner_result": {
+            "datasets": [
+                {
+                    "timings": {
+                        "driver": deepcopy(batch_driver),
+                        "workers": [deepcopy(worker)],
+                    },
+                },
+                {
+                    "timings": {
+                        "driver": deepcopy(individual_driver),
+                        "units": [
+                            {
+                                "driver": deepcopy(batch_driver),
+                                "workers": [deepcopy(worker), deepcopy(worker)],
+                            },
+                        ],
+                        "workers": [deepcopy(worker), deepcopy(worker), deepcopy(worker)],
+                    },
+                },
+            ],
+        },
+    }
+
+    timing = _partition_method_timings([attempt])
+
+    logical = timing["logical"]
+    assert logical is not None
+    assert logical["elapsed_sec"] is None
+    assert logical["driver_elapsed_sec"] == 2.0
+    assert logical["driver_scopes"] == ["logical_batch_driver"]
+    assert logical["driver_count"] == 1
+    assert logical["worker_count"] == 1
+    assert logical["task_count"] == 4
+    assert logical["in_flight_peak"] == 4
+    assert logical["in_flight_budget"] == 8
+    assert timing["entity"] is None
+
+
+def test_partition_method_timings_fall_back_to_individual_drivers_without_gaps() -> None:
+    attempt = {
+        "status": "succeeded",
+        "runner_result": {
+            "timings": {
+                "units": [
+                    {
+                        "driver": {
+                            "scope": "raster_driver",
+                            "started_at": "2026-08-25T10:00:00Z",
+                            "finished_at": "2026-08-25T10:00:01Z",
+                            "elapsed_sec": 1.0,
+                            "attributes": {"partition_method": "entity"},
+                        },
+                        "workers": [_method_worker(
+                            "raster_worker",
+                            "2026-08-25T10:00:00.100000Z",
+                            "2026-08-25T10:00:00.900000Z",
+                            "entity",
+                            "entity-host-a",
+                        )],
+                    },
+                    {
+                        "driver": {
+                            "scope": "raster_driver",
+                            "started_at": "2026-08-25T12:00:00Z",
+                            "finished_at": "2026-08-25T12:00:02.500000Z",
+                            "elapsed_sec": 2.5,
+                            "attributes": {"partition_method": "entity"},
+                        },
+                        "workers": [_method_worker(
+                            "raster_worker",
+                            "2026-08-25T12:00:00.200000Z",
+                            "2026-08-25T12:00:02Z",
+                            "entity",
+                            "entity-host-b",
+                        )],
+                    },
+                ],
+            },
+        },
+    }
+
+    timing = _partition_method_timings([attempt])
+
+    entity = timing["entity"]
+    assert entity is not None
+    assert entity["elapsed_sec"] is None
+    assert entity["driver_elapsed_sec"] == 3.5
+    assert entity["driver_scopes"] == ["raster_driver"]
+    assert entity["driver_count"] == 2
+    assert entity["started_at"] == "2026-08-25T10:00:00Z"
+    assert entity["finished_at"] == "2026-08-25T12:00:02.500000Z"
+    assert entity["worker_count"] == 2
+    assert entity["task_count"] == 2
+    assert entity["in_flight_peak"] is None
+    assert entity["in_flight_budget"] is None
+    assert timing["logical"] is None
+
+
+def test_partition_method_timings_handles_missing_duration_and_empty_data() -> None:
+    assert _partition_method_timings([]) == {"logical": None, "entity": None}
+    assert _partition_method_timings([{"status": "failed", "runner_result": {}}]) == {
+        "logical": None,
+        "entity": None,
+    }
+
+    missing_duration = {
+        "status": "succeeded",
+        "runner_result": {
+            "timings": {
+                "driver": {
+                    "scope": "raster_batch_driver",
+                    "started_at": "2026-08-25T10:00:00Z",
+                    "finished_at": "2026-08-25T10:00:05Z",
+                    "attributes": {"partition_method": "entity"},
+                },
+                "workers": [
+                    {
+                        "scope": "raster_worker",
+                        "attributes": {"partition_method": "entity"},
+                    },
+                ],
+            },
+        },
+    }
+
+    timing = _partition_method_timings([missing_duration])
+
+    entity = timing["entity"]
+    assert entity is not None
+    assert entity["elapsed_sec"] is None
+    assert entity["driver_elapsed_sec"] is None
+    assert entity["started_at"] == "2026-08-25T10:00:00Z"
+    assert entity["finished_at"] == "2026-08-25T10:00:05Z"
+    assert entity["worker_started_at"] is None
+    assert entity["worker_finished_at"] is None
+    assert entity["worker_elapsed_sec"] is None
+    assert entity["worker_count"] == 1
+    assert entity["task_count"] == 1
+    assert timing["logical"] is None
+
+
+def test_partition_method_timings_entity_uses_worker_window_for_overlapping_multiband_utc() -> None:
+    attempt = {
+        "status": "succeeded",
+        "runner_result": {
+            "datasets": [{
+                "dataset_id": "dataset-entity",
+                "scenes": [
+                    {"scene_id": "scene-entity", "band_unit_id": "band-1"},
+                    {"scene_id": "scene-entity", "band_unit_id": "band-2"},
+                ],
+            }],
+            "timings": {
+                "driver": {
+                    "scope": "raster_batch_driver",
+                    "started_at": "2026-08-25T09:00:00Z",
+                    "finished_at": "2026-08-25T09:00:20Z",
+                    "elapsed_sec": 8.0,
+                    "attributes": {
+                        "partition_method": "entity",
+                        "in_flight_peak": 2,
+                        "in_flight_budget": 3,
+                    },
+                    "counters": {"ray_task_completed_count": 5},
+                },
+                "workers": [
+                    {
+                        "scope": "raster_worker",
+                        "started_at": "2026-08-25T18:00:00+08:00",
+                        "finished_at": "2026-08-25T18:00:04+08:00",
+                        "elapsed_sec": 4.0,
+                        "attributes": {"partition_method": "entity", "worker_hostname": "host-a"},
+                    },
+                    {
+                        "scope": "raster_worker",
+                        "started_at": "2026-08-25T10:00:02Z",
+                        "finished_at": "2026-08-25T10:00:05Z",
+                        "elapsed_sec": 3.0,
+                        "attributes": {"partition_method": "entity", "worker_hostname": "host-b"},
+                    },
+                ],
+            },
+        },
+    }
+
+    timing = _partition_method_timings([attempt])
+
+    entity = timing["entity"]
+    assert entity is not None
+    assert entity["batch_scope"] == "single_scene"
+    assert entity["scene_count"] == 1
+    assert entity["elapsed_sec"] == 5.0
+    assert entity["basis"] == "raster_worker_window"
+    assert entity["start_condition"] == "first_raster_worker_started"
+    assert entity["end_condition"] == "last_raster_worker_finished"
+    assert entity["driver_elapsed_sec"] == 8.0
+    assert entity["started_at"] == "2026-08-25T09:00:00Z"
+    assert entity["finished_at"] == "2026-08-25T09:00:20Z"
+    assert entity["worker_started_at"] == "2026-08-25T10:00:00Z"
+    assert entity["worker_finished_at"] == "2026-08-25T10:00:05Z"
+    assert entity["worker_elapsed_sec"] == 5.0
+    assert entity["worker_count"] == 2
+    assert entity["task_count"] == 5
+    assert entity["in_flight_peak"] == 2
+    assert entity["in_flight_budget"] == 3
+    assert timing["logical"] is None
+
+
+def test_partition_method_timings_entity_worker_window_keeps_gap_and_ignores_invalid_times() -> None:
+    attempt = {
+        "status": "succeeded",
+        "runner_result": {
+            "datasets": [{
+                "dataset_id": "dataset-entity",
+                "scenes": [{"scene_id": "scene-entity"}],
+            }],
+            "timings": {
+                "driver": {
+                    "scope": "raster_driver",
+                    "started_at": "2026-08-25T09:59:59Z",
+                    "finished_at": "2026-08-25T10:00:07Z",
+                    "elapsed_sec": 9.0,
+                    "attributes": {"partition_method": "entity"},
+                },
+                "workers": [
+                    _method_worker(
+                        "raster_worker",
+                        "2026-08-25T10:00:00Z",
+                        "2026-08-25T10:00:02Z",
+                        "entity",
+                        "host-a",
+                    ),
+                    _method_worker(
+                        "raster_worker",
+                        "2026-08-25T10:00:05Z",
+                        "2026-08-25T10:00:07Z",
+                        "entity",
+                        "host-b",
+                    ),
+                    {
+                        "scope": "raster_worker",
+                        "started_at": "not-a-time",
+                        "finished_at": "2026-08-25T10:00:09Z",
+                        "attributes": {"partition_method": "entity", "worker_hostname": "host-c"},
+                    },
+                    {
+                        "scope": "raster_worker",
+                        "started_at": "2026-08-25T10:00:10Z",
+                        "finished_at": "2026-08-25T10:00:09Z",
+                        "attributes": {"partition_method": "entity", "worker_hostname": "host-d"},
+                    },
+                ],
+            },
+        },
+    }
+
+    timing = _partition_method_timings([attempt])
+
+    entity = timing["entity"]
+    assert entity is not None
+    assert entity["batch_scope"] == "single_scene"
+    assert entity["elapsed_sec"] == 7.0
+    assert entity["driver_elapsed_sec"] == 9.0
+    assert entity["worker_started_at"] == "2026-08-25T10:00:00Z"
+    assert entity["worker_finished_at"] == "2026-08-25T10:00:07Z"
+    assert entity["worker_elapsed_sec"] == 7.0
+    assert entity["worker_count"] == 4
+    assert entity["task_count"] == 4
+
+
+def test_partition_method_timings_multi_scene_marks_batch_scope_and_hides_single_scene_metric() -> None:
+    attempt = {
+        "status": "succeeded",
+        "runner_result": {
+            "datasets": [{
+                "dataset_id": "dataset-entity",
+                "scenes": [{"scene_id": "scene-1"}, {"scene_id": "scene-2"}],
+            }],
+            "timings": {
+                "driver": {
+                    "scope": "raster_batch_driver",
+                    "started_at": "2026-08-25T10:00:00Z",
+                    "finished_at": "2026-08-25T10:00:12Z",
+                    "elapsed_sec": 6.0,
+                    "attributes": {"partition_method": "entity"},
+                    "counters": {"ray_task_completed_count": 6},
+                },
+                "workers": [
+                    _method_worker(
+                        "raster_worker",
+                        "2026-08-25T10:00:01Z",
+                        "2026-08-25T10:00:05Z",
+                        "entity",
+                        "host-a",
+                    ),
+                    _method_worker(
+                        "raster_worker",
+                        "2026-08-25T10:00:04Z",
+                        "2026-08-25T10:00:08Z",
+                        "entity",
+                        "host-b",
+                    ),
+                ],
+            },
+        },
+    }
+
+    timing = _partition_method_timings([attempt])
+
+    entity = timing["entity"]
+    assert entity is not None
+    assert entity["batch_scope"] == "multi_scene_batch"
+    assert entity["scene_count"] == 2
+    assert entity["elapsed_sec"] is None
+    assert entity["driver_elapsed_sec"] == 6.0
+    assert entity["worker_started_at"] == "2026-08-25T10:00:01Z"
+    assert entity["worker_finished_at"] == "2026-08-25T10:00:08Z"
+    assert entity["worker_elapsed_sec"] == 7.0
+    assert entity["worker_count"] == 2
+    assert entity["task_count"] == 6
+
+
+def test_partition_method_timings_entity_without_workers_does_not_report_single_scene_latency() -> None:
+    attempt = {
+        "status": "succeeded",
+        "runner_result": {
+            "datasets": [{
+                "dataset_id": "dataset-entity",
+                "scenes": [{"scene_id": "scene-entity"}],
+            }],
+            "timings": {
+                "driver": {
+                    "scope": "raster_batch_driver",
+                    "started_at": "2026-08-25T10:00:00Z",
+                    "finished_at": "2026-08-25T10:00:05Z",
+                    "attributes": {
+                        "partition_method": "entity",
+                        "in_flight_peak": 0,
+                        "in_flight_budget": 4,
+                    },
+                    "counters": {"ray_task_completed_count": 0},
+                },
+            },
+        },
+    }
+
+    timing = _partition_method_timings([attempt])
+
+    entity = timing["entity"]
+    assert entity is not None
+    assert entity["batch_scope"] == "single_scene"
+    assert entity["scene_count"] == 1
+    assert entity["elapsed_sec"] is None
+    assert entity["basis"] == "raster_worker_window"
+    assert entity["start_condition"] == "first_raster_worker_started"
+    assert entity["end_condition"] == "last_raster_worker_finished"
+    assert entity["driver_elapsed_sec"] is None
+    assert entity["worker_elapsed_sec"] is None
+    assert entity["worker_count"] == 0
+    assert entity["task_count"] == 0
+    assert entity["in_flight_peak"] == 0
+    assert entity["in_flight_budget"] == 4
 
 
 def test_partition_quality_failure_can_resubmit_only_failed_band_units(api) -> None:

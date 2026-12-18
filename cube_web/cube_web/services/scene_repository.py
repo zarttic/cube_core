@@ -460,6 +460,7 @@ class OpenGaussSceneRepository:
         batch["submissions"] = _partition_submissions(submission_rows)
         batch["partition_worker_timing"] = _partition_worker_timing(attempts)
         batch["partition_compute_timing"] = _partition_compute_timing(attempts)
+        batch["partition_method_timings"] = _partition_method_timings(attempts)
         batch["partition_write_timing"] = _partition_write_timing(attempts)
         batch["partition_execution_timing"] = _partition_execution_timing(attempts)
         batch["partition_timing"] = _partition_batch_timing(
@@ -2835,6 +2836,262 @@ def _partition_worker_timing(attempts: list[dict[str, Any]]) -> dict[str, Any] |
             },
         }
     return None
+
+
+_PARTITION_METHOD_TIMING_SCOPES = {
+    "logical": {
+        "batch_driver": "logical_batch_driver",
+        "driver": "logical_driver",
+        "worker": "logical_worker",
+    },
+    "entity": {
+        "batch_driver": "raster_batch_driver",
+        "driver": "raster_driver",
+        "worker": "raster_worker",
+    },
+}
+
+
+def _dedupe_timing_records(records: list[dict[str, Any]]) -> list[dict[str, Any]]:
+    """Drop repeated timing attachments without merging distinct records."""
+    unique: list[dict[str, Any]] = []
+    seen: set[str] = set()
+    for record in records:
+        try:
+            key = json.dumps(record, ensure_ascii=False, sort_keys=True, separators=(",", ":"), default=str)
+        except (TypeError, ValueError):
+            key = repr(record)
+        if key in seen:
+            continue
+        seen.add(key)
+        unique.append(record)
+    return unique
+
+
+def _timing_elapsed_sec(record: dict[str, Any]) -> float | None:
+    value = record.get("elapsed_sec")
+    if isinstance(value, bool) or not isinstance(value, (int, float)):
+        return None
+    elapsed = float(value)
+    return elapsed if elapsed >= 0.0 else None
+
+
+def _timing_attribute_number(record: dict[str, Any], *names: str) -> float | int | None:
+    attributes = record.get("attributes") if isinstance(record.get("attributes"), dict) else {}
+    for name in names:
+        value = attributes.get(name, record.get(name))
+        if isinstance(value, bool) or not isinstance(value, (int, float)):
+            continue
+        if float(value) >= 0.0:
+            return value
+    return None
+
+
+def _timing_counter(record: dict[str, Any], name: str) -> int | None:
+    counters = record.get("counters") if isinstance(record.get("counters"), dict) else {}
+    value = counters.get(name)
+    if isinstance(value, bool) or not isinstance(value, (int, float)):
+        return None
+    count = int(value)
+    return count if count >= 0 else None
+
+
+def _timing_partition_method(record: dict[str, Any]) -> str | None:
+    attributes = record.get("attributes") if isinstance(record.get("attributes"), dict) else {}
+    declared = str(attributes.get("partition_method") or "").strip().lower()
+    if declared in _PARTITION_METHOD_TIMING_SCOPES:
+        return declared
+    scope = str(record.get("scope") or "")
+    for method, scopes in _PARTITION_METHOD_TIMING_SCOPES.items():
+        if scope in {scopes["batch_driver"], scopes["driver"], scopes["worker"]}:
+            return method
+    return None
+
+
+def _attempt_runner_result(attempt: dict[str, Any]) -> dict[str, Any] | None:
+    result = attempt.get("runner_result")
+    if isinstance(result, str):
+        try:
+            result = json.loads(result)
+        except json.JSONDecodeError:
+            return None
+    return result if isinstance(result, dict) else None
+
+
+def _partition_scene_count(result: dict[str, Any] | None) -> int | None:
+    """Count distinct dataset scenes when the runner result carries scene metadata."""
+    if not isinstance(result, dict):
+        return None
+    datasets = result.get("datasets")
+    if not isinstance(datasets, list) or not datasets:
+        return None
+    scenes: set[tuple[str, str]] = set()
+    for index, dataset in enumerate(datasets):
+        if not isinstance(dataset, dict):
+            continue
+        dataset_id = str(dataset.get("dataset_id") or index)
+        entries = dataset.get("scenes")
+        if isinstance(entries, list):
+            for entry in entries:
+                if not isinstance(entry, dict):
+                    continue
+                scene_id = str(entry.get("scene_id") or entry.get("scene_key") or "").strip()
+                if scene_id:
+                    scenes.add((dataset_id, scene_id))
+        scene_id = str(dataset.get("scene_id") or "").strip()
+        if scene_id:
+            scenes.add((dataset_id, scene_id))
+    return len(scenes) if scenes else None
+
+
+def _method_timing_entry(
+    method: str,
+    records: list[dict[str, Any]],
+    *,
+    batch_scope: str,
+    scene_count: int | None,
+) -> dict[str, Any] | None:
+    scopes = _PARTITION_METHOD_TIMING_SCOPES[method]
+    method_records = [record for record in records if _timing_partition_method(record) == method]
+    drivers = [
+        record for record in method_records
+        if str(record.get("scope") or "") in {scopes["batch_driver"], scopes["driver"]}
+    ]
+    workers = [
+        record for record in method_records
+        if str(record.get("scope") or "") == scopes["worker"]
+    ]
+    if not drivers and not workers:
+        return None
+
+    batch_drivers = [record for record in drivers if str(record.get("scope") or "") == scopes["batch_driver"]]
+    selected_drivers = batch_drivers or [
+        record for record in drivers if str(record.get("scope") or "") == scopes["driver"]
+    ]
+
+    driver_started: list[datetime] = []
+    driver_finished: list[datetime] = []
+    for record in selected_drivers:
+        started = _parse_timing_datetime(record.get("started_at"))
+        finished = _parse_timing_datetime(record.get("finished_at"))
+        if started is not None:
+            driver_started.append(started)
+        if finished is not None:
+            driver_finished.append(finished)
+
+    driver_elapsed_values = [_timing_elapsed_sec(record) for record in selected_drivers]
+    if selected_drivers and all(value is not None for value in driver_elapsed_values):
+        driver_elapsed = round(sum(float(value) for value in driver_elapsed_values), 6)
+    else:
+        driver_elapsed = None
+
+    worker_started: list[datetime] = []
+    worker_finished: list[datetime] = []
+    for record in workers:
+        started = _parse_timing_datetime(record.get("started_at"))
+        finished = _parse_timing_datetime(record.get("finished_at"))
+        if started is not None and finished is not None and finished >= started:
+            worker_started.append(started)
+            worker_finished.append(finished)
+    worker_window_start = min(worker_started) if worker_started else None
+    worker_window_finish = max(worker_finished) if worker_finished else None
+    worker_elapsed = (
+        round((worker_window_finish - worker_window_start).total_seconds(), 6)
+        if worker_window_start is not None and worker_window_finish is not None
+        else None
+    )
+    if method == "entity":
+        primary_elapsed = worker_elapsed if batch_scope == "single_scene" else None
+        basis = "raster_worker_window"
+        start_condition = "first_raster_worker_started"
+        end_condition = "last_raster_worker_finished"
+    else:
+        primary_elapsed = None
+        basis = "driver_compute_diagnostic"
+        start_condition = None
+        end_condition = None
+
+    driver_task_counts: list[int | None] = []
+    for record in selected_drivers:
+        completed = _timing_counter(record, "ray_task_completed_count")
+        driver_task_counts.append(
+            completed if completed is not None else _timing_counter(record, "ray_task_submit_count")
+        )
+    if selected_drivers and all(count is not None for count in driver_task_counts):
+        task_count = sum(int(count) for count in driver_task_counts)
+    else:
+        task_count = len(workers)
+
+    peaks = [
+        value for value in (
+            _timing_attribute_number(record, "in_flight_peak") for record in selected_drivers
+        )
+        if value is not None
+    ]
+    budgets = [
+        value for value in (
+            _timing_attribute_number(record, "in_flight_budget", "max_in_flight") for record in selected_drivers
+        )
+        if value is not None
+    ]
+    return {
+        "schema_version": 1,
+        "scope": "partition_method",
+        "partition_method": method,
+        "batch_scope": batch_scope,
+        "scene_count": scene_count,
+        "started_at": _format_timing_datetime(min(driver_started)) if driver_started else None,
+        "finished_at": _format_timing_datetime(max(driver_finished)) if driver_finished else None,
+        "driver_started_at": _format_timing_datetime(min(driver_started)) if driver_started else None,
+        "driver_finished_at": _format_timing_datetime(max(driver_finished)) if driver_finished else None,
+        "elapsed_sec": primary_elapsed,
+        "basis": basis,
+        "start_condition": start_condition,
+        "end_condition": end_condition,
+        "driver_elapsed_sec": driver_elapsed,
+        "driver_scopes": sorted({str(record.get("scope")) for record in selected_drivers}),
+        "driver_count": len(selected_drivers),
+        "worker_started_at": _format_timing_datetime(worker_window_start) if worker_window_start else None,
+        "worker_finished_at": _format_timing_datetime(worker_window_finish) if worker_window_finish else None,
+        "worker_elapsed_sec": worker_elapsed,
+        "worker_count": len(workers),
+        "task_count": task_count,
+        "in_flight_peak": max(peaks) if peaks else None,
+        "in_flight_budget": max(budgets) if budgets else None,
+    }
+
+
+def _partition_method_timings(attempts: list[dict[str, Any]]) -> dict[str, dict[str, Any] | None]:
+    """Return separate logical/entity driver and worker timings for the active attempt."""
+    for attempt in reversed(attempts):
+        if str(attempt.get("status") or "") != "succeeded":
+            continue
+        result = _attempt_runner_result(attempt)
+        records = _dedupe_timing_records(list(_timing_records(result))) if result is not None else []
+        has_logical = any(_timing_partition_method(record) == "logical" for record in records)
+        has_entity = any(_timing_partition_method(record) == "entity" for record in records)
+        if not has_logical and not has_entity:
+            continue
+        mixed = has_logical and has_entity
+        scene_count = _partition_scene_count(result)
+        if mixed:
+            batch_scope = "mixed_method_batch"
+        elif scene_count is not None and scene_count > 1:
+            batch_scope = "multi_scene_batch"
+        elif scene_count == 1:
+            batch_scope = "single_scene"
+        else:
+            batch_scope = "unknown_scope"
+        logical = _method_timing_entry(
+            "logical", records, batch_scope=batch_scope, scene_count=scene_count,
+        )
+        entity = _method_timing_entry(
+            "entity", records, batch_scope=batch_scope, scene_count=scene_count,
+        )
+        if logical is None and entity is None:
+            continue
+        return {"logical": logical, "entity": entity}
+    return {"logical": None, "entity": None}
 
 
 def _partition_compute_timing(attempts: list[dict[str, Any]]) -> dict[str, Any] | None:
