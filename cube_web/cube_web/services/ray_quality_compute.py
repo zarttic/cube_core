@@ -33,13 +33,16 @@ class ReadabilityShard:
         return self.run_id, self.dataset_id, self.output_version, self.rule_version, self.ordinal
 
 
-def _readability_on_worker(payload: ReadabilityShard) -> tuple[tuple[str, str, str, str, int], list[QualityFinding]]:
+def _readability_on_worker(
+    payload: ReadabilityShard, *, object_reader: Any = None,
+) -> tuple[tuple[str, str, str, str, int], list[QualityFinding]]:
     rule = default_rule_registry().get("asset_readability")
     if (rule is None or rule.implementation_version != payload.rule_version
             or not rule.applies(data_type=payload.data_type, product_type=None)):
         raise RuntimeError("quality worker does not implement the requested rule snapshot")
     findings = evaluate_asset_readability_rows(
-        payload.rows, data_type=payload.data_type, object_reader=quality_object_reader(),
+        payload.rows, data_type=payload.data_type,
+        object_reader=object_reader if object_reader is not None else quality_object_reader(),
     )
     return payload.identity, list(findings)
 

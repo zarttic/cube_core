@@ -39,7 +39,14 @@ class DispatchLease:
 def schema_ready(cursor: Any) -> bool:
     cursor.execute(
         """
-        SELECT count(*) = 8 FROM information_schema.columns WHERE table_schema = current_schema()
+        SELECT count(*) = 8
+          AND to_regclass(format('%I.postprocess_dispatch_reservation', current_schema())) IS NOT NULL
+          AND EXISTS (
+              SELECT 1 FROM pg_trigger
+              WHERE tgrelid = to_regclass(format('%I.partition_dispatch_queue', current_schema()))
+                AND tgname = 'partition_dispatch_joint_budget' AND tgenabled = 'O'
+          )
+        FROM information_schema.columns WHERE table_schema = current_schema()
           AND ((table_name = 'partition_dispatch_queue'
                 AND column_name IN ('submission_started_at','slot_grant','resource_reservation'))
                OR (table_name = 'partition_dispatch_control' AND column_name IN ('resource_policy','fairness_policy','last_lease_reconciled'))
@@ -117,6 +124,74 @@ def apply_schema(cursor: Any) -> None:
         """
     )
 
+    cursor.execute(
+        """
+        CREATE TABLE IF NOT EXISTS postprocess_dispatch_reservation (
+          kind TEXT NOT NULL CHECK (kind IN ('quality','ingest')),
+          business_id TEXT NOT NULL CHECK (length(business_id) BETWEEN 1 AND 192),
+          business_generation TEXT NOT NULL CHECK (length(business_generation) BETWEEN 1 AND 128),
+          owner TEXT NOT NULL CHECK (length(owner) BETWEEN 1 AND 192),
+          submission_id TEXT NOT NULL UNIQUE,
+          target_fingerprint TEXT NOT NULL CHECK (length(target_fingerprint) = 64),
+          manifest_sha256 TEXT NOT NULL CHECK (manifest_sha256 ~ '^[0-9a-f]{64}$'),
+          lease_generation BIGINT NOT NULL DEFAULT 1 CHECK (lease_generation > 0),
+          reserved_at TIMESTAMPTZ NOT NULL DEFAULT clock_timestamp(),
+          lease_expires_at TIMESTAMPTZ,
+          next_check_at TIMESTAMPTZ NOT NULL DEFAULT clock_timestamp(),
+          submission_started_at TIMESTAMPTZ,
+          cancel_requested_at TIMESTAMPTZ,
+          slot_grant INTEGER NOT NULL CHECK (slot_grant BETWEEN 1 AND 64),
+          resource_reservation JSONB NOT NULL,
+          released_at TIMESTAMPTZ,
+          terminal_reason TEXT CHECK (terminal_reason IN ('UNSUBMITTED','SUCCEEDED','FAILED','STOPPED')),
+          PRIMARY KEY (kind, business_id, business_generation),
+          CHECK ((released_at IS NULL) = (terminal_reason IS NULL)),
+          CHECK (terminal_reason IS NULL OR
+                 ((terminal_reason = 'UNSUBMITTED') = (submission_started_at IS NULL)))
+        )
+        """
+    )
+    cursor.execute(
+        """
+        CREATE UNIQUE INDEX IF NOT EXISTS idx_postprocess_dispatch_one_live
+        ON postprocess_dispatch_reservation (kind, business_id) WHERE released_at IS NULL
+        """
+    )
+    cursor.execute(
+        """
+        CREATE INDEX IF NOT EXISTS idx_postprocess_dispatch_available
+        ON postprocess_dispatch_reservation (target_fingerprint, next_check_at, reserved_at, submission_id)
+        WHERE released_at IS NULL
+        """
+    )
+    # Old partition pollers share the revision lock but do not count quality
+    # or ingest. Block their fresh claims when these reservations are present.
+    # This is an upgrade guard, not a security boundary against direct SQL.
+    cursor.execute(
+        """
+        CREATE OR REPLACE FUNCTION partition_dispatch_require_joint_budget()
+        RETURNS trigger LANGUAGE plpgsql SET search_path FROM CURRENT AS $$
+        BEGIN
+          IF current_setting('cube.dispatch_joint_budget_v1', TRUE) IS DISTINCT FROM '1'
+             AND EXISTS (SELECT 1 FROM postprocess_dispatch_reservation WHERE released_at IS NULL)
+          THEN
+            RAISE EXCEPTION 'partition dispatch poller must account for live postprocess reservations'
+              USING ERRCODE = 'check_violation';
+          END IF;
+          RETURN NEW;
+        END;
+        $$
+        """
+    )
+    cursor.execute(
+        """
+        CREATE OR REPLACE TRIGGER partition_dispatch_joint_budget BEFORE UPDATE OF reserved_at
+        ON partition_dispatch_queue FOR EACH ROW
+        WHEN (OLD.reserved_at IS NULL AND NEW.reserved_at IS NOT NULL)
+        EXECUTE FUNCTION partition_dispatch_require_joint_budget()
+        """
+    )
+
 
 def _lock_budget(cursor: Any) -> tuple[dict[str, Any] | None, dict[str, Any] | None, bool]:
     # Change the row, not just lock it. Under REPEATABLE READ a transaction
@@ -132,6 +207,56 @@ def _lock_budget(cursor: Any) -> tuple[dict[str, Any] | None, dict[str, Any] | N
     if row is None:
         raise RuntimeError("partition dispatch budget is not initialized")
     return row[0], row[1], row[2]
+
+
+def _active_resource_rows(cursor: Any) -> list[tuple[int | None, dict[str, int] | None]]:
+    """Read the common ledger while holding the budget revision lock."""
+    cursor.execute(
+        """
+        SELECT slot_grant, resource_reservation FROM partition_dispatch_queue
+        WHERE reserved_at IS NOT NULL AND released_at IS NULL
+        UNION ALL
+        SELECT slot_grant, resource_reservation FROM postprocess_dispatch_reservation
+        WHERE released_at IS NULL
+        """
+    )
+    rows = cursor.fetchall()
+    cursor.execute("SELECT set_config('cube.dispatch_joint_budget_v1', '1', TRUE)")
+    return rows
+
+
+def _capacity(
+    active: list[tuple[int | None, dict[str, int] | None]],
+    *,
+    max_active: int,
+    configured: dict[str, Any] | None,
+    existing: dict[str, Any] | None,
+    fairness: dict[str, Any] | None,
+    existing_fairness: dict[str, Any] | None,
+    policy: DispatchResourcePolicy | None,
+) -> tuple[bool, int | None]:
+    # Never re-price a live reservation or let mismatched pollers admit work.
+    if len(active) >= max_active or (active and (configured, fairness) != (existing, existing_fairness)):
+        return False, None
+    if policy is None:
+        return not any(slot is not None or vector is not None for slot, vector in active), None
+    if any(slot is None or not isinstance(vector, dict) for slot, vector in active):
+        return False, None
+    resources = []
+    for slots, vector in active:
+        reservation_grant(slots, vector)
+        resources.append(ResourceEnvelope.from_mapping(vector))
+    available = grant_slots(
+        capacity=policy.capacity, reserved=resources, per_slot=policy.per_slot, desired=policy.max_slots_per_driver,
+    )
+    return available > 0, available
+
+
+def _owner_postprocess_active(cursor: Any) -> Counter[str]:
+    cursor.execute(
+        "SELECT owner, count(*) FROM postprocess_dispatch_reservation WHERE released_at IS NULL GROUP BY owner"
+    )
+    return Counter(dict(cursor.fetchall()))
 
 
 def ray_submission_id(task_id: str) -> str:
@@ -186,7 +311,7 @@ def _candidate_rows(cursor: Any, *, reserved: bool) -> list[tuple[Any, ...]]:
 def _select_fair_new(cursor: Any, policy: DispatchFairnessPolicy) -> DispatchCandidate | None:
     cursor.execute("SELECT clock_timestamp()")
     now = cursor.fetchone()[0]
-    owner_active: Counter[str] = Counter()
+    owner_active = _owner_postprocess_active(cursor)
     class_active: Counter[str] = Counter()
     for task_id, owner, queued_at, methods in _candidate_rows(cursor, reserved=True):
         try:
@@ -284,34 +409,10 @@ class PartitionDispatchStore:
             configured = resource_policy.snapshot(max_active_drivers=max_active) if resource_policy else None
             fair_policy = fairness_policy.snapshot() if fairness_policy else None
             existing_policy, existing_fair_policy, last_reconciled = _lock_budget(cur)
-            cur.execute(
-                "SELECT slot_grant, resource_reservation FROM partition_dispatch_queue "
-                "WHERE reserved_at IS NOT NULL AND released_at IS NULL"
+            has_capacity, available_slots = _capacity(
+                _active_resource_rows(cur), max_active=max_active, configured=configured, existing=existing_policy,
+                fairness=fair_policy, existing_fairness=existing_fair_policy, policy=resource_policy,
             )
-            active = cur.fetchall()
-            # A policy change never drops or re-prices a live reservation.
-            # Conflicting pollers may take over those exact reservations but
-            # cannot admit new work until the old policy drains.
-            has_capacity = len(active) < max_active and (
-                not active or (configured == existing_policy and fair_policy == existing_fair_policy)
-            )
-            available_slots = None
-            if has_capacity and resource_policy is not None:
-                if any(slot is None or not isinstance(vector, dict) for slot, vector in active):
-                    has_capacity = False
-                else:
-                    for slots, vector in active:
-                        reservation_grant(slots, vector)
-                    resources = [ResourceEnvelope.from_mapping(vector) for _, vector in active]
-                    available_slots = grant_slots(
-                        capacity=resource_policy.capacity,
-                        reserved=resources,
-                        per_slot=resource_policy.per_slot,
-                        desired=resource_policy.max_slots_per_driver,
-                    )
-                    has_capacity = available_slots > 0
-            elif has_capacity and resource_policy is None and any(slot is not None or vector is not None for slot, vector in active):
-                has_capacity = False
 
             chosen = None
             if has_capacity and fairness_policy is not None:

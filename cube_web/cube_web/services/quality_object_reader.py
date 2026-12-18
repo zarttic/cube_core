@@ -20,8 +20,11 @@ class AssetInspection:
 class QualityObjectReader:
     """Resolve source objects with the shared worker cache and inspect them locally."""
 
-    def __init__(self, *, source_cache_dir: str = "/tmp/cube_split_source_cache/quality") -> None:
-        self._resolve_options = {"source_cache_dir": source_cache_dir}
+    def __init__(
+        self, *, source_cache_dir: str = "/tmp/cube_split_source_cache/quality",
+        source_options: dict | None = None,
+    ) -> None:
+        self._resolve_options = {**(source_options or {}), "source_cache_dir": source_cache_dir}
         self._verified_checksums: set[tuple[str, int, int, int, int, str]] = set()
 
     def inspect(

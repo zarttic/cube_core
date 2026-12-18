@@ -37,29 +37,11 @@ def _prepare_worker(payload: RasterPreparation) -> tuple[str, str, str, str, Man
     return payload.dataset_id, payload.output_dataset_id, payload.output_version, payload.job_id, rows
 
 
-def prepare_raster_on_ray(
-    ray: Any,
-    snapshot: dict[str, Any],
-    *,
-    dataset_id: str,
-    output_dataset_id: str,
-    output_version: str,
-    job_id: str,
-    scene_ids: tuple[str, ...],
-    entity: bool,
-    worker_resource: str,
-    granted_slots: int,
-    lease_alive: Callable[[], bool],
-    timeout_seconds: float,
-) -> ManagedRasterRows:
-    """Prepare one bounded immutable scene snapshot with an approved one-slot grant.
-
-    Keep all candidate rows together, otherwise per-shard winners could change
-    the cube's deterministic winner. Scope and lease are owned by the caller;
-    this worker only returns rows and holds no connection or write callback.
-    """
-    if type(granted_slots) is not int or granted_slots != 1:
-        raise ValueError("raster preparation requires an approved one-slot grant")
+def build_raster_preparation(
+    snapshot: dict[str, Any], *, dataset_id: str, output_dataset_id: str, output_version: str,
+    job_id: str, scene_ids: tuple[str, ...], entity: bool,
+) -> RasterPreparation:
+    """Validate and project the minimal immutable input of a direct one-slot Worker."""
     original_dataset = snapshot["dataset"]
     data_type = original_dataset.get("data_type")
     output = snapshot["output"]
@@ -123,7 +105,36 @@ def prepare_raster_on_ray(
     # Bound the whole snapshot rather than silently splitting competing facts.
     if len(json.dumps(reduced, default=str, ensure_ascii=False).encode("utf-8")) > _MAX_TRANSFER_BYTES:
         raise ReadOnlyTransferNotEligible("managed raster snapshot exceeds the transfer envelope")
-    payload = RasterPreparation(dataset_id, output_dataset_id, output_version, job_id, reduced, entity)
+    return RasterPreparation(dataset_id, output_dataset_id, output_version, job_id, reduced, entity)
+
+
+def prepare_raster_on_ray(
+    ray: Any,
+    snapshot: dict[str, Any],
+    *,
+    dataset_id: str,
+    output_dataset_id: str,
+    output_version: str,
+    job_id: str,
+    scene_ids: tuple[str, ...],
+    entity: bool,
+    worker_resource: str,
+    granted_slots: int,
+    lease_alive: Callable[[], bool],
+    timeout_seconds: float,
+) -> ManagedRasterRows:
+    """Prepare one bounded immutable scene snapshot with an approved one-slot grant.
+
+    Keep all candidate rows together, otherwise per-shard winners could change
+    the cube's deterministic winner. Scope and lease are owned by the caller;
+    this worker only returns rows and holds no connection or write callback.
+    """
+    if type(granted_slots) is not int or granted_slots != 1:
+        raise ValueError("raster preparation requires an approved one-slot grant")
+    payload = build_raster_preparation(
+        snapshot, dataset_id=dataset_id, output_dataset_id=output_dataset_id, output_version=output_version,
+        job_id=job_id, scene_ids=scene_ids, entity=entity,
+    )
     [(actual_dataset, actual_output_dataset, actual_version, actual_job, result)] = run_read_only_shards(
         ray, _prepare_worker, [payload], worker_resource=worker_resource, granted_slots=granted_slots,
         lease_alive=lease_alive, timeout_seconds=timeout_seconds,
