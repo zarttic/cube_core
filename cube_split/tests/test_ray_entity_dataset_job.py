@@ -432,6 +432,12 @@ class _FakeRemote:
         return ref
 
 
+class _FakeNodeAffinityStrategy:
+    def __init__(self, *, node_id: str, soft: bool = False) -> None:
+        self.node_id = node_id
+        self.soft = soft
+
+
 class _FakeSchedulerRay:
     def __init__(
         self,
@@ -453,6 +459,11 @@ class _FakeSchedulerRay:
         self.remote_handle = _FakeRemote(self)
         self._nodes = nodes
         self._cluster_resources = cluster_resources
+        self.util = SimpleNamespace(
+            scheduling_strategies=SimpleNamespace(
+                NodeAffinitySchedulingStrategy=_FakeNodeAffinityStrategy,
+            )
+        )
 
     def remote(self, _function):
         return self.remote_handle
@@ -709,6 +720,143 @@ def test_entity_scheduler_single_asset_keeps_batch_budget(monkeypatch) -> None:
     timing = outcomes[0]["result"]["timings"]["driver"]
     assert timing["attributes"]["in_flight_budget"] == 12
     assert timing["attributes"]["in_flight_peak"] == 4
+
+
+def _preferred_cidr_nodes() -> list[dict]:
+    return [
+        {
+            "Alive": True, "NodeManagerAddress": "10.50.1.11", "NodeID": "node-a",
+            "Resources": {"CPU": 3.0, "cube_partition_worker": 1.0},
+        },
+        {
+            "Alive": True, "NodeManagerAddress": "10.60.2.12", "NodeID": "node-b",
+            "Resources": {"CPU": 1.0, "cube_partition_worker": 1.0},
+        },
+        {
+            "Alive": True, "NodeManagerAddress": "10.50.1.13", "NodeID": "no-resource",
+            "Resources": {"CPU": 8.0},
+        },
+        {
+            "Alive": False, "NodeManagerAddress": "10.50.1.14", "NodeID": "dead-near",
+            "Resources": {"CPU": 8.0, "cube_partition_worker": 1.0},
+        },
+        {
+            "Alive": True, "NodeManagerAddress": "10.70.9.21", "NodeID": "far",
+            "Resources": {"CPU": 8.0, "cube_partition_worker": 1.0},
+        },
+        {
+            "Alive": True, "NodeManagerAddress": "10.50.1.15", "NodeID": "",
+            "Resources": {"CPU": 8.0, "cube_partition_worker": 1.0},
+        },
+    ]
+
+
+@pytest.mark.parametrize("preferred", [None, "192.0.2.0/24", "not-a-cidr"])
+def test_entity_scheduler_preferred_cidrs_disabled_or_unmatched_keep_original_scheduling(
+    monkeypatch, preferred
+) -> None:
+    monkeypatch.setenv("CUBE_ENTITY_RAY_PARALLELISM", "4")
+    monkeypatch.setenv("CUBE_ENTITY_ADAPTIVE_SUBDIVISION", "0")
+    monkeypatch.delenv("CUBE_ENTITY_MAX_IN_FLIGHT", raising=False)
+    monkeypatch.delenv("CUBE_ENTITY_NODE_RESOURCE", raising=False)
+    monkeypatch.delenv("RAY_ACTOR_NODE_RESOURCE", raising=False)
+    monkeypatch.delenv("CUBE_WEB_RAY_WORKER_RESOURCE", raising=False)
+    if preferred is None:
+        monkeypatch.delenv("CUBE_ENTITY_PREFERRED_NODE_CIDRS", raising=False)
+    else:
+        monkeypatch.setenv("CUBE_ENTITY_PREFERRED_NODE_CIDRS", preferred)
+    ray_obj = _FakeSchedulerRay(ready_order="forward", nodes=_preferred_cidr_nodes())
+    monkeypatch.setitem(sys.modules, "ray", ray_obj)
+    _install_multi_asset_cover(monkeypatch)
+
+    outcomes = run_entity_dataset_jobs([_multi_asset_payload("no-affinity", asset_count=1)], None)
+
+    assert len(ray_obj.submitted) == 4
+    assert ray_obj.max_active == 4
+    assert all("scheduling_strategy" not in log for log in ray_obj.remote_handle.options_log)
+    assert all(log.get("num_cpus") == 1 for log in ray_obj.remote_handle.options_log)
+    attributes = outcomes[0]["result"]["timings"]["batch_driver"]["attributes"]
+    assert attributes["in_flight_peak"] == 4
+
+
+def test_entity_scheduler_preferred_nodes_filter_resources_and_rotate_by_cpu(monkeypatch) -> None:
+    monkeypatch.setenv("CUBE_ENTITY_RAY_PARALLELISM", "4")
+    monkeypatch.setenv("CUBE_ENTITY_ADAPTIVE_SUBDIVISION", "0")
+    monkeypatch.setenv("CUBE_ENTITY_PREFERRED_NODE_CIDRS", "10.50.1.0/24, 10.60.2.0/24")
+    monkeypatch.setenv("CUBE_ENTITY_NODE_RESOURCE", "cube_partition_worker")
+    monkeypatch.delenv("CUBE_ENTITY_MAX_IN_FLIGHT", raising=False)
+    monkeypatch.delenv("RAY_ACTOR_NODE_RESOURCE", raising=False)
+    monkeypatch.delenv("CUBE_WEB_RAY_WORKER_RESOURCE", raising=False)
+    ray_obj = _FakeSchedulerRay(ready_order="forward", nodes=_preferred_cidr_nodes())
+    monkeypatch.setitem(sys.modules, "ray", ray_obj)
+    _install_multi_asset_cover(monkeypatch)
+
+    outcomes = run_entity_dataset_jobs([_multi_asset_payload("preferred", asset_count=1)], None)
+
+    logs = ray_obj.remote_handle.options_log
+    assert len(logs) == 4
+    node_ids = [log["scheduling_strategy"].node_id for log in logs]
+    assert node_ids.count("node-a") == 3
+    assert node_ids.count("node-b") == 1
+    assert set(node_ids) == {"node-a", "node-b"}
+    assert all(log["scheduling_strategy"].soft is True for log in logs)
+    for log in logs:
+        assert log["num_cpus"] == 1
+        assert set(log["resources"]) == {"cube_partition_worker"}
+        assert log["resources"]["cube_partition_worker"] == pytest.approx(0.001)
+    assert len(ray_obj.submitted) == 4
+    assert ray_obj.max_active == 4
+    attributes = outcomes[0]["result"]["timings"]["batch_driver"]["attributes"]
+    assert attributes["in_flight_peak"] == 4
+
+
+def test_entity_scheduler_preferred_nodes_require_worker_container_resource(monkeypatch) -> None:
+    monkeypatch.setenv("CUBE_ENTITY_RAY_PARALLELISM", "4")
+    monkeypatch.setenv("CUBE_ENTITY_ADAPTIVE_SUBDIVISION", "0")
+    monkeypatch.setenv("CUBE_ENTITY_PREFERRED_NODE_CIDRS", "10.60.0.0/16")
+    monkeypatch.setenv("CUBE_WEB_RAY_WORKER_RESOURCE", "cube_worker_slot")
+    monkeypatch.delenv("CUBE_ENTITY_NODE_RESOURCE", raising=False)
+    monkeypatch.delenv("RAY_ACTOR_NODE_RESOURCE", raising=False)
+    monkeypatch.delenv("CUBE_ENTITY_MAX_IN_FLIGHT", raising=False)
+    nodes = [
+        {
+            "Alive": True, "NodeManagerAddress": "10.60.1.1", "NodeID": "enough-a",
+            "Resources": {"CPU": 4.0, "cube_worker_slot": 1.0},
+        },
+        {
+            "Alive": True, "NodeManagerAddress": "10.60.1.2", "NodeID": "insufficient",
+            "Resources": {"CPU": 4.0, "cube_worker_slot": 0.5},
+        },
+        {
+            "Alive": True, "NodeManagerAddress": "10.60.1.3", "NodeID": "missing",
+            "Resources": {"CPU": 4.0},
+        },
+        {
+            "Alive": True, "NodeManagerAddress": "10.60.1.4", "NodeID": "enough-b",
+            "Resources": {"CPU": 4.0, "cube_worker_slot": 1.0},
+        },
+    ]
+    ray_obj = _FakeSchedulerRay(ready_order="forward", nodes=nodes)
+    monkeypatch.setitem(sys.modules, "ray", ray_obj)
+    _install_multi_asset_cover(monkeypatch)
+    payload = _multi_asset_payload("preferred-limit", asset_count=1)
+    payload["worker_container_limit"] = 4
+
+    outcomes = run_entity_dataset_jobs([payload], None)
+
+    logs = ray_obj.remote_handle.options_log
+    assert len(logs) == 4
+    node_ids = [log["scheduling_strategy"].node_id for log in logs]
+    assert set(node_ids) <= {"enough-a", "enough-b"}
+    assert node_ids.count("enough-a") == 2
+    assert node_ids.count("enough-b") == 2
+    assert all(log["scheduling_strategy"].soft is True for log in logs)
+    for log in logs:
+        assert log["resources"]["cube_worker_slot"] == pytest.approx(1.0)
+    assert len(ray_obj.submitted) == 4
+    assert ray_obj.max_active == 4
+    attributes = outcomes[0]["result"]["timings"]["batch_driver"]["attributes"]
+    assert attributes["in_flight_peak"] == 4
 
 
 def test_entity_adaptive_subdivision_env_switch(monkeypatch) -> None:

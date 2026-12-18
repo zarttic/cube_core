@@ -8,6 +8,7 @@ encoder SDK; the web layer imports it rather than the other way around.
 
 from __future__ import annotations
 
+import ipaddress
 import json
 import logging
 import math
@@ -83,6 +84,138 @@ def _entity_task_options(worker_container_limit: int | None, *, include_num_cpus
         include_num_cpus=include_num_cpus,
         node_resource=_entity_node_resource(),
     )
+
+
+def _entity_preferred_node_cidrs() -> list[ipaddress.IPv4Network | ipaddress.IPv6Network]:
+    """Parse optional deployment-configured preferred worker CIDRs."""
+    raw = runtime_config.env_text("CUBE_ENTITY_PREFERRED_NODE_CIDRS", "")
+    networks: list[ipaddress.IPv4Network | ipaddress.IPv6Network] = []
+    for entry in str(raw or "").split(","):
+        text = entry.strip()
+        if not text:
+            continue
+        try:
+            networks.append(ipaddress.ip_network(text, strict=False))
+        except ValueError:
+            logger.warning("ignoring invalid CUBE_ENTITY_PREFERRED_NODE_CIDRS entry %r", text)
+    return networks
+
+
+class _EntityPreferredNodeSelector:
+    """Smooth weighted round-robin over preferred Ray nodes by CPU weight."""
+
+    def __init__(self, nodes: Sequence[tuple[str, float]]) -> None:
+        self._node_ids = [node_id for node_id, _cpu in nodes]
+        self._weights = [max(0.0, float(cpu)) for _node_id, cpu in nodes]
+        self._current = [0.0 for _ in self._weights]
+        self._total = sum(self._weights)
+
+    def next_node_id(self) -> str:
+        for index, weight in enumerate(self._weights):
+            self._current[index] += weight
+        best = max(
+            range(len(self._node_ids)),
+            key=lambda index: (self._current[index], -index),
+        )
+        self._current[best] -= self._total
+        return self._node_ids[best]
+
+
+def _entity_preferred_node_selector(
+    ray: Any,
+    task_options: dict[str, Any],
+) -> _EntityPreferredNodeSelector | None:
+    """Select matching alive preferred nodes, respecting existing resources."""
+    networks = _entity_preferred_node_cidrs()
+    if not networks:
+        return None
+    nodes_getter = getattr(ray, "nodes", None)
+    if not callable(nodes_getter):
+        return None
+    try:
+        nodes = nodes_getter()
+    except Exception:
+        return None
+    if not isinstance(nodes, (list, tuple)):
+        return None
+    try:
+        required_cpu = max(0.0, float(task_options.get("num_cpus", 0) or 0))
+    except (TypeError, ValueError):
+        required_cpu = 0.0
+    required_resources: dict[str, float] = {}
+    raw_resources = task_options.get("resources")
+    if isinstance(raw_resources, dict):
+        for name, value in raw_resources.items():
+            try:
+                amount = float(value)
+            except (TypeError, ValueError):
+                continue
+            if amount > 0.0:
+                required_resources[str(name)] = amount
+    effective_resource = _entity_effective_node_resource()
+    if effective_resource and effective_resource not in required_resources:
+        required_resources[effective_resource] = 0.0
+    matched: list[tuple[str, float]] = []
+    for node in nodes:
+        if not isinstance(node, dict) or node.get("Alive") is not True:
+            continue
+        raw_address = str(node.get("NodeManagerAddress") or "").strip()
+        if not raw_address:
+            continue
+        try:
+            address = ipaddress.ip_address(raw_address.split("%", 1)[0])
+        except ValueError:
+            continue
+        if not any(address.version == network.version and address in network for network in networks):
+            continue
+        node_id = str(node.get("NodeID") or "").strip()
+        if not node_id:
+            continue
+        resources = node.get("Resources") if isinstance(node.get("Resources"), dict) else {}
+        try:
+            cpu = max(0.0, float(resources.get("CPU", 0) or 0))
+        except (TypeError, ValueError):
+            continue
+        if cpu <= 0.0 or (required_cpu > 0.0 and cpu < required_cpu):
+            continue
+        matches_resources = True
+        for name, amount in required_resources.items():
+            try:
+                available = max(0.0, float(resources.get(name, 0) or 0))
+            except (TypeError, ValueError):
+                available = 0.0
+            if amount > 0.0:
+                if available < amount:
+                    matches_resources = False
+                    break
+            elif available <= 0.0:
+                matches_resources = False
+                break
+        if not matches_resources:
+            continue
+        matched.append((node_id, cpu))
+    if not matched:
+        return None
+    return _EntityPreferredNodeSelector(matched)
+
+
+def _entity_node_affinity_strategy(ray: Any, node_id: str) -> Any | None:
+    """Build a soft Ray node affinity strategy for one entity task."""
+    strategy_cls = getattr(
+        getattr(getattr(ray, "util", None), "scheduling_strategies", None),
+        "NodeAffinitySchedulingStrategy",
+        None,
+    )
+    if strategy_cls is None:
+        try:
+            from ray.util.scheduling_strategies import NodeAffinitySchedulingStrategy
+        except Exception:
+            return None
+        strategy_cls = NodeAffinitySchedulingStrategy
+    try:
+        return strategy_cls(node_id=node_id, soft=True)
+    except Exception:
+        return None
 
 
 def _entity_wait_timeout() -> float:
@@ -1879,6 +2012,7 @@ def run_entity_dataset_jobs(
 
     execute_fn = ray.remote(_execute_raster_dataset)
     options = _entity_task_options(payloads[0].get("worker_container_limit"))
+    preferred_nodes = _entity_preferred_node_selector(ray, options)
     unit_to_group: dict[int, int] = {
         unit_index: group_index
         for group_index, group in enumerate(groups)
@@ -1978,8 +2112,13 @@ def run_entity_dataset_jobs(
                     continue
                 if execution_started is None:
                     execution_started = perf_counter()
+                task_options = options
+                if preferred_nodes is not None:
+                    strategy = _entity_node_affinity_strategy(ray, preferred_nodes.next_node_id())
+                    if strategy is not None:
+                        task_options = {**options, "scheduling_strategy": strategy}
                 with batch_timing.phase("ray.task_submit"):
-                    reference = execute_fn.options(**options).remote(task_payload)
+                    reference = execute_fn.options(**task_options).remote(task_payload)
                 pending[reference] = meta
                 peak_in_flight = max(peak_in_flight, len(pending))
                 batch_timing.add_counter("ray_task_submit_count")
