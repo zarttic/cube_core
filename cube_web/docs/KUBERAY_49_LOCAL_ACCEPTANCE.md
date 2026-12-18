@@ -104,3 +104,28 @@ Driver 的选择计数，**不是实际执行节点或性能结果**。用 Ray �
 节点是否接活，另记缓存命中、MinIO 下载量、长尾和逐景结果一致性。此功能没给部署端写
 节点地址，也不代替 #52 的多 Driver 全局预算。关闭 `CUBE_ENTITY_ELASTIC_LOCALITY`
 后新 Job 回到原路径。
+
+### #56 完整证据核对
+
+加 `--require-extended` 时，再要求故障演练、同源正确性和资源峰值三组记录；此前的
+基础 JSON 不会被误判成已完成全部验收。只核对你采集的 JSON，不会代替你注入故障、查询集群或
+重新构造对照组。保留每个值的来源、采样窗口和原始日志，合成样例不能充当实测结果。
+
+- `fault_runs`：`fault` 各一项 `dispatcher_restart`、`duplicate_claim`、`cancel`、
+  `worker_exit`、`storage_unavailable`。填写 `injected_at`、`observed_until`、
+  注入前已受理的 `accepted_task_ids`，只有取消案例填写精确的 `expected_cancelled_task_ids`，及逐项 `outcomes`：`task_id`、`terminal_at`、
+  `status`、`successful_versions`、`publications`、`unreleased_reservations`、
+  `ray_submission_ids`、`ray_terminal_at`、`reservation_released_at`。
+  已投递任务应只出现同一 Ray submission ID（原始查询重复观察可保留），释放时间不早于
+  Ray 和业务终态；未领取就取消的任务填空 ID 列表，不编造远端终态或释放时间。
+  此版按单任务 Ray Job 验证，两个业务任务不可复用同一个 Ray ID；真实微批另用带分组映射的证据。
+  少一条终态、重复发布或遗留预算均不通过。除了明确声明取消的任务，其余已受理任务都应恢复成功。
+- `integrity_runs`：三类格网各一项，带同一个 `source_fingerprint`、和各自独立测速输出一致的 `output_fingerprint`，以及正的
+  `compared_pixels`。同步在单景测速各格网记录 `output_fingerprint`（例如由确切版本标记生成）。从独立 SDK/对照结果与实测结果分别生成
+  `expected_sha256` 和 `actual_sha256`，字段为 `grid_ids`、`indexes`、`objects`、
+  `pixels`、`mask`。按同一规则排序和序列化；不要把对象键的命名空间、临时任务号或
+  压缩元数据混进应该语义等价的摘要，也不要从同一个输出复制两份哈希。
+- `load_resource_peaks`：10/50/100 各填 `target_scenes`、`samples`、
+  `cpu_millicores_peak`、`worker_rss_bytes_peak`、`db_connections_peak`、
+  `first_sample_at` 和 `last_sample_at`；采样窗口需覆盖该批已记录工作的提交与终态。
+  CPU 单位为毫核，RSS 为字节；记录采样间隔（峰值是采样峰，不保证覆盖瞬时峰）。

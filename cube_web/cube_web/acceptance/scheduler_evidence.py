@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import json
 import math
+import re
 from pathlib import Path
 from typing import Any
 
@@ -271,6 +272,7 @@ def _single_report(row: dict[str, Any]) -> dict[str, Any]:
         "grid": grid,
         "partition_method": GRID_METHOD[grid],
         "source_fingerprint": source,
+        "output_fingerprint": _label(row["output_fingerprint"], "output fingerprint") if row.get("output_fingerprint") is not None else None,
         "partition_status": state,
         "end_to_end_seconds": end_to_end,
         "worker_window_seconds": workers,
@@ -316,5 +318,164 @@ def assess_evidence(document: Any) -> dict[str, Any]:
     }
 
 
-def read_evidence(path: Path) -> dict[str, Any]:
-    return assess_evidence(json.loads(path.read_text(encoding="utf-8")))
+_REQUIRED_FAULTS = {
+    "dispatcher_restart", "duplicate_claim", "cancel", "worker_exit", "storage_unavailable",
+}
+_REQUIRED_DIGESTS = {"grid_ids", "indexes", "objects", "pixels", "mask"}
+
+
+def _fault_recovery(rows: Any) -> dict[str, Any]:
+    faults = _rows(rows, "fault_runs")
+    names = [_label(row.get("fault"), "fault") for row in faults]
+    if len(names) != len(_REQUIRED_FAULTS) or set(names) != _REQUIRED_FAULTS:
+        raise EvidenceError("fault_runs must include each required failure injection exactly once")
+    result = {}
+    for name, case in zip(names, faults, strict=True):
+        affected = case.get("accepted_task_ids")
+        if not isinstance(affected, list) or not affected:
+            raise EvidenceError("fault requires an independent list of already accepted task IDs")
+        task_ids = {_label(item, "accepted task ID") for item in affected}
+        if len(task_ids) != len(affected):
+            raise EvidenceError("fault accepted task IDs must be distinct")
+        expected_cancel = case.get("expected_cancelled_task_ids", [])
+        if not isinstance(expected_cancel, list):
+            raise EvidenceError("fault expected_cancelled_task_ids must be an array")
+        cancelled_ids = {_label(item, "expected cancelled task ID") for item in expected_cancel}
+        if (
+            len(cancelled_ids) != len(expected_cancel) or not cancelled_ids <= task_ids
+            or (name == "cancel") != bool(cancelled_ids)
+        ):
+            raise EvidenceError("only the cancel injection may name distinct expected cancellations")
+        outcomes = _rows(case.get("outcomes"), "fault outcomes")
+        observed = [_label(row.get("task_id"), "observed task ID") for row in outcomes]
+        if len(set(observed)) != len(observed) or not set(observed) <= task_ids:
+            raise EvidenceError("fault outcomes contain duplicate or unrelated task IDs")
+        stop = _seconds(case.get("observed_until"), "fault observed_until")
+        injected = _seconds(case.get("injected_at"), "fault injected_at")
+        recovery_window = _elapsed(case, "injected_at", "observed_until", allow_equal=False)
+        safe = True
+        successes = cancellations = 0
+        singleton_id_owner: dict[str, str] = {}
+        for row in outcomes:
+            status = row.get("status")
+            if status not in ("succeeded", "cancelled", "failed"):
+                raise EvidenceError("fault outcomes must record terminal statuses")
+            when = _seconds(row.get("terminal_at"), "fault terminal_at")
+            if not injected <= when <= stop:
+                raise EvidenceError("fault outcome must be observed after injection within its observation")
+            count = _integer(row.get("successful_versions"), "successful_versions")
+            publications = _integer(row.get("publications"), "publications")
+            reservations = _integer(row.get("unreleased_reservations"), "unreleased_reservations")
+            successes += status == "succeeded"
+            cancellations += status == "cancelled"
+            expected_status = "cancelled" if row["task_id"].strip() in cancelled_ids else "succeeded"
+            ids = row.get("ray_submission_ids")
+            if not isinstance(ids, list):
+                raise EvidenceError("fault outcome must record observed Ray submission IDs")
+            unique_ids = {_label(job, "observed Ray submission ID") for job in ids}
+            if unique_ids:
+                task_id = row["task_id"].strip()
+                for job in unique_ids:
+                    if singleton_id_owner.setdefault(job, task_id) != task_id:
+                        raise EvidenceError("different singleton tasks cannot share one Ray submission ID")
+                remote_end = _seconds(row.get("ray_terminal_at"), "ray_terminal_at")
+                released = _seconds(row.get("reservation_released_at"), "reservation_released_at")
+                if released > stop or remote_end > stop:
+                    raise EvidenceError("fault observed terminal/release timestamps exceed observation")
+                lifecycle_ok = len(unique_ids) == 1 and injected <= remote_end <= released and when <= released
+            else:
+                lifecycle_ok = (expected_status == "cancelled" and row.get("ray_terminal_at") is None
+                                and row.get("reservation_released_at") is None)
+            safe = (safe and lifecycle_ok and status == expected_status and publications <= 1 and reservations == 0
+                    and count == (1 if status == "succeeded" else 0) and publications <= count)
+        result[name] = {
+            "observed_seconds": recovery_window,
+            "accepted": len(task_ids),
+            "terminal": len(observed),
+            "succeeded": successes,
+            "cancelled": cancellations,
+            "pass": set(observed) == task_ids and safe,
+        }
+    return result
+
+
+def _integrity_report(rows: Any, timed: list[dict[str, Any]]) -> list[dict[str, Any]]:
+    result = []
+    observed = _rows(rows, "integrity_runs")
+    grids = [_label(row.get("grid"), "integrity grid") for row in observed]
+    if len(grids) != len(GRID_METHOD) or set(grids) != set(GRID_METHOD):
+        raise EvidenceError("integrity needs exactly one row for each production grid")
+    reference_by_grid = {item["grid"]: item for item in timed}
+    for row in observed:
+        grid = _label(row.get("grid"), "integrity grid")
+        reference = reference_by_grid[grid]
+        if row.get("source_fingerprint") != reference["source_fingerprint"]:
+            raise EvidenceError("integrity evidence does not match the independently timed source")
+        if _label(row.get("output_fingerprint"), "integrity output fingerprint") != _label(
+            reference.get("output_fingerprint"), "timed output fingerprint",
+        ):
+            raise EvidenceError("integrity evidence does not match the independently timed output")
+        expected = row.get("expected_sha256")
+        actual = row.get("actual_sha256")
+        if any(not isinstance(values, dict) or set(values) != _REQUIRED_DIGESTS for values in (expected, actual)):
+            raise EvidenceError("integrity needs expected and actual grid/index/object/pixel/mask SHA-256")
+        if any(not isinstance(x, str) or re.fullmatch("[0-9a-f]{64}", x) is None
+               for x in (*expected.values(), *actual.values())):
+            raise EvidenceError("integrity digests must be lowercase SHA-256")
+        checked = _integer(row.get("compared_pixels"), "compared_pixels")
+        matches = {key: expected[key] == actual[key] for key in sorted(_REQUIRED_DIGESTS)}
+        result.append({"grid": grid, "compared_pixels": checked, "matches": matches,
+                       "pass": checked > 0 and all(matches.values())})
+    return result
+
+
+def _peak_resources(rows: Any, loads: list[dict[str, Any]]) -> list[dict[str, int | float]]:
+    peaks = _rows(rows, "load_resource_peaks")
+    levels = [_integer(x.get("target_scenes"), "peak target_scenes") for x in peaks]
+    if len(levels) != 3 or set(levels) != {10, 50, 100}:
+        raise EvidenceError("resource peaks must cover 10/50/100 scene loads")
+    report = []
+    by_size = {entry["target_scenes"]: entry for entry in loads}
+    for row in peaks:
+        window = by_size[row["target_scenes"]]
+        tasks = window["tasks"]
+        started = _seconds(row.get("first_sample_at"), "first_sample_at")
+        ended = _seconds(row.get("last_sample_at"), "last_sample_at")
+        first_submitted = min(task["submitted_at"] for task in tasks)
+        last_observed = max(
+            task["terminal_at"] if task.get("terminal_at") is not None else window["observed_at"]
+            for task in tasks
+        )
+        if not started <= first_submitted <= last_observed <= ended <= window["observed_at"]:
+            raise EvidenceError("resource sampling window must cover the recorded workload")
+        sample_count = _integer(row.get("samples"), "resource samples")
+        cpu = _integer(row.get("cpu_millicores_peak"), "cpu_millicores_peak")
+        rss = _integer(row.get("worker_rss_bytes_peak"), "worker_rss_bytes_peak")
+        connections = _integer(row.get("db_connections_peak"), "db_connections_peak")
+        if sample_count < 2 or not cpu or not rss or not connections:
+            raise EvidenceError("resource peaks need positive sampled CPU/RSS/connection measurements")
+        report.append({"target_scenes": row["target_scenes"], "samples": sample_count,
+                       "cpu_millicores_peak": cpu, "worker_rss_bytes_peak": rss, "db_connections_peak": connections,
+                       "first_sample_at": started, "last_sample_at": ended})
+    return sorted(report, key=lambda item: item["target_scenes"])
+
+
+def assess_extended_evidence(document: Any) -> dict[str, Any]:
+    """Measure additional gates from captured observations, not live cluster state."""
+    report = assess_evidence(document)
+    faults = _fault_recovery(document.get("fault_runs"))
+    integrity = _integrity_report(document.get("integrity_runs"), report["independent_runs"])
+    peaks = _peak_resources(document.get("load_resource_peaks"), document["load_runs"])
+    report.update({
+        "fault_runs": faults,
+        "integrity_runs": integrity,
+        "load_resource_peaks": peaks,
+        "observed_extended_gates_pass": all(row["pass"] for row in faults.values()) and all(row["pass"] for row in integrity),
+        "unverified_by_report": ["trace_provenance", "isolation", "clock_sync"],
+    })
+    return report
+
+
+def read_evidence(path: Path, *, extended: bool = False) -> dict[str, Any]:
+    document = json.loads(path.read_text(encoding="utf-8"))
+    return assess_extended_evidence(document) if extended else assess_evidence(document)

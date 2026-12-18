@@ -5,7 +5,7 @@ from pathlib import Path
 
 import pytest
 
-from cube_web.acceptance.scheduler_evidence import EvidenceError, assess_evidence
+from cube_web.acceptance.scheduler_evidence import EvidenceError, assess_evidence, assess_extended_evidence
 
 
 def load(count):
@@ -36,7 +36,7 @@ def sample():
         "schema_version": 1,
         "load_runs": [load(count) for count in (10, 50, 100)],
         "independent_runs": [
-            {"grid": grid, "bands": 4, "source_fingerprint": "gf1-same-scene",
+            {"grid": grid, "bands": 4, "source_fingerprint": "gf1-same-scene", "output_fingerprint": f"out-{grid}",
              "partition_status": "succeeded", "submitted_at": 1,
              "first_worker_started_at": 2, "last_worker_finished_at": 9, "output_visible_at": 10,
              "quality": {"submitted_at": 15, "persisted_at": 16, "status": "pass",
@@ -168,3 +168,110 @@ def test_new_worker_busy_only_after_workload_finishes_is_not_evidence():
         load_case["snapshots"][1]["busy_worker_ids"] = ["a"]
         load_case["snapshots"][2]["busy_worker_ids"] = ["b"]
     assert not assess_evidence(evidence)["observed_load_gates_pass"]
+
+def extended_sample():
+    data = sample()
+    data["fault_runs"] = [
+        {"fault": fault, "accepted_task_ids": ["r1"], "injected_at": 2, "observed_until": 8,
+         "expected_cancelled_task_ids": ["r1"] if fault == "cancel" else [],
+         "outcomes": [{
+             "task_id": "r1", "status": "cancelled" if fault == "cancel" else "succeeded",
+             "terminal_at": 4, "successful_versions": 0 if fault == "cancel" else 1,
+             "publications": 0, "unreleased_reservations": 0,
+             "ray_submission_ids": ["stable-ray-id"], "ray_terminal_at": 4, "reservation_released_at": 5,
+         }]}
+        for fault in ("dispatcher_restart", "duplicate_claim", "cancel", "worker_exit", "storage_unavailable")
+    ]
+    data["integrity_runs"] = [
+        {"grid": grid, "source_fingerprint": "gf1-same-scene", "output_fingerprint": f"out-{grid}", "compared_pixels": 8,
+         "expected_sha256": dict.fromkeys(["grid_ids", "indexes", "objects", "pixels", "mask"], "0" * 64),
+         "actual_sha256": dict.fromkeys(["grid_ids", "indexes", "objects", "pixels", "mask"], "0" * 64)}
+        for grid in ("geohash", "mgrs", "isea4h")
+    ]
+    data["load_resource_peaks"] = [
+        {"target_scenes": n, "samples": 6, "cpu_millicores_peak": 3000, "worker_rss_bytes_peak": 1000,
+         "db_connections_peak": 2, "first_sample_at": 0, "last_sample_at": 40}
+        for n in (10, 50, 100)
+    ]
+    return data
+
+
+def test_extended_report_keeps_required_observations_separate_from_actual_provenance():
+    result = assess_extended_evidence(extended_sample())
+    assert result["observed_extended_gates_pass"]
+    assert result["fault_runs"]["cancel"]["cancelled"] == 1
+    assert result["integrity_runs"][2]["matches"]["mask"]
+    assert "trace_provenance" in result["unverified_by_report"]
+
+
+@pytest.mark.parametrize("edit", [
+    lambda d: d["fault_runs"][0]["accepted_task_ids"].append("lost"),
+    lambda d: d["fault_runs"][1]["outcomes"][0].update(publications=2),
+    lambda d: d["fault_runs"][3]["outcomes"][0].update(unreleased_reservations=1),
+    lambda d: d["integrity_runs"][2]["actual_sha256"].update(mask="1" * 64),
+    lambda d: d["integrity_runs"][0].update(compared_pixels=0),
+])
+def test_extended_gates_fail_for_missing_task_duplicate_publication_or_wrong_mask(edit):
+    data = extended_sample()
+    edit(data)
+    assert not assess_extended_evidence(data)["observed_extended_gates_pass"]
+
+
+def test_required_extended_cli_rejects_incomplete_capture_instead_of_passing_legacy_report(tmp_path):
+    raw = tmp_path / "evidence.json"
+    raw.write_text(json.dumps(sample()), encoding="utf-8")
+    script = Path(__file__).resolve().parents[1] / "scripts" / "check_scheduler_evidence.py"
+    result = subprocess.run([sys.executable, str(script), "--require-extended", str(raw)],
+                            check=False, capture_output=True, text=True)
+    assert result.returncode == 2
+
+def test_fault_name_is_normalized_but_must_match_the_declared_cancellation():
+    data = extended_sample()
+    cancellation = data["fault_runs"][2]
+    cancellation["fault"] = " cancel "
+    cancellation["outcomes"][0].update(status="succeeded", successful_versions=1)
+    assert not assess_extended_evidence(data)["observed_extended_gates_pass"]
+
+
+def test_unexpected_cancellation_is_not_a_successful_recovery():
+    data = extended_sample()
+    case = data["fault_runs"][0]
+    case["accepted_task_ids"].append("unexpected")
+    case["outcomes"].append({"task_id": "unexpected", "status": "cancelled", "terminal_at": 5,
+                             "successful_versions": 0, "publications": 0, "unreleased_reservations": 0,
+                             "ray_submission_ids": []})
+    assert not assess_extended_evidence(data)["observed_extended_gates_pass"]
+
+
+def test_parity_must_refer_to_independently_timed_output_not_just_same_source():
+    data = extended_sample()
+    data["integrity_runs"][0]["output_fingerprint"] = "another-run"
+    with pytest.raises(EvidenceError, match="independently timed output"):
+        assess_extended_evidence(data)
+
+
+@pytest.mark.parametrize("change", [
+    {"ray_submission_ids": ["stable-ray-id", "wrong-replay-id"]},
+    {"reservation_released_at": 3},
+])
+def test_extended_rejects_changed_ray_submission_identity_or_early_release(change):
+    data = extended_sample()
+    data["fault_runs"][1]["outcomes"][0].update(change)
+    assert not assess_extended_evidence(data)["observed_extended_gates_pass"]
+
+
+def test_peak_observations_must_cover_the_load_window():
+    data = extended_sample()
+    data["load_resource_peaks"][0].update(first_sample_at=10)
+    with pytest.raises(EvidenceError, match="sampling window"):
+        assess_extended_evidence(data)
+
+
+def test_extended_singletons_cannot_claim_the_same_ray_submission_id():
+    data = extended_sample()
+    case = data["fault_runs"][0]
+    case["accepted_task_ids"].append("another")
+    another = dict(case["outcomes"][0], task_id="another")
+    case["outcomes"].append(another)
+    with pytest.raises(EvidenceError, match="different singleton"):
+        assess_extended_evidence(data)
