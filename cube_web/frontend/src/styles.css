@@ -167,8 +167,10 @@ body {
     top: 0;
     z-index: 1000;
     color: #fff;
-    /* 最浅色停靠点与纯白文字对比度 >= 6:1，叠加状态背景仍有充足余量 */
-    background: linear-gradient(90deg, #0d3f80 0%, #1155a3 50%, #1761b5 100%);
+    /* 标识区沿用门户渐变，右侧渐暗以保持白色导航文字的可读性。 */
+    background:
+        linear-gradient(90deg, transparent min(452px, 42%), rgba(0, 0, 0, 0.24) 100%),
+        linear-gradient(90deg, #1758aa 0%, #1f72d4 45%, #2f91ea 100%);
     box-shadow: 0 10px 28px rgba(15, 78, 72, 0.24);
 }
 
@@ -187,11 +189,6 @@ body {
     display: flex;
     align-items: center;
     min-width: 0;
-    /* 品牌图是透明底深色字，浅色底板保证蓝色渐变与窄屏上都能读清 */
-    padding: 5px 10px;
-    background: #fff;
-    border-radius: 8px;
-    box-shadow: 0 2px 8px rgba(0, 0, 0, 0.16);
 }
 
 .portal-brand-image {
@@ -339,7 +336,6 @@ body {
 
 @media (max-width: 1440px) {
     .portal-header-inner {
-        padding: 0 28px;
         gap: 12px;
     }
 
@@ -3185,8 +3181,6 @@ section {
 
     .portal-brand {
         grid-area: brand;
-        padding: 3px 6px;
-        border-radius: 6px;
         max-width: 100%;
     }
 
