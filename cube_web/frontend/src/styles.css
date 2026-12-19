@@ -167,11 +167,19 @@ body {
     top: 0;
     z-index: 1000;
     color: #fff;
-    /* 标识区沿用门户渐变，右侧渐暗以保持白色导航文字的可读性。 */
-    background:
-        linear-gradient(90deg, transparent min(452px, 42%), rgba(0, 0, 0, 0.24) 100%),
-        linear-gradient(90deg, #1758aa 0%, #1f72d4 45%, #2f91ea 100%);
+    font: 14px/1.5 Inter, "Segoe UI", "PingFang SC", "Microsoft YaHei", "Noto Sans CJK SC", Arial, sans-serif;
+    background: linear-gradient(90deg, #1758aa 0%, #1f72d4 45%, #2f91ea 100%);
     box-shadow: 0 10px 28px rgba(15, 78, 72, 0.24);
+}
+
+.portal-header::before {
+    content: "";
+    position: absolute;
+    inset: 0;
+    pointer-events: none;
+    background:
+        radial-gradient(360px 120px at 0 0, rgba(255, 255, 255, 0.15), transparent 70%),
+        linear-gradient(120deg, rgba(255, 255, 255, 0.08), transparent 30%);
 }
 
 .portal-header-inner {
@@ -261,7 +269,7 @@ body {
 }
 
 .portal-nav a {
-    color: #fff;
+    color: rgba(255, 255, 255, 0.9);
     text-decoration: none;
     padding: 0 16px;
     font-size: 14px;
@@ -277,12 +285,12 @@ body {
 }
 
 .portal-nav a:hover {
-    background: rgba(0, 0, 0, 0.12);
+    background: rgba(255, 255, 255, 0.1);
     color: #fff;
 }
 
 .portal-nav a.active {
-    background: rgba(0, 0, 0, 0.18);
+    background: rgba(255, 255, 255, 0.16);
     color: #fff;
     border-bottom-color: #fff;
 }
@@ -298,7 +306,7 @@ body {
     align-items: center;
     gap: 8px;
     min-width: 0;
-    color: #fff;
+    color: rgba(255, 255, 255, 0.9);
     font-size: 14px;
 }
 
@@ -315,8 +323,10 @@ body {
 }
 
 .service-auth-btn {
-    border: 1px solid rgba(255, 255, 255, 0.6);
-    background: rgba(0, 0, 0, 0.16);
+    margin-left: 8px;
+    font: inherit;
+    border: 1px solid rgba(255, 255, 255, 0.3);
+    background: rgba(255, 255, 255, 0.1);
     color: #fff;
     border-radius: 6px;
     padding: 6px 16px;
@@ -326,15 +336,10 @@ body {
 }
 
 .service-auth-btn:hover {
-    background: rgba(0, 0, 0, 0.26);
+    background: rgba(255, 255, 255, 0.2);
 }
 
-.service-auth-btn-compact {
-    padding: 4px 12px;
-    font-size: 12px;
-}
-
-@media (max-width: 1440px) {
+@media (max-width: 1439px) {
     .portal-header-inner {
         gap: 12px;
     }
@@ -3231,6 +3236,12 @@ section {
 
     .portal-header-side {
         grid-area: side;
+    }
+
+    .service-auth-btn-compact {
+        margin-left: 0;
+        padding: 4px 12px;
+        font-size: 12px;
     }
 
     .service-role-switch {
