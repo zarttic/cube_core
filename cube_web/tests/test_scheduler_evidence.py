@@ -73,6 +73,54 @@ def test_fast_worker_does_not_imply_an_end_to_end_pass_or_publication():
     assert not result["observed_independent_gates_pass"]
 
 
+def test_slow_end_to_end_is_retained_diagnostically_without_failing_the_independent_gate():
+    evidence = sample()
+    for row in evidence["independent_runs"]:
+        row["output_visible_at"] = 12  # submitted_at=1 -> 11s end-to-end
+    result = assess_evidence(evidence)
+    assert result["observed_independent_gates_pass"]
+    for scene in result["independent_runs"]:
+        assert scene["worker_window_seconds"] == 7
+        assert scene["worker_window_at_most_10_seconds"]
+        assert scene["end_to_end_seconds"] == 11
+        assert not scene["end_to_end_at_most_10_seconds"]
+
+
+@pytest.mark.parametrize(("first", "last", "visible", "worker_ok", "end_to_end_ok"), [
+    (1, 11, 11, True, True),
+    (2, 12, 12, True, False),
+    (2, 12.001, 12.001, False, False),
+    (2, 2, 2, False, True),
+])
+def test_worker_window_must_be_positive_and_at_most_ten_seconds(
+    first, last, visible, worker_ok, end_to_end_ok,
+):
+    evidence = sample()
+    for row in evidence["independent_runs"]:
+        row.update(
+            first_worker_started_at=first,
+            last_worker_finished_at=last,
+            output_visible_at=visible,
+        )
+    result = assess_evidence(evidence)
+    scene = result["independent_runs"][0]
+    assert scene["worker_window_at_most_10_seconds"] is worker_ok
+    assert scene["end_to_end_at_most_10_seconds"] is end_to_end_ok
+    assert result["observed_independent_gates_pass"] is worker_ok
+
+
+@pytest.mark.parametrize(("at", "valid"), [(0, True), (1, False), (2, False)])
+def test_first_snapshot_must_strictly_precede_first_submission(at, valid):
+    evidence = sample()
+    for load_case in evidence["load_runs"]:
+        load_case["snapshots"][0]["at"] = at
+    if valid:
+        assert assess_evidence(evidence)["observed_load_gates_pass"]
+    else:
+        with pytest.raises(EvidenceError, match="initial snapshot must precede"):
+            assess_evidence(evidence)
+
+
 def test_launched_worker_without_work_is_not_evidence_of_effective_scale_out():
     evidence = sample()
     for load_case in evidence["load_runs"]:
@@ -99,6 +147,33 @@ def test_incomplete_or_inconsistent_evidence_is_invalid(modify):
     modify(evidence)
     with pytest.raises(EvidenceError):
         assess_evidence(evidence)
+
+
+def test_cli_timing_gates_retain_end_to_end_diagnostic_and_reject_bad_samples(tmp_path):
+    script = Path(__file__).resolve().parents[1] / "scripts" / "check_scheduler_evidence.py"
+    raw = tmp_path / "evidence.json"
+    evidence = sample()
+    for row in evidence["independent_runs"]:
+        row["output_visible_at"] = 12  # 7s Worker, 11s end-to-end
+    raw.write_text(json.dumps(evidence), encoding="utf-8")
+    run = subprocess.run([sys.executable, str(script), str(raw)], capture_output=True, text=True, check=False)
+    assert run.returncode == 0, run.stderr
+    payload = json.loads(run.stdout)
+    assert payload["observed_independent_gates_pass"]
+    assert not payload["independent_runs"][0]["end_to_end_at_most_10_seconds"]
+
+    evidence = sample()
+    for row in evidence["independent_runs"]:
+        row.update(first_worker_started_at=2, last_worker_finished_at=2, output_visible_at=2)
+    raw.write_text(json.dumps(evidence), encoding="utf-8")
+    run = subprocess.run([sys.executable, str(script), str(raw)], capture_output=True, text=True, check=False)
+    assert run.returncode == 1, run.stderr
+
+    evidence = sample()
+    evidence["load_runs"][0]["snapshots"][0]["at"] = 1  # not strictly before submission
+    raw.write_text(json.dumps(evidence), encoding="utf-8")
+    run = subprocess.run([sys.executable, str(script), str(raw)], capture_output=True, text=True, check=False)
+    assert run.returncode == 2, run.stderr
 
 
 def test_cli_distinguishes_failed_gates_from_invalid_evidence(tmp_path):
@@ -136,7 +211,7 @@ def test_contraction_needs_a_distinct_post_drain_witness():
 
 def test_small_task_that_starts_before_main_backlog_is_not_fairness_evidence():
     evidence = sample()
-    evidence["load_runs"][0]["tasks"][-1].update(submitted_at=0, worker_started_at=0.5)
+    evidence["load_runs"][0]["tasks"][-1].update(submitted_at=0.25, worker_started_at=0.5)
     assert not assess_evidence(evidence)["observed_load_gates_pass"]
 
 

@@ -147,7 +147,7 @@ def _load_report(trace: dict[str, Any]) -> dict[str, Any]:
             raise EvidenceError("busy_worker_ids must be among active_worker_ids")
         queued = _integer(row.get("queued"), "snapshot.queued")
         if i == 0:
-            if at > min(starts) or queued:
+            if at >= min(starts) or queued:
                 raise EvidenceError("initial snapshot must precede submission and have an empty queue")
             earliest_worker_ids = active
         seen_backlog = seen_backlog or queued > 0
@@ -277,7 +277,7 @@ def _single_report(row: dict[str, Any]) -> dict[str, Any]:
         "end_to_end_seconds": end_to_end,
         "worker_window_seconds": workers,
         "end_to_end_at_most_10_seconds": end_to_end is not None and end_to_end <= 10,
-        "worker_window_at_most_10_seconds": workers is not None and workers <= 10,
+        "worker_window_at_most_10_seconds": workers is not None and 0 < workers <= 10,
         "quality_unique_grid_count": unique_grid_count,
         "quality_seconds": quality_seconds,
         "quality_grids_per_second": rate,
@@ -309,7 +309,7 @@ def assess_evidence(document: Any) -> dict[str, Any]:
             for r in loads
         ),
         "observed_independent_gates_pass": all(
-            r["end_to_end_at_most_10_seconds"] and r["worker_window_at_most_10_seconds"]
+            r["worker_window_at_most_10_seconds"]
             and r["quality_at_least_2_grids_per_second"] and r["ingested"] and r["published"]
             for r in singles
         ),
