@@ -39,6 +39,7 @@ if [ -n "${MICROBATCH_DRIVER_ENV_FILE:-}" ]; then
 fi
 mkdir -p "$STATE_DIR"
 chmod 700 "$STATE_DIR"
+MB_ENV_HASH="none"
 
 kubectl apply -f "$SCRIPT_DIR/rbac.yaml"
 
@@ -128,6 +129,7 @@ EOF
   # Note: CUBE_GROUP_RAY_EXPECTED_SESSION is pinned per job by the group
   # transport runtime_env, so it is not needed in the pod env before the head
   # session exists. Do not store a stale session in the secret.
+  MB_ENV_HASH="$(sha256sum "$TMP_MB_ENV" | awk '{print $1}')"
   kubectl -n "$NAMESPACE" create secret generic cube-ray-next-microbatch-env \
     --from-env-file="$TMP_MB_ENV" \
     --dry-run=client -o yaml | kubectl apply -f -
@@ -141,11 +143,13 @@ TMP_PROXY="$(mktemp)"
 trap 'rm -f "$TMP_RAYCLUSTER" "$TMP_PROXY"' EXIT
 if [ "${CLEAN_TEST_PROFILE:-0}" = "1" ]; then
   sed -e '/# BEGIN MICROBATCH PROFILE/,/# END MICROBATCH PROFILE/d' \
-    -e "s|__IMAGE__|$IMAGE|g" "$SCRIPT_DIR/raycluster.yaml" > "$TMP_RAYCLUSTER"
+    -e "s|__IMAGE__|$IMAGE|g" \
+    -e "s|__MICROBATCH_ENV_HASH__|$MB_ENV_HASH|g" "$SCRIPT_DIR/raycluster.yaml" > "$TMP_RAYCLUSTER"
 else
-  sed -e "s|__IMAGE__|$IMAGE|g" "$SCRIPT_DIR/raycluster.yaml" > "$TMP_RAYCLUSTER"
+  sed -e "s|__IMAGE__|$IMAGE|g" \
+    -e "s|__MICROBATCH_ENV_HASH__|$MB_ENV_HASH|g" "$SCRIPT_DIR/raycluster.yaml" > "$TMP_RAYCLUSTER"
 fi
-if grep -q '__IMAGE__' "$TMP_RAYCLUSTER"; then
+if grep -q '__IMAGE__\|__MICROBATCH_ENV_HASH__' "$TMP_RAYCLUSTER"; then
   echo "unrendered __IMAGE__ in RayCluster template" >&2
   exit 1
 fi

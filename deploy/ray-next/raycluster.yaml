@@ -27,6 +27,10 @@ spec:
           app.kubernetes.io/component: ray-head
           app.kubernetes.io/part-of: cube
           app.kubernetes.io/name: cube-ray-next
+        # BEGIN MICROBATCH PROFILE
+        annotations:
+          cube-ray-next-jobs/microbatch-env-hash: __MICROBATCH_ENV_HASH__
+        # END MICROBATCH PROFILE
       spec:
         serviceAccountName: cube-ray-next-head
         automountServiceAccountToken: true
@@ -237,6 +241,8 @@ spec:
             app.kubernetes.io/component: ray-worker
             app.kubernetes.io/part-of: cube
             app.kubernetes.io/name: cube-ray-next-microbatch
+          annotations:
+            cube-ray-next-jobs/microbatch-env-hash: __MICROBATCH_ENV_HASH__
         spec:
           serviceAccountName: cube-ray-next-worker
           automountServiceAccountToken: false
