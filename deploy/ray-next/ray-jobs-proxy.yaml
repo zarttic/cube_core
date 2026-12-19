@@ -1,0 +1,120 @@
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: cube-ray-next-jobs-proxy
+  namespace: cube
+  labels:
+    app: cube-ray-next-jobs-proxy
+    app.kubernetes.io/part-of: cube
+    app.kubernetes.io/component: ray-jobs-proxy
+spec:
+  replicas: 1
+  strategy:
+    type: RollingUpdate
+  selector:
+    matchLabels:
+      app: cube-ray-next-jobs-proxy
+  template:
+    metadata:
+      labels:
+        app: cube-ray-next-jobs-proxy
+        app.kubernetes.io/part-of: cube
+        app.kubernetes.io/component: ray-jobs-proxy
+      annotations:
+        cube-ray-next-jobs/config-hash: __CONFIG_HASH__
+    spec:
+      serviceAccountName: cube-ray-next-proxy
+      automountServiceAccountToken: false
+      containers:
+        - name: proxy
+          image: __IMAGE__
+          imagePullPolicy: IfNotPresent
+          command:
+            - python
+            - -u
+            - /app/deploy/ray-next/ray-jobs-proxy.py
+          args:
+            - --listen-host
+            - 0.0.0.0
+            - --listen-port
+            - "8443"
+            - --upstream-host
+            - cube-ray-next-head-svc.cube.svc.cluster.local
+            - --upstream-port
+            - "8265"
+            - --tls-cert
+            - /tls/tls.crt
+            - --tls-key
+            - /tls/tls.key
+            - --token-file
+            - /auth/bearer-token
+            - --expected-session
+            - __EXPECTED_SESSION__
+            - --expected-ray-major
+            - "2.55"
+          ports:
+            - name: https
+              containerPort: 8443
+              protocol: TCP
+          resources:
+            requests:
+              cpu: "100m"
+              memory: "128Mi"
+            limits:
+              cpu: "500m"
+              memory: "256Mi"
+          volumeMounts:
+            - name: tls
+              mountPath: /tls
+              readOnly: true
+            - name: auth
+              mountPath: /auth
+              readOnly: true
+          readinessProbe:
+            exec:
+              command:
+                - python
+                - -c
+                - "import ssl,urllib.request; c=ssl.create_default_context(cafile='/tls/ca.crt'); urllib.request.urlopen('https://127.0.0.1:8443/healthz', context=c, timeout=2).read()"
+            initialDelaySeconds: 3
+            periodSeconds: 5
+            timeoutSeconds: 3
+            failureThreshold: 6
+          livenessProbe:
+            exec:
+              command:
+                - python
+                - -c
+                - "import ssl,urllib.request; c=ssl.create_default_context(cafile='/tls/ca.crt'); urllib.request.urlopen('https://127.0.0.1:8443/healthz', context=c, timeout=2).read()"
+            initialDelaySeconds: 15
+            periodSeconds: 10
+            timeoutSeconds: 3
+            failureThreshold: 6
+      volumes:
+        - name: tls
+          secret:
+            secretName: cube-ray-next-proxy-tls
+            optional: false
+        - name: auth
+          secret:
+            secretName: cube-ray-next-proxy-auth
+            optional: false
+---
+apiVersion: v1
+kind: Service
+metadata:
+  name: cube-ray-next-jobs-proxy
+  namespace: cube
+  labels:
+    app: cube-ray-next-jobs-proxy
+    app.kubernetes.io/part-of: cube
+spec:
+  # ClusterIP only; access is through a loopback-only port-forward on the host.
+  type: ClusterIP
+  selector:
+    app: cube-ray-next-jobs-proxy
+  ports:
+    - name: https
+      port: 8443
+      targetPort: 8443
+      protocol: TCP

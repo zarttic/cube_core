@@ -1,0 +1,310 @@
+apiVersion: ray.io/v1
+kind: RayCluster
+metadata:
+  name: cube-ray-next
+  namespace: cube
+  labels:
+    app.kubernetes.io/part-of: cube
+    app.kubernetes.io/component: ray-cluster
+    app.kubernetes.io/name: cube-ray-next
+    cube/ray-version: "2.55.1"
+spec:
+  rayVersion: "2.55.1"
+  enableInTreeAutoscaling: true
+  autoscalerOptions:
+    idleTimeoutSeconds: 30
+    upscalingMode: Default
+    image: __IMAGE__
+    imagePullPolicy: IfNotPresent
+  headGroupSpec:
+    rayStartParams:
+      dashboard-host: "0.0.0.0"
+      num-cpus: "0"
+      object-store-memory: "2147483648"
+    template:
+      metadata:
+        labels:
+          app.kubernetes.io/component: ray-head
+          app.kubernetes.io/part-of: cube
+          app.kubernetes.io/name: cube-ray-next
+      spec:
+        serviceAccountName: cube-ray-next-head
+        automountServiceAccountToken: true
+        containers:
+          - name: ray-head
+            image: __IMAGE__
+            imagePullPolicy: IfNotPresent
+            env:
+              - name: CUBE_SOURCE_CACHE_DIR
+                value: /tmp/cube_split_source_cache
+            # Protected group-Driver env is mounted only when explicitly prepared.
+            envFrom:
+              - secretRef:
+                  name: cube-ray-next-microbatch-env
+                  optional: true
+            ports:
+              - containerPort: 6379
+                name: gcs
+                protocol: TCP
+              - containerPort: 8265
+                name: dashboard
+                protocol: TCP
+              - containerPort: 10001
+                name: client
+                protocol: TCP
+            resources:
+              requests:
+                cpu: "2"
+                memory: "8Gi"
+                ephemeral-storage: "20Gi"
+              limits:
+                cpu: "2"
+                memory: "8Gi"
+                ephemeral-storage: "20Gi"
+            volumeMounts:
+              - name: cube-postprocess-token
+                mountPath: /var/run/secrets/cube-postprocess
+                readOnly: true
+              - name: cube-ray-next-jobs-ca
+                mountPath: /etc/cube-ray-next
+                readOnly: true
+              - name: cube-mb53-ca
+                mountPath: /etc/cube-mb53
+                readOnly: true
+            readinessProbe:
+              exec:
+                command:
+                  - python
+                  - -c
+                  - "import socket; socket.create_connection(('127.0.0.1', 6379), 2)"
+              initialDelaySeconds: 5
+              periodSeconds: 5
+              timeoutSeconds: 3
+              failureThreshold: 6
+            livenessProbe:
+              exec:
+                command:
+                  - python
+                  - -c
+                  - "import socket; socket.create_connection(('127.0.0.1', 6379), 2)"
+              initialDelaySeconds: 30
+              periodSeconds: 10
+              timeoutSeconds: 3
+              failureThreshold: 6
+        volumes:
+          - name: cube-postprocess-token
+            projected:
+              defaultMode: 0440
+              sources:
+                - serviceAccountToken:
+                    audience: cube-postprocess
+                    expirationSeconds: 3600
+                    path: token
+          - name: cube-ray-next-jobs-ca
+            configMap:
+              name: cube-ray-next-jobs-ca
+              optional: true
+              items:
+                - key: ca.crt
+                  path: ca.crt
+          - name: cube-mb53-ca
+            secret:
+              secretName: cube-ray-next-microbatch-ca
+              optional: true
+              items:
+                - key: ca.crt
+                  path: ca.crt
+  workerGroupSpecs:
+    # One elastic clean group, 1..4 pods, schedulable on both cluster nodes.
+    # Declares both common worker resources so logical/quality/ingest and
+    # entity jobs share this credential-free pool (one task still takes one pod).
+    - groupName: workers
+      replicas: 1
+      minReplicas: 1
+      maxReplicas: 4
+      rayStartParams:
+        num-cpus: "1"
+        resources: '"{\"cube_partition_worker\": 1, \"cube_partition_worker_large\": 1}"'
+      template:
+        metadata:
+          labels:
+            app.kubernetes.io/component: ray-worker
+            app.kubernetes.io/part-of: cube
+            app.kubernetes.io/name: cube-ray-next
+        spec:
+          serviceAccountName: cube-ray-next-worker
+          # Worker pods never get the head/autoscaler ServiceAccount token.
+          automountServiceAccountToken: false
+          topologySpreadConstraints:
+            - maxSkew: 1
+              topologyKey: kubernetes.io/hostname
+              whenUnsatisfiable: ScheduleAnyway
+              labelSelector:
+                matchLabels:
+                  app.kubernetes.io/component: ray-worker
+                  app.kubernetes.io/name: cube-ray-next
+          # No long-lived MinIO/DB credentials are mounted on clean workers.
+          # Postprocess source env is injected from an optional isolated
+          # ConfigMap only when its owner provides isolated read-only values.
+          containers:
+            - name: ray-worker
+              image: __IMAGE__
+              imagePullPolicy: IfNotPresent
+              env:
+                - name: CUBE_SOURCE_CACHE_DIR
+                  value: /data/cube_split_source_cache
+              envFrom:
+                - configMapRef:
+                    name: cube-postprocess-source-env
+                    optional: true
+              resources:
+                requests:
+                  cpu: "1"
+                  memory: "4Gi"
+                  ephemeral-storage: "5Gi"
+                limits:
+                  cpu: "2"
+                  memory: "6Gi"
+                  ephemeral-storage: "12Gi"
+              volumeMounts:
+                - name: source-cache
+                  mountPath: /data/cube_split_source_cache
+                - name: cube-postprocess-token
+                  mountPath: /var/run/secrets/cube-postprocess
+                  readOnly: true
+                - name: cube-postprocess-source-ca
+                  mountPath: /etc/cube-postprocess
+                  readOnly: true
+              readinessProbe:
+                exec:
+                  command:
+                    - python
+                    - -c
+                    - "import os,sys; sess=os.path.exists('/tmp/ray/session_latest') or os.path.exists('/tmp/ray/ray/session_latest'); raylet=any((lambda p: (open(p,'rb').read().split(b'\\0')[0].endswith(b'raylet')))(f'/proc/{pid}/cmdline') for pid in os.listdir('/proc') if pid.isdigit() and os.path.exists(f'/proc/{pid}/cmdline')); sys.exit(0 if sess and raylet else 1)"
+                initialDelaySeconds: 5
+                periodSeconds: 5
+                timeoutSeconds: 3
+                failureThreshold: 6
+              livenessProbe:
+                exec:
+                  command:
+                    - python
+                    - -c
+                    - "import os,sys; sess=os.path.exists('/tmp/ray/session_latest') or os.path.exists('/tmp/ray/ray/session_latest'); raylet=any((lambda p: (open(p,'rb').read().split(b'\\0')[0].endswith(b'raylet')))(f'/proc/{pid}/cmdline') for pid in os.listdir('/proc') if pid.isdigit() and os.path.exists(f'/proc/{pid}/cmdline')); sys.exit(0 if sess and raylet else 1)"
+                initialDelaySeconds: 30
+                periodSeconds: 10
+                timeoutSeconds: 3
+                failureThreshold: 6
+          volumes:
+            - name: source-cache
+              emptyDir:
+                sizeLimit: 12Gi
+            - name: cube-postprocess-token
+              projected:
+                defaultMode: 0440
+                sources:
+                  - serviceAccountToken:
+                      audience: cube-postprocess
+                      expirationSeconds: 3600
+                      path: token
+            - name: cube-postprocess-source-ca
+              secret:
+                secretName: cube-postprocess-source-ca
+                optional: true
+                items:
+                  - key: ca.crt
+                    path: minio-ca.crt
+    # Dedicated credential-bearing pool for isolated microbatch Drivers/tasks.
+    # It does not declare cube_partition_worker so clean quality/postprocess
+    # Workers can never land on it.
+    - groupName: microbatch-workers
+      replicas: 0
+      minReplicas: 0
+      maxReplicas: 4
+      rayStartParams:
+        num-cpus: "1"
+        resources: '"{\"cube_microbatch_worker\": 1}"'
+      template:
+        metadata:
+          labels:
+            app.kubernetes.io/component: ray-worker
+            app.kubernetes.io/part-of: cube
+            app.kubernetes.io/name: cube-ray-next-microbatch
+        spec:
+          serviceAccountName: cube-ray-next-worker
+          automountServiceAccountToken: false
+          topologySpreadConstraints:
+            - maxSkew: 1
+              topologyKey: kubernetes.io/hostname
+              whenUnsatisfiable: ScheduleAnyway
+              labelSelector:
+                matchLabels:
+                  app.kubernetes.io/component: ray-worker
+                  app.kubernetes.io/name: cube-ray-next-microbatch
+          containers:
+            - name: ray-worker
+              image: __IMAGE__
+              imagePullPolicy: IfNotPresent
+              env:
+                - name: CUBE_SOURCE_CACHE_DIR
+                  value: /data/cube_split_source_cache
+              envFrom:
+                - secretRef:
+                    name: cube-ray-next-microbatch-env
+                    optional: true
+              resources:
+                requests:
+                  cpu: "1"
+                  memory: "4Gi"
+                  ephemeral-storage: "5Gi"
+                limits:
+                  cpu: "2"
+                  memory: "6Gi"
+                  ephemeral-storage: "12Gi"
+              volumeMounts:
+                - name: source-cache
+                  mountPath: /data/cube_split_source_cache
+                - name: cube-ray-next-jobs-ca
+                  mountPath: /etc/cube-ray-next
+                  readOnly: true
+                - name: cube-mb53-ca
+                  mountPath: /etc/cube-mb53
+                  readOnly: true
+              readinessProbe:
+                exec:
+                  command:
+                    - python
+                    - -c
+                    - "import os,sys; sess=os.path.exists('/tmp/ray/session_latest') or os.path.exists('/tmp/ray/ray/session_latest'); raylet=any((lambda p: (open(p,'rb').read().split(b'\\0')[0].endswith(b'raylet')))(f'/proc/{pid}/cmdline') for pid in os.listdir('/proc') if pid.isdigit() and os.path.exists(f'/proc/{pid}/cmdline')); sys.exit(0 if sess and raylet else 1)"
+                initialDelaySeconds: 5
+                periodSeconds: 5
+                timeoutSeconds: 3
+                failureThreshold: 6
+              livenessProbe:
+                exec:
+                  command:
+                    - python
+                    - -c
+                    - "import os,sys; sess=os.path.exists('/tmp/ray/session_latest') or os.path.exists('/tmp/ray/ray/session_latest'); raylet=any((lambda p: (open(p,'rb').read().split(b'\\0')[0].endswith(b'raylet')))(f'/proc/{pid}/cmdline') for pid in os.listdir('/proc') if pid.isdigit() and os.path.exists(f'/proc/{pid}/cmdline')); sys.exit(0 if sess and raylet else 1)"
+                initialDelaySeconds: 30
+                periodSeconds: 10
+                timeoutSeconds: 3
+                failureThreshold: 6
+          volumes:
+            - name: source-cache
+              emptyDir:
+                sizeLimit: 12Gi
+            - name: cube-ray-next-jobs-ca
+              configMap:
+                name: cube-ray-next-jobs-ca
+                optional: true
+                items:
+                  - key: ca.crt
+                    path: ca.crt
+            - name: cube-mb53-ca
+              secret:
+                secretName: cube-ray-next-microbatch-ca
+                optional: true
+                items:
+                  - key: ca.crt
+                    path: ca.crt
