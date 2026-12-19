@@ -73,7 +73,8 @@ CUBE_TEST_DISPATCH_DATABASE_DSN='<local isolated PostgreSQL DSN>' \
   请求前后执行；不因重定向把能力发去别处，也不继承环境代理。控制平面只能供受信任运维访问，
   Ray 的 JobDetails 能显示作业环境中的短期对象能力，禁止记录请求体或这些 URL。
 - 设置 `CUBE_WEB_POSTPROCESS_MAILBOX_URL`、`_BUCKET`、`_PREFIX`、`_ACCESS_KEY`、
-  `_SECRET_KEY`（全名前缀均为 `CUBE_WEB_POSTPROCESS_MAILBOX`）。邮箱桶与源/产品桶不同，
+  `_SECRET_KEY`、可选 `_REGION`（默认 `us-east-1`；显式区域可避免邮箱账号额外的桶区域查询权限；
+  全名前缀均为 `CUBE_WEB_POSTPROCESS_MAILBOX`）。邮箱桶与源/产品桶不同，
   必须开启默认服务端加密，这样签名 PUT 写入的结果也在桶内加密。邮箱账号只授权该前缀的
   加密策略查询、输入写入与结果读回/签名，并设置短期限和清理生命周期。作业环境只包含输入 GET 与结果
   PUT 两个短期对象能力，而不包含邮箱账号、PostgreSQL 或生产存储凭据。
@@ -83,6 +84,7 @@ CUBE_TEST_DISPATCH_DATABASE_DSN='<local isolated PostgreSQL DSN>' \
   （挂载短期 Kubernetes ServiceAccount OIDC 投影令牌，audience 匹配隔离 MinIO STS）、
   `_ROLE_ARN` 与可选 `_REGION`（默认 `us-east-1`）。服务端角色也必须限这一个桶前缀，
   只授予 `s3:GetObject`，不得允许列表、写入、删除或 SQL 身份；不得记录 STS 请求的 URL/查询部分。
+  私有隔离 CA 必须通过运行时信任库或 `SSL_CERT_FILE` 提供给协调器和 Worker，不关闭证书校验。
   Worker 不接受静态源密钥环境变量。其它数据库规则和最终入库验收仍在 Web。
 - `CUBE_WEB_POSTPROCESS_SHARD_PARALLELISM=1|2|4` 设置单次质检的可并发分片数量。
   全局 Driver/Worker 预算及账号上限仍可能阻止达到该数量。超时之前等待预算；超时后明确

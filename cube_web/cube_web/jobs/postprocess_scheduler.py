@@ -139,9 +139,13 @@ def build_runtime(stopped: Event, *, source: bool = True) -> tuple[DirectPostpro
         for field in ("ENDPOINT", "ACCESS_KEY", "SECRET_KEY"):
             _required(f"CUBE_WEB_MINIO_{field}")
         ttl = _int("CUBE_WEB_POSTPROCESS_MAILBOX_TTL_SECONDS", 900, timeout_seconds + 30, 7200)
+        region = os.environ.get("CUBE_WEB_POSTPROCESS_MAILBOX_REGION", "us-east-1").strip() or "us-east-1"
+        if not re.fullmatch(r"[a-z0-9-]{1,64}", region):
+            raise PostprocessConfigurationError("CUBE_WEB_POSTPROCESS_MAILBOX_REGION must be a valid region name")
         client = Minio(
             mailbox, _required("CUBE_WEB_POSTPROCESS_MAILBOX_ACCESS_KEY"), _required("CUBE_WEB_POSTPROCESS_MAILBOX_SECRET_KEY"),
-            secure=True, http_client=PoolManager(timeout=Timeout(connect=5, read=15), retries=False, cert_reqs="CERT_REQUIRED"),
+            secure=True, region=region,
+            http_client=PoolManager(timeout=Timeout(connect=5, read=15), retries=False, cert_reqs="CERT_REQUIRED"),
         )
         _require_encryption(client, bucket)
         transport = MinioRayPostprocessTransport(client, mailbox, bucket, prefix, lease_target, ttl, job_client)

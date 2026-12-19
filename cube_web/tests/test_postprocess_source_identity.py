@@ -53,12 +53,17 @@ def test_only_projected_workload_identity_grants_the_source_prefix(monkeypatch, 
         SourceIdentity.from_worker_env()
 
 
-def test_runtime_rejects_inherited_db_or_source_access_key(monkeypatch):
+@pytest.mark.parametrize("name", [
+    "CUBE_WEB_MINIO_ACCESS_KEY", "CUBE_WEB_MINIO_SECRET_KEY", "CUBE_MINIO_ACCESS_KEY",
+    "CUBE_MINIO_SECRET_KEY", "accessKey", "secretKey", "MINIO_ACCESS_KEY", "AWS_SECRET_ACCESS_KEY",
+    "CUBE_POSTPROCESS_SOURCE_MINIO_ACCESS_KEY", "CUBE_POSTPROCESS_SOURCE_MINIO_SECRET_KEY",
+])
+def test_runtime_rejects_inherited_db_or_source_access_key(monkeypatch, name):
     monkeypatch.setenv("CUBE_WEB_POSTGRES_DSN", "not-an-actual-secret")
     with pytest.raises(MailboxError, match="SQL settings"):
         assert_no_inherited_write_credentials()
     monkeypatch.delenv("CUBE_WEB_POSTGRES_DSN")
-    monkeypatch.setenv("CUBE_POSTPROCESS_SOURCE_MINIO_ACCESS_KEY", "not-an-actual-secret")
+    monkeypatch.setenv(name, "not-an-actual-secret")
     with pytest.raises(MailboxError, match="long-lived"):
         assert_no_inherited_write_credentials()
 
@@ -97,7 +102,7 @@ def test_private_ray_requests_disable_ambient_credentials_redirects_and_pin_inca
                 })
             return SimpleNamespace(status_code=307, json=lambda: {"location": "https://wrong.example.test/"})
 
-        session = "session_a12345"
+        session = "session_2026-12-19_03-01-02_295223_1"
 
     http = HTTPS()
     client, target = pinned_postprocess_client(
@@ -115,3 +120,15 @@ def test_private_ray_requests_disable_ambient_credentials_redirects_and_pin_inca
     with pytest.raises(RuntimeError, match="session changed"):
         client.submit_job(submission_id="myjob", runtime_env={})
     assert [method for method, *_ in calls] == ["GET"]
+
+
+@pytest.mark.parametrize("session", [
+    "session_bad.name", "session_bad/name", "session_bad name", "session_bad:name",
+    "other_2026-12-19_03-01-02_295223_1", "session_..",
+])
+def test_private_ray_transport_rejects_invalid_session_ids(session):
+    from cube_web.services.postprocess_ray_transport import pinned_postprocess_client
+
+    with pytest.raises(ValueError, match="session name|canonical|pinned"):
+        pinned_postprocess_client("https://ray.example.test", expected_session=session,
+                                  incarnation_id="a" * 64, bearer_token="a" * 24)
