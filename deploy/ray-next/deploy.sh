@@ -15,6 +15,8 @@ set -euo pipefail
 #   ROTATE_IDENTITY=1 regenerate bearer token + incarnation id (new head instance)
 #   MICROBATCH_DRIVER_ENV_FILE protected env file for head + microbatch-workers
 #   MICROBATCH_CA_FILE CA cert mounted at /etc/cube-mb53/ca.crt
+#   CLEAN_TEST_PROFILE=1 remove microbatch profile/CA mounts + test secrets
+#                     (renders the base clean workers-only RayCluster)
 : "${IMAGE:?set IMAGE to the cube-ray-next runtime image reference}"
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 export KUBECONFIG="${KUBECONFIG:-$HOME/.kube/cube-kubeconfig}"
@@ -37,6 +39,15 @@ mkdir -p "$STATE_DIR"
 chmod 700 "$STATE_DIR"
 
 kubectl apply -f "$SCRIPT_DIR/rbac.yaml"
+
+if [ "${CLEAN_TEST_PROFILE:-0}" = "1" ]; then
+  # Remove test-only credentials/config from the permanent cluster while
+  # rolling head back to the clean template.
+  kubectl -n "$NAMESPACE" delete secret cube-ray-next-microbatch-env cube-ray-next-microbatch-ca --ignore-not-found
+  kubectl -n "$NAMESPACE" delete configmap cube-ray-next-jobs-ca --ignore-not-found
+  kubectl -n "$NAMESPACE" delete configmap cube-postprocess-source-env --ignore-not-found
+  kubectl -n "$NAMESPACE" delete secret cube-postprocess-source-ca --ignore-not-found
+fi
 
 # Generate/reuse the private CA; reissue the server cert when its SANs change.
 if [ ! -s "$STATE_DIR/ca.crt" ] || [ ! -s "$STATE_DIR/ca.key" ]; then
@@ -95,7 +106,7 @@ kubectl -n "$NAMESPACE" create secret generic cube-ray-next-proxy-auth \
   --from-file=bearer-token="$STATE_DIR/bearer-token" \
   --dry-run=client -o yaml | kubectl apply -f -
 
-if [ -n "${MICROBATCH_DRIVER_ENV_FILE:-}" ]; then
+if [ "${CLEAN_TEST_PROFILE:-0}" != "1" ] && [ -n "${MICROBATCH_DRIVER_ENV_FILE:-}" ]; then
   kubectl -n "$NAMESPACE" create secret generic cube-ray-next-microbatch-ca \
     --from-file=ca.crt="$MICROBATCH_CA_FILE" \
     --dry-run=client -o yaml | kubectl apply -f -
@@ -126,7 +137,12 @@ fi
 TMP_RAYCLUSTER="$(mktemp)"
 TMP_PROXY="$(mktemp)"
 trap 'rm -f "$TMP_RAYCLUSTER" "$TMP_PROXY"' EXIT
-sed -e "s|__IMAGE__|$IMAGE|g" "$SCRIPT_DIR/raycluster.yaml" > "$TMP_RAYCLUSTER"
+if [ "${CLEAN_TEST_PROFILE:-0}" = "1" ]; then
+  sed -e '/# BEGIN MICROBATCH PROFILE/,/# END MICROBATCH PROFILE/d' \
+    -e "s|__IMAGE__|$IMAGE|g" "$SCRIPT_DIR/raycluster.yaml" > "$TMP_RAYCLUSTER"
+else
+  sed -e "s|__IMAGE__|$IMAGE|g" "$SCRIPT_DIR/raycluster.yaml" > "$TMP_RAYCLUSTER"
+fi
 if grep -q '__IMAGE__' "$TMP_RAYCLUSTER"; then
   echo "unrendered __IMAGE__ in RayCluster template" >&2
   exit 1
@@ -151,8 +167,8 @@ for _ in $(seq 1 150); do
   for NAME in $(kubectl -n "$NAMESPACE" get pods \
     -l "ray.io/cluster=$CLUSTER,ray.io/node-type=head" \
     -o jsonpath='{range .items[*]}{.metadata.name} {end}' 2>/dev/null || true); do
-    UID="$(kubectl -n "$NAMESPACE" get pod "$NAME" -o jsonpath='{.metadata.uid}' 2>/dev/null || true)"
-    if [ "$SPEC_CHANGED" = "1" ] && [ -n "$OLD_HEAD_UID" ] && [ "$UID" = "$OLD_HEAD_UID" ]; then
+    POD_UID="$(kubectl -n "$NAMESPACE" get pod "$NAME" -o jsonpath='{.metadata.uid}' 2>/dev/null || true)"
+    if [ "$SPEC_CHANGED" = "1" ] && [ -n "$OLD_HEAD_UID" ] && [ "$POD_UID" = "$OLD_HEAD_UID" ]; then
       continue
     fi
     PHASE="$(kubectl -n "$NAMESPACE" get pod "$NAME" -o jsonpath='{.status.phase}' 2>/dev/null || true)"
@@ -383,7 +399,7 @@ if [[ "$STATUS" != *"cube_partition_worker"* || "$STATUS" != *"cube_partition_wo
   exit 1
 fi
 
-if [ -n "${MICROBATCH_DRIVER_ENV_FILE:-}" ]; then
+if [ "${CLEAN_TEST_PROFILE:-0}" != "1" ] && [ -n "${MICROBATCH_DRIVER_ENV_FILE:-}" ]; then
   kubectl -n "$NAMESPACE" exec "$HEAD_POD" -c ray-head -- python - <<'PY'
 import json, os, ssl, urllib.request
 required = ["CUBE_WEB_POSTGRES_DSN", "CUBE_WEB_MINIO_ENDPOINT", "CUBE_WEB_MINIO_ACCESS_KEY",

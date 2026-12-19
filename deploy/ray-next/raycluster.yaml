@@ -37,11 +37,13 @@ spec:
             env:
               - name: CUBE_SOURCE_CACHE_DIR
                 value: /tmp/cube_split_source_cache
+            # BEGIN MICROBATCH PROFILE
             # Protected group-Driver env is mounted only when explicitly prepared.
             envFrom:
               - secretRef:
                   name: cube-ray-next-microbatch-env
                   optional: true
+            # END MICROBATCH PROFILE
             ports:
               - containerPort: 6379
                 name: gcs
@@ -65,12 +67,14 @@ spec:
               - name: cube-postprocess-token
                 mountPath: /var/run/secrets/cube-postprocess
                 readOnly: true
+              # BEGIN MICROBATCH PROFILE
               - name: cube-ray-next-jobs-ca
                 mountPath: /etc/cube-ray-next
                 readOnly: true
               - name: cube-mb53-ca
                 mountPath: /etc/cube-mb53
                 readOnly: true
+              # END MICROBATCH PROFILE
             readinessProbe:
               exec:
                 command:
@@ -100,6 +104,7 @@ spec:
                     audience: cube-postprocess
                     expirationSeconds: 3600
                     path: token
+          # BEGIN MICROBATCH PROFILE
           - name: cube-ray-next-jobs-ca
             configMap:
               name: cube-ray-next-jobs-ca
@@ -114,6 +119,7 @@ spec:
               items:
                 - key: ca.crt
                   path: ca.crt
+          # END MICROBATCH PROFILE
   workerGroupSpecs:
     # One elastic clean group, 1..4 pods, schedulable on both cluster nodes.
     # Declares both common worker resources so logical/quality/ingest and
@@ -214,6 +220,7 @@ spec:
                 items:
                   - key: ca.crt
                     path: minio-ca.crt
+    # BEGIN MICROBATCH PROFILE
     # Dedicated credential-bearing pool for isolated microbatch Drivers/tasks.
     # It does not declare cube_partition_worker so clean quality/postprocess
     # Workers can never land on it.
@@ -308,3 +315,4 @@ spec:
                 items:
                   - key: ca.crt
                     path: ca.crt
+    # END MICROBATCH PROFILE
