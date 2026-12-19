@@ -10,8 +10,9 @@ import os
 import re
 from dataclasses import dataclass
 from datetime import UTC, datetime
+from functools import lru_cache
 from hashlib import sha256
-from math import ceil
+from math import ceil, isfinite
 from typing import TYPE_CHECKING, Any
 
 from cube_web.services.access_control import is_admin_role
@@ -25,6 +26,80 @@ _OBJECT_COMPONENT = re.compile(r"[A-Za-z0-9_~.-]+")
 _MAX_MEMBERS = 8
 _MAX_CELLS = 20000
 _MAX_ASSETS_COST = 160000
+
+
+@lru_cache(maxsize=256)
+def _source_crs_mode(crs_text: str) -> str | None:
+    """Classify a declared source CRS without rewriting its stored text."""
+    if crs_text.upper() in {"CRS:84", "OGC:CRS84", "URN:OGC:DEF:CRS:OGC:1.3:CRS84"}:
+        return "geographic"
+    try:
+        from pyproj import CRS
+
+        crs = CRS.from_user_input(crs_text)
+    except Exception:
+        return None
+    if crs.is_geographic:
+        return "geographic"
+    if crs.is_projected:
+        return "projected"
+    return None
+
+
+@lru_cache(maxsize=256)
+def _wgs84_transformer(crs_text: str):
+    from pyproj import Transformer
+
+    return Transformer.from_crs(crs_text, "EPSG:4326", always_xy=True)
+
+
+def _normalized_wgs84_coverage(
+    crs: Any, bbox: Any,
+) -> tuple[float, float, float, float] | None:
+    """Normalize planning coverage to WGS84 while preserving the source CRS.
+
+    Asset catalogs store coverage bounds in WGS84 and keep the native pixel CRS
+    separately (for example UTM ``EPSG:32649`` for GF-1 ARD). Accept that
+    normalized coverage as-is. If projected bounds outside the WGS84 domain are
+    supplied, densify and transform them for planning; never rewrite the
+    caller's source metadata.
+    """
+    if not isinstance(crs, str) or not crs or crs != crs.strip() or len(crs) > 256:
+        return None
+    if not isinstance(bbox, (list, tuple)) or len(bbox) != 4:
+        return None
+    try:
+        min_x, min_y, max_x, max_y = (float(value) for value in bbox)
+    except (TypeError, ValueError):
+        return None
+    if (
+        not all(isfinite(value) for value in (min_x, min_y, max_x, max_y))
+        or not (min_x < max_x and min_y < max_y)
+    ):
+        return None
+    mode = _source_crs_mode(crs)
+    if mode is None:
+        return None
+    if -180 <= min_x < max_x <= 180 and -90 <= min_y < max_y <= 90:
+        return min_x, min_y, max_x, max_y
+    if mode != "projected":
+        return None
+    try:
+        west, south, east, north = _wgs84_transformer(crs).transform_bounds(
+            min_x, min_y, max_x, max_y, densify_pts=21,
+        )
+    except Exception:
+        return None
+    try:
+        west, south, east, north = float(west), float(south), float(east), float(north)
+    except (TypeError, ValueError):
+        return None
+    if (
+        not all(isfinite(value) for value in (west, south, east, north))
+        or not (-180 <= west < east <= 180 and -90 <= south < north <= 90)
+    ):
+        return None
+    return west, south, east, north
 
 
 def _digest(value: object) -> str:
@@ -177,11 +252,10 @@ def _eligible_payload(
     ):
         return None
     band_ids = tuple(sorted(item for item in raw_band_ids if item is not None))
-    if asset.crs != "EPSG:4326" or asset.bbox is None:
+    coverage = _normalized_wgs84_coverage(asset.crs, asset.bbox)
+    if coverage is None:
         return None
-    min_x, min_y, max_x, max_y = asset.bbox
-    if not (-180 <= min_x < max_x <= 180 and -90 <= min_y < max_y <= 90):
-        return None
+    min_x, min_y, max_x, max_y = coverage
     # The level's regular lon/lat grid bounds cell count for this bbox. Allow
     # two cells on each axis for edge intersections; do not trust request cost.
     total_bits = settings.requested_grid_level * 5

@@ -16,7 +16,11 @@ from test_partition_dispatch_store import attempts as attempts
 from cube_web.routes.auth import require_auth_for_api
 from cube_web.services.partition_dispatcher import PartitionDispatcher
 from cube_web.services.partition_job_store import PostgresPartitionJobStore
-from cube_web.services.partition_microbatch import MicrobatchProfile, propose_microbatch
+from cube_web.services.partition_microbatch import (
+    MicrobatchProfile,
+    _normalized_wgs84_coverage,
+    propose_microbatch,
+)
 
 ISSUER = "https://isolated-auth.invalid"
 AUDIENCE = "isolated-cubecore"
@@ -221,6 +225,51 @@ def test_changed_execution_epoch_cannot_consume_prior_attestation(attempts, monk
     assert propose_microbatch(attempts, (a, b), profile=PROFILE, max_cost=100)
     updated = MicrobatchProfile("fixture", "fixture-v2", ISSUER, AUDIENCE, TENANT)
     assert propose_microbatch(attempts, (a, b), profile=updated, max_cost=100) is None
+
+
+GF1_UTM_CRS = "EPSG:32649"
+GF1_UTM_BOUNDS = (600000.0, 3690232.0, 709808.0, 3800040.0)
+GF1_WGS84_BOUNDS = (112.0746793656048, 33.330827616846975, 113.28030961702235, 34.33683708661102)
+GF1_FIRST_BBOX = (110.99977768505015, 35.148822716730535, 112.22025106763134, 36.14489841312975)
+GF1_SECOND_BBOX = (113.194729348988, 35.107143691307954, 114.44050744601586, 36.12428425495987)
+
+
+def test_projected_utm_coverage_is_normalized_without_rewriting_source():
+    assert _normalized_wgs84_coverage(GF1_UTM_CRS, GF1_UTM_BOUNDS) == pytest.approx(
+        GF1_WGS84_BOUNDS, abs=1e-9,
+    )
+    assert _normalized_wgs84_coverage(GF1_UTM_CRS, GF1_WGS84_BOUNDS) == GF1_WGS84_BOUNDS
+    assert _normalized_wgs84_coverage("CRS:84", GF1_WGS84_BOUNDS) == GF1_WGS84_BOUNDS
+    assert _normalized_wgs84_coverage(GF1_UTM_CRS, (600000.0, 3690232.0, 600000.0, 3800040.0)) is None
+    assert _normalized_wgs84_coverage(GF1_UTM_CRS, (5000000.0, 3690232.0, 5000000.0, 3800040.0)) is None
+    assert _normalized_wgs84_coverage("not-a-crs", GF1_WGS84_BOUNDS) is None
+    assert _normalized_wgs84_coverage("EPSG:4326", (100.0, 20.0, 101.0, 21.0)) == (100.0, 20.0, 101.0, 21.0)
+
+
+def test_projected_utm_sources_preserve_native_crs_and_group_with_normalized_coverage(attempts, monkeypatch):
+    fixture = Harness(attempts, monkeypatch)
+    with _auth_web(fixture, monkeypatch) as web:
+        first = _target(attempts, "first")
+        second = _target(attempts, "second")
+        with attempts._connect() as conn:
+            for name, bbox in (("first", GF1_FIRST_BBOX), ("second", GF1_SECOND_BBOX)):
+                conn.execute(
+                    "UPDATE scene_assets SET crs = %s, bbox = %s::jsonb WHERE asset_id = %s",
+                    (GF1_UTM_CRS, json.dumps(list(bbox)), f"asset-{name}"),
+                )
+        a = _submit(web, first)
+        b = _submit(web, second)
+    assert len(_eligible(attempts)) == 2
+    with attempts._connect() as conn:
+        stored = conn.execute(
+            "SELECT payload->'datasets'->0->'assets'->0->>'crs', "
+            "payload->'datasets'->0->'assets'->0->'bbox' "
+            "FROM partition_job_attempts WHERE task_id = %s",
+            (a,),
+        ).fetchone()
+    assert stored == (GF1_UTM_CRS, list(GF1_FIRST_BBOX))
+    plan = propose_microbatch(attempts, (a, b), profile=PROFILE, max_cost=96)
+    assert plan is not None and plan.task_ids == (a, b) and plan.total_cost == 96
 
 
 @pytest.mark.parametrize("uri", ["s3://fixture/first.tif", "s3://fixture/%66irst.tif", "s3://fixture//first.tif"])
