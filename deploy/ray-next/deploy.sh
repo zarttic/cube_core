@@ -97,9 +97,11 @@ fi
 
 # Prepare CA/config/secrets BEFORE applying the RayCluster template so the new
 # head pod starts with the injected protected environment on its first boot.
-kubectl -n "$NAMESPACE" create configmap cube-ray-next-jobs-ca \
-  --from-file=ca.crt="$STATE_DIR/ca.crt" \
-  --dry-run=client -o yaml | kubectl apply -f -
+if [ "${CLEAN_TEST_PROFILE:-0}" != "1" ]; then
+  kubectl -n "$NAMESPACE" create configmap cube-ray-next-jobs-ca \
+    --from-file=ca.crt="$STATE_DIR/ca.crt" \
+    --dry-run=client -o yaml | kubectl apply -f -
+fi
 kubectl -n "$NAMESPACE" create secret generic cube-ray-next-proxy-tls \
   --from-file=tls.crt="$STATE_DIR/server.crt" \
   --from-file=tls.key="$STATE_DIR/server.key" \
@@ -225,8 +227,8 @@ if [[ -z "$SESSION" || "$RAY_VERSION" != 2.55.* ]]; then
 fi
 
 if [ "${CLEAN_TEST_PROFILE:-0}" = "1" ]; then
-  GROUPS="$(kubectl -n "$NAMESPACE" get raycluster "$CLUSTER" -o jsonpath='{range .spec.workerGroupSpecs[*]}{.groupName} {end}')"
-  if [[ "$GROUPS" == *"microbatch-workers"* ]]; then
+  WORKER_GROUPS="$(kubectl -n "$NAMESPACE" get raycluster "$CLUSTER" -o jsonpath='{range .spec.workerGroupSpecs[*]}{.groupName} {end}')"
+  if [[ "$WORKER_GROUPS" == *"microbatch-workers"* ]]; then
     echo "clean profile still contains microbatch-workers group" >&2
     exit 1
   fi
