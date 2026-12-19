@@ -929,13 +929,23 @@ def test_partition_worker_timing_uses_first_start_and_last_finish() -> None:
     assert timing["attributes"]["worker_scopes"] == ["raster_worker"]
 
 
-def _method_worker(scope: str, started_at: str, finished_at: str, method: str, hostname: str) -> dict:
+def _method_worker(
+    scope: str,
+    started_at: str,
+    finished_at: str,
+    method: str,
+    hostname: str,
+    intervals: list[list[str]] | None = None,
+) -> dict:
+    attributes = {"partition_method": method, "worker_hostname": hostname}
+    if intervals is not None:
+        attributes["entity_compute_intervals"] = intervals
     return {
         "scope": scope,
         "started_at": started_at,
         "finished_at": finished_at,
         "elapsed_sec": 1.0,
-        "attributes": {"partition_method": method, "worker_hostname": hostname},
+        "attributes": attributes,
     }
 
 
@@ -1009,6 +1019,7 @@ def test_partition_method_timings_split_mixed_routes_without_gap() -> None:
                                 "2026-08-25T11:00:02Z",
                                 "entity",
                                 "entity-host-a",
+                                [["2026-08-25T11:00:00.200000Z", "2026-08-25T11:00:01.200000Z"]],
                             ),
                             _method_worker(
                                 "raster_worker",
@@ -1016,6 +1027,7 @@ def test_partition_method_timings_split_mixed_routes_without_gap() -> None:
                                 "2026-08-25T11:00:03.800000Z",
                                 "entity",
                                 "entity-host-b",
+                                [["2026-08-25T11:00:03.000000Z", "2026-08-25T11:00:03.500000Z"]],
                             ),
                         ],
                     },
@@ -1071,9 +1083,9 @@ def test_partition_method_timings_split_mixed_routes_without_gap() -> None:
     assert entity["partition_method"] == "entity"
     assert entity["batch_scope"] == "mixed_method_batch"
     assert entity["elapsed_sec"] is None
-    assert entity["basis"] == "raster_worker_window"
-    assert entity["start_condition"] == "first_raster_worker_started"
-    assert entity["end_condition"] == "last_raster_worker_finished"
+    assert entity["basis"] == "entity_compute_union"
+    assert entity["start_condition"] == "first_entity_compute_started"
+    assert entity["end_condition"] == "last_entity_compute_finished"
     assert entity["driver_elapsed_sec"] == 7.25
     assert entity["driver_scopes"] == ["raster_batch_driver"]
     assert entity["worker_elapsed_sec"] == 3.6
@@ -1197,6 +1209,7 @@ def test_partition_method_timings_fall_back_to_individual_drivers_without_gaps()
     entity = timing["entity"]
     assert entity is not None
     assert entity["elapsed_sec"] is None
+    assert entity["basis"] == "entity_compute_union"
     assert entity["driver_elapsed_sec"] == 3.5
     assert entity["driver_scopes"] == ["raster_driver"]
     assert entity["driver_count"] == 2
@@ -1254,7 +1267,7 @@ def test_partition_method_timings_handles_missing_duration_and_empty_data() -> N
     assert timing["logical"] is None
 
 
-def test_partition_method_timings_entity_uses_worker_window_for_overlapping_multiband_utc() -> None:
+def test_partition_method_timings_entity_uses_entity_compute_union_for_overlapping_multiband_utc() -> None:
     attempt = {
         "status": "succeeded",
         "runner_result": {
@@ -1281,17 +1294,30 @@ def test_partition_method_timings_entity_uses_worker_window_for_overlapping_mult
                 "workers": [
                     {
                         "scope": "raster_worker",
-                        "started_at": "2026-08-25T18:00:00+08:00",
-                        "finished_at": "2026-08-25T18:00:04+08:00",
+                        "started_at": "2026-08-25T10:00:00Z",
+                        "finished_at": "2026-08-25T10:00:04Z",
                         "elapsed_sec": 4.0,
-                        "attributes": {"partition_method": "entity", "worker_hostname": "host-a"},
+                        "attributes": {
+                            "partition_method": "entity",
+                            "worker_hostname": "host-a",
+                            "entity_compute_intervals": [
+                                ["2026-08-25T10:00:00.500000Z", "2026-08-25T10:00:01.500000Z"],
+                                ["2026-08-25T10:00:02.000000Z", "2026-08-25T10:00:02.500000Z"],
+                            ],
+                        },
                     },
                     {
                         "scope": "raster_worker",
                         "started_at": "2026-08-25T10:00:02Z",
                         "finished_at": "2026-08-25T10:00:05Z",
                         "elapsed_sec": 3.0,
-                        "attributes": {"partition_method": "entity", "worker_hostname": "host-b"},
+                        "attributes": {
+                            "partition_method": "entity",
+                            "worker_hostname": "host-b",
+                            "entity_compute_intervals": [
+                                ["2026-08-25T10:00:02.250000Z", "2026-08-25T10:00:03.500000Z"],
+                            ],
+                        },
                     },
                 ],
             },
@@ -1304,13 +1330,13 @@ def test_partition_method_timings_entity_uses_worker_window_for_overlapping_mult
     assert entity is not None
     assert entity["batch_scope"] == "single_scene"
     assert entity["scene_count"] == 1
-    assert entity["elapsed_sec"] == 5.0
-    assert entity["basis"] == "raster_worker_window"
-    assert entity["start_condition"] == "first_raster_worker_started"
-    assert entity["end_condition"] == "last_raster_worker_finished"
+    assert entity["elapsed_sec"] == 2.5
+    assert entity["basis"] == "entity_compute_union"
+    assert entity["start_condition"] == "first_entity_compute_started"
+    assert entity["end_condition"] == "last_entity_compute_finished"
     assert entity["driver_elapsed_sec"] == 8.0
-    assert entity["started_at"] == entity["worker_started_at"]
-    assert entity["finished_at"] == entity["worker_finished_at"]
+    assert entity["started_at"] == "2026-08-25T10:00:00.500000Z"
+    assert entity["finished_at"] == "2026-08-25T10:00:03.500000Z"
     assert entity["worker_started_at"] == "2026-08-25T10:00:00Z"
     assert entity["worker_finished_at"] == "2026-08-25T10:00:05Z"
     assert entity["worker_elapsed_sec"] == 5.0
@@ -1346,6 +1372,7 @@ def test_partition_method_timings_entity_worker_window_keeps_gap_and_ignores_inv
                         "2026-08-25T10:00:02Z",
                         "entity",
                         "host-a",
+                        [["2026-08-25T10:00:00.100000Z", "2026-08-25T10:00:01.000000Z"]],
                     ),
                     _method_worker(
                         "raster_worker",
@@ -1353,6 +1380,7 @@ def test_partition_method_timings_entity_worker_window_keeps_gap_and_ignores_inv
                         "2026-08-25T10:00:07Z",
                         "entity",
                         "host-b",
+                        [["2026-08-25T10:00:05.100000Z", "2026-08-25T10:00:06.000000Z"]],
                     ),
                     {
                         "scope": "raster_worker",
@@ -1377,6 +1405,7 @@ def test_partition_method_timings_entity_worker_window_keeps_gap_and_ignores_inv
     assert entity is not None
     assert entity["batch_scope"] == "single_scene"
     assert entity["elapsed_sec"] is None
+    assert entity["basis"] == "entity_compute_union"
     assert entity["driver_elapsed_sec"] == 9.0
     assert entity["worker_started_at"] == "2026-08-25T10:00:00Z"
     assert entity["worker_finished_at"] == "2026-08-25T10:00:07Z"
@@ -1409,6 +1438,7 @@ def test_partition_method_timings_multi_scene_marks_batch_scope_and_hides_single
                         "2026-08-25T10:00:05Z",
                         "entity",
                         "host-a",
+                        [["2026-08-25T10:00:01.100000Z", "2026-08-25T10:00:02.000000Z"]],
                     ),
                     _method_worker(
                         "raster_worker",
@@ -1416,6 +1446,7 @@ def test_partition_method_timings_multi_scene_marks_batch_scope_and_hides_single
                         "2026-08-25T10:00:08Z",
                         "entity",
                         "host-b",
+                        [["2026-08-25T10:00:04.100000Z", "2026-08-25T10:00:05.000000Z"]],
                     ),
                 ],
             },
@@ -1468,9 +1499,9 @@ def test_partition_method_timings_entity_without_workers_does_not_report_single_
     assert entity["batch_scope"] == "single_scene"
     assert entity["scene_count"] == 1
     assert entity["elapsed_sec"] is None
-    assert entity["basis"] == "raster_worker_window"
-    assert entity["start_condition"] == "first_raster_worker_started"
-    assert entity["end_condition"] == "last_raster_worker_finished"
+    assert entity["basis"] == "entity_compute_union"
+    assert entity["start_condition"] == "first_entity_compute_started"
+    assert entity["end_condition"] == "last_entity_compute_finished"
     assert entity["driver_elapsed_sec"] is None
     assert entity["worker_elapsed_sec"] is None
     assert entity["worker_count"] == 0

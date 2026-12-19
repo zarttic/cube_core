@@ -31,19 +31,41 @@ def load(count):
     }
 
 
+def entity_workers():
+    return [
+        {"scope": "raster_worker",
+         "started_at": "2026-08-25T10:00:02Z", "finished_at": "2026-08-25T10:00:06Z",
+         "attributes": {"partition_method": "entity", "entity_compute_intervals": [
+             ["2026-08-25T10:00:02.200000Z", "2026-08-25T10:00:03.200000Z"],
+             ["2026-08-25T10:00:04.000000Z", "2026-08-25T10:00:05.500000Z"],
+         ]}},
+        {"scope": "raster_worker",
+         "started_at": "2026-08-25T10:00:03Z", "finished_at": "2026-08-25T10:00:09Z",
+         "attributes": {"partition_method": "entity", "entity_compute_intervals": [
+             ["2026-08-25T10:00:05.000000Z", "2026-08-25T10:00:07.000000Z"],
+         ]}},
+    ]
+
+
+def independent_row(grid):
+    row = {
+        "grid": grid, "bands": 4, "source_fingerprint": "gf1-same-scene",
+        "output_fingerprint": f"out-{grid}", "partition_status": "succeeded", "submitted_at": 1,
+        "first_worker_started_at": 2, "last_worker_finished_at": 9, "output_visible_at": 10,
+        "quality": {"submitted_at": 15, "persisted_at": 16, "status": "pass",
+                    "unique_grid_ids": ["l4:a", "l4:b", "l4:a"]},
+        "ingested": True, "published": True,
+    }
+    if grid == "isea4h":
+        row.update(entity_worker_count=2, entity_workers=entity_workers())
+    return row
+
+
 def sample():
     return {
         "schema_version": 1,
         "load_runs": [load(count) for count in (10, 50, 100)],
-        "independent_runs": [
-            {"grid": grid, "bands": 4, "source_fingerprint": "gf1-same-scene", "output_fingerprint": f"out-{grid}",
-             "partition_status": "succeeded", "submitted_at": 1,
-             "first_worker_started_at": 2, "last_worker_finished_at": 9, "output_visible_at": 10,
-             "quality": {"submitted_at": 15, "persisted_at": 16, "status": "pass",
-                         "unique_grid_ids": ["l4:a", "l4:b", "l4:a"]},
-             "ingested": True, "published": True}
-            for grid in ("geohash", "mgrs", "isea4h")
-        ],
+        "independent_runs": [independent_row(grid) for grid in ("geohash", "mgrs", "isea4h")],
     }
 
 
@@ -60,6 +82,98 @@ def test_metrics_keep_worker_and_end_to_end_separate_and_dedupe_quality_grids():
     assert scene["quality_grids_per_second"] == 2
     assert scene["worker_window_seconds"] == 7
     assert scene["end_to_end_seconds"] == 9
+
+
+def test_entity_compute_union_drives_the_window_gate_and_worker_window_stays_diagnostic():
+    result = assess_evidence(sample())
+    assert result["observed_independent_gates_pass"]
+    logical = result["independent_runs"][0]
+    entity = result["independent_runs"][2]
+    assert logical["partition_method"] == "logical"
+    assert logical["entity_compute_seconds"] is None
+    assert logical["partition_window_at_most_10_seconds"] == logical["worker_window_at_most_10_seconds"]
+    assert entity["partition_method"] == "entity"
+    assert entity["entity_compute_seconds"] == 4.0
+    assert entity["entity_compute_at_most_10_seconds"]
+    assert entity["worker_window_seconds"] == 7
+    assert entity["partition_window_at_most_10_seconds"]
+
+
+@pytest.mark.parametrize("modify", [
+    lambda row: row.pop("entity_workers"),
+    lambda row: row.pop("entity_worker_count"),
+    lambda row: row.update(entity_worker_count=0),
+    lambda row: row.update(entity_worker_count=3),
+    lambda row: row.update(entity_worker_count=True),
+    lambda row: row["entity_workers"][0].update(scope="raster_driver"),
+    lambda row: row["entity_workers"][0]["attributes"].pop("entity_compute_intervals"),
+    lambda row: row["entity_workers"][0]["attributes"]["entity_compute_intervals"][0].__setitem__(0, "not-a-time"),
+    lambda row: row["entity_workers"][0]["attributes"]["entity_compute_intervals"][0].__setitem__(
+        1, "2026-08-25T10:00:07.000000Z"),
+    lambda row: row["entity_workers"][0]["attributes"].update(
+        entity_compute_intervals=[["2026-08-25T10:00:02.200000Z", "2026-08-25T10:00:02.200000Z"]]),
+    lambda row: row.update(first_worker_started_at=2, last_worker_finished_at=5),
+])
+def test_entity_evidence_requires_complete_worker_records_inside_outer_bounds(modify):
+    evidence = sample()
+    modify(evidence["independent_runs"][2])
+    with pytest.raises(EvidenceError):
+        assess_evidence(evidence)
+
+
+def test_entity_worker_span_must_cover_the_whole_outer_window_not_a_smaller_subset():
+    evidence = sample()
+    row = evidence["independent_runs"][2]
+    row["entity_worker_count"] = 1
+    row["entity_workers"] = [row["entity_workers"][0]]
+    with pytest.raises(EvidenceError, match="outer worker time bounds"):
+        assess_evidence(evidence)
+
+
+def test_succeeded_entity_requires_output_fingerprint_evidence():
+    evidence = sample()
+    evidence["independent_runs"][2].pop("output_fingerprint")
+    with pytest.raises(EvidenceError, match="output_fingerprint"):
+        assess_evidence(evidence)
+
+
+def test_old_entity_rows_without_worker_records_cannot_pass():
+    evidence = sample()
+    evidence["independent_runs"][2].pop("entity_workers")
+    evidence["independent_runs"][2].pop("entity_worker_count")
+    with pytest.raises(EvidenceError):
+        assess_evidence(evidence)
+
+
+@pytest.mark.parametrize(("last", "visible", "passed"), [
+    (12, 12, True),
+    (12.001, 12.001, False),
+])
+def test_entity_compute_union_accepts_exactly_ten_seconds_and_rejects_longer(
+    last, visible, passed,
+):
+    evidence = sample()
+    row = evidence["independent_runs"][2]
+    stamp = f"2026-08-25T10:00:{last:09.6f}Z"
+    row.update(
+        first_worker_started_at=2,
+        last_worker_finished_at=last,
+        output_visible_at=visible,
+        entity_worker_count=1,
+        entity_workers=[{
+            "scope": "raster_worker",
+            "started_at": "2026-08-25T10:00:02Z",
+            "finished_at": stamp,
+            "attributes": {"partition_method": "entity", "entity_compute_intervals": [
+                ["2026-08-25T10:00:02.000000Z", stamp],
+            ]},
+        }],
+    )
+    result = assess_evidence(evidence)
+    entity = result["independent_runs"][2]
+    assert entity["entity_compute_seconds"] == pytest.approx(last - 2)
+    assert entity["entity_compute_at_most_10_seconds"] is passed
+    assert result["observed_independent_gates_pass"] is passed
 
 
 def test_fast_worker_does_not_imply_an_end_to_end_pass_or_publication():
@@ -96,12 +210,11 @@ def test_worker_window_must_be_positive_and_at_most_ten_seconds(
     first, last, visible, worker_ok, end_to_end_ok,
 ):
     evidence = sample()
-    for row in evidence["independent_runs"]:
-        row.update(
-            first_worker_started_at=first,
-            last_worker_finished_at=last,
-            output_visible_at=visible,
-        )
+    evidence["independent_runs"][0].update(
+        first_worker_started_at=first,
+        last_worker_finished_at=last,
+        output_visible_at=visible,
+    )
     result = assess_evidence(evidence)
     scene = result["independent_runs"][0]
     assert scene["worker_window_at_most_10_seconds"] is worker_ok
@@ -128,6 +241,25 @@ def test_launched_worker_without_work_is_not_evidence_of_effective_scale_out():
     result = assess_evidence(evidence)
     assert result["load_runs"][0]["expanded"]
     assert not result["observed_load_gates_pass"]
+
+
+def test_failed_and_invalid_entity_output_cannot_pass():
+    evidence = sample()
+    evidence["independent_runs"][2].update(published=False)
+    assert not assess_evidence(evidence)["observed_independent_gates_pass"]
+
+    evidence = sample()
+    evidence["independent_runs"][2]["quality"].update(status="fail")
+    assert not assess_evidence(evidence)["observed_independent_gates_pass"]
+
+    evidence = sample()
+    evidence["independent_runs"][2].update(
+        partition_status="failed", output_visible_at=None, quality=None,
+        ingested=False, published=False,
+    )
+    result = assess_evidence(evidence)
+    assert result["independent_runs"][2]["entity_compute_seconds"] is None
+    assert not result["observed_independent_gates_pass"]
 
 
 @pytest.mark.parametrize("modify", [
@@ -163,8 +295,7 @@ def test_cli_timing_gates_retain_end_to_end_diagnostic_and_reject_bad_samples(tm
     assert not payload["independent_runs"][0]["end_to_end_at_most_10_seconds"]
 
     evidence = sample()
-    for row in evidence["independent_runs"]:
-        row.update(first_worker_started_at=2, last_worker_finished_at=2, output_visible_at=2)
+    evidence["independent_runs"][0].update(first_worker_started_at=2, last_worker_finished_at=2, output_visible_at=2)
     raw.write_text(json.dumps(evidence), encoding="utf-8")
     run = subprocess.run([sys.executable, str(script), str(raw)], capture_output=True, text=True, check=False)
     assert run.returncode == 1, run.stderr
@@ -274,8 +405,12 @@ def extended_sample():
 def test_extended_report_keeps_required_observations_separate_from_actual_provenance():
     result = assess_extended_evidence(extended_sample())
     assert result["observed_extended_gates_pass"]
+    assert all(row["entity_compute_seconds"] is None or row["entity_compute_at_most_10_seconds"]
+               for row in result["independent_runs"])
     assert result["fault_runs"]["cancel"]["cancelled"] == 1
     assert result["integrity_runs"][2]["matches"]["mask"]
+    assert result["integrity_runs"][2]["grid_index_parity"]
+    assert result["integrity_runs"][2]["pixel_mask_parity"]
     assert "trace_provenance" in result["unverified_by_report"]
 
 
@@ -284,6 +419,9 @@ def test_extended_report_keeps_required_observations_separate_from_actual_proven
     lambda d: d["fault_runs"][1]["outcomes"][0].update(publications=2),
     lambda d: d["fault_runs"][3]["outcomes"][0].update(unreleased_reservations=1),
     lambda d: d["integrity_runs"][2]["actual_sha256"].update(mask="1" * 64),
+    lambda d: d["integrity_runs"][2]["actual_sha256"].update(pixels="1" * 64),
+    lambda d: d["integrity_runs"][2]["actual_sha256"].update(grid_ids="1" * 64),
+    lambda d: d["integrity_runs"][2]["actual_sha256"].update(indexes="1" * 64),
     lambda d: d["integrity_runs"][0].update(compared_pixels=0),
 ])
 def test_extended_gates_fail_for_missing_task_duplicate_publication_or_wrong_mask(edit):
@@ -316,6 +454,24 @@ def test_unexpected_cancellation_is_not_a_successful_recovery():
                              "successful_versions": 0, "publications": 0, "unreleased_reservations": 0,
                              "ray_submission_ids": []})
     assert not assess_extended_evidence(data)["observed_extended_gates_pass"]
+
+
+def test_entity_parity_evidence_requires_successful_timed_output():
+    data = extended_sample()
+    data["independent_runs"][2].update(
+        partition_status="failed", output_visible_at=None, quality=None,
+        ingested=False, published=False,
+    )
+    result = assess_extended_evidence(data)
+    assert not result["integrity_runs"][2]["pass"]
+    assert not result["observed_extended_gates_pass"]
+
+
+def test_missing_entity_integrity_row_is_incomplete_evidence():
+    data = extended_sample()
+    data["integrity_runs"] = [row for row in data["integrity_runs"] if row["grid"] != "isea4h"]
+    with pytest.raises(EvidenceError):
+        assess_extended_evidence(data)
 
 
 def test_parity_must_refer_to_independently_timed_output_not_just_same_source():

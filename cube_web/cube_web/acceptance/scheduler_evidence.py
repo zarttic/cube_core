@@ -5,8 +5,11 @@ from __future__ import annotations
 import json
 import math
 import re
+from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any
+
+from cube_split.partition_timing import entity_compute_window
 
 TERMINAL = {"succeeded", "failed", "cancelled"}
 GRID_METHOD = {"geohash": "logical", "mgrs": "logical", "isea4h": "entity"}
@@ -217,6 +220,64 @@ def _load_report(trace: dict[str, Any]) -> dict[str, Any]:
     }
 
 
+def _timestamp(value: Any, field: str) -> datetime:
+    if not isinstance(value, str) or not value.strip():
+        raise EvidenceError(f"{field} must be an ISO-8601 timestamp")
+    try:
+        parsed = datetime.fromisoformat(value.strip().replace("Z", "+00:00"))
+    except ValueError as exc:
+        raise EvidenceError(f"{field} must be an ISO-8601 timestamp") from exc
+    if parsed.tzinfo is None:
+        raise EvidenceError(f"{field} must include a UTC offset")
+    return parsed.astimezone(timezone.utc)
+
+
+def _entity_compute_report(row: dict[str, Any], *, outer_window_seconds: float | None) -> dict[str, Any]:
+    expected = row.get("entity_worker_count")
+    if isinstance(expected, bool) or not isinstance(expected, int) or expected <= 0:
+        raise EvidenceError("succeeded entity partition requires a positive entity_worker_count")
+    records = row.get("entity_workers")
+    if not isinstance(records, list) or not records or not all(isinstance(record, dict) for record in records):
+        raise EvidenceError("succeeded entity partition requires actual entity_workers records")
+    if len(records) != expected:
+        raise EvidenceError("entity_worker_count must match the recorded entity_workers")
+    starts: list[datetime] = []
+    finishes: list[datetime] = []
+    for index, record in enumerate(records):
+        if record.get("scope") != "raster_worker":
+            raise EvidenceError("entity_workers must contain raster_worker timing records")
+        started = _timestamp(record.get("started_at"), f"entity_workers[{index}].started_at")
+        finished = _timestamp(record.get("finished_at"), f"entity_workers[{index}].finished_at")
+        if finished < started:
+            raise EvidenceError("entity worker finished_at must not precede started_at")
+        starts.append(started)
+        finishes.append(finished)
+    window = entity_compute_window(records)
+    if window is None:
+        raise EvidenceError("entity_workers require complete valid entity_compute_intervals")
+    union_start, union_finish, union_seconds = window
+    if union_finish < union_start or union_seconds < 0:
+        raise EvidenceError("entity compute intervals are invalid")
+    worker_start = min(starts)
+    worker_finish = max(finishes)
+    if union_start < worker_start or union_finish > worker_finish:
+        raise EvidenceError("entity compute intervals must stay within the entity worker bounds")
+    worker_window = (worker_finish - worker_start).total_seconds()
+    union_window = (union_finish - union_start).total_seconds()
+    if outer_window_seconds is None or outer_window_seconds <= 0:
+        raise EvidenceError("succeeded entity partition requires a positive outer worker window")
+    if abs(worker_window - outer_window_seconds) > 1e-6:
+        raise EvidenceError("entity worker span must match the outer worker time bounds")
+    if union_window > worker_window + 1e-6 or float(union_seconds) > worker_window + 1e-6:
+        raise EvidenceError("entity compute intervals exceed the recorded entity worker bounds")
+    return {
+        "seconds": float(union_seconds),
+        "started_at": union_start,
+        "finished_at": union_finish,
+        "worker_count": len(records),
+    }
+
+
 def _single_report(row: dict[str, Any]) -> dict[str, Any]:
     grid = _label(row.get("grid"), "grid").lower()
     if grid not in GRID_METHOD:
@@ -243,6 +304,15 @@ def _single_report(row: dict[str, Any]) -> dict[str, Any]:
         row["submitted_at"] <= row["first_worker_started_at"] <= row["last_worker_finished_at"] <= visible
     ):
         raise EvidenceError("worker and output evidences must share a consistent clock")
+    entity_compute = None
+    if state == "succeeded" and GRID_METHOD[grid] == "entity":
+        if row.get("output_fingerprint") is None:
+            raise EvidenceError("succeeded entity partition requires output_fingerprint evidence")
+        entity_compute = _entity_compute_report(row, outer_window_seconds=workers)
+    if entity_compute is not None:
+        window_gate = 0 < entity_compute["seconds"] <= 10
+    else:
+        window_gate = workers is not None and 0 < workers <= 10
     if not isinstance(row.get("ingested"), bool) or not isinstance(row.get("published"), bool):
         raise EvidenceError("ingested and published must be true or false")
     ingested = row["ingested"]
@@ -278,6 +348,12 @@ def _single_report(row: dict[str, Any]) -> dict[str, Any]:
         "worker_window_seconds": workers,
         "end_to_end_at_most_10_seconds": end_to_end is not None and end_to_end <= 10,
         "worker_window_at_most_10_seconds": workers is not None and 0 < workers <= 10,
+        "entity_compute_seconds": entity_compute["seconds"] if entity_compute is not None else None,
+        "entity_compute_at_most_10_seconds": (
+            entity_compute is not None and window_gate
+        ),
+        "entity_worker_count": entity_compute["worker_count"] if entity_compute is not None else None,
+        "partition_window_at_most_10_seconds": window_gate,
         "quality_unique_grid_count": unique_grid_count,
         "quality_seconds": quality_seconds,
         "quality_grids_per_second": rate,
@@ -309,7 +385,7 @@ def assess_evidence(document: Any) -> dict[str, Any]:
             for r in loads
         ),
         "observed_independent_gates_pass": all(
-            r["worker_window_at_most_10_seconds"]
+            r["partition_window_at_most_10_seconds"]
             and r["quality_at_least_2_grids_per_second"] and r["ingested"] and r["published"]
             for r in singles
         ),
@@ -427,8 +503,22 @@ def _integrity_report(rows: Any, timed: list[dict[str, Any]]) -> list[dict[str, 
             raise EvidenceError("integrity digests must be lowercase SHA-256")
         checked = _integer(row.get("compared_pixels"), "compared_pixels")
         matches = {key: expected[key] == actual[key] for key in sorted(_REQUIRED_DIGESTS)}
-        result.append({"grid": grid, "compared_pixels": checked, "matches": matches,
-                       "pass": checked > 0 and all(matches.values())})
+        grid_index_parity = matches["grid_ids"] and matches["indexes"]
+        pixel_mask_parity = matches["pixels"] and matches["mask"]
+        result.append({
+            "grid": grid,
+            "compared_pixels": checked,
+            "matches": matches,
+            "grid_index_parity": grid_index_parity,
+            "pixel_mask_parity": pixel_mask_parity,
+            "pass": (
+                reference["partition_status"] == "succeeded"
+                and checked > 0
+                and all(matches.values())
+                and grid_index_parity
+                and pixel_mask_parity
+            ),
+        })
     return result
 
 

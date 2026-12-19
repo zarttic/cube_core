@@ -8,7 +8,11 @@ from hashlib import sha256
 from typing import Any, Iterator
 from uuid import uuid4
 
-from cube_split.partition_timing import finish_partition_timing, partition_timing_from_workers
+from cube_split.partition_timing import (
+    entity_compute_window,
+    finish_partition_timing,
+    partition_timing_from_workers,
+)
 from psycopg.errors import UniqueViolation
 
 from cube_web.services import dataset_identity
@@ -3193,12 +3197,18 @@ def _method_timing_entry(
         if worker_window_start is not None and worker_window_finish is not None
         else None
     )
+    primary_started: datetime | None = None
+    primary_finished: datetime | None = None
     if method == "entity":
-        complete_window = len(worker_started) == len(workers)
-        primary_elapsed = worker_elapsed if batch_scope == "single_scene" and complete_window else None
-        basis = "raster_worker_window"
-        start_condition = "first_raster_worker_started"
-        end_condition = "last_raster_worker_finished"
+        compute_window = entity_compute_window(workers)
+        primary_elapsed = None
+        if compute_window is not None and compute_window[2] > 0.0:
+            primary_started, primary_finished, union_elapsed = compute_window
+            if batch_scope == "single_scene":
+                primary_elapsed = union_elapsed
+        basis = "entity_compute_union"
+        start_condition = "first_entity_compute_started"
+        end_condition = "last_entity_compute_finished"
     else:
         primary_elapsed = None
         basis = "driver_compute_diagnostic"
@@ -3236,8 +3246,16 @@ def _method_timing_entry(
         "partition_method": method,
         "batch_scope": batch_scope,
         "scene_count": scene_count,
-        "started_at": _format_timing_datetime(worker_window_start) if primary_elapsed is not None else None,
-        "finished_at": _format_timing_datetime(worker_window_finish) if primary_elapsed is not None else None,
+        "started_at": (
+            _format_timing_datetime(primary_started)
+            if primary_elapsed is not None and primary_started is not None
+            else None
+        ),
+        "finished_at": (
+            _format_timing_datetime(primary_finished)
+            if primary_elapsed is not None and primary_finished is not None
+            else None
+        ),
         "driver_started_at": _format_timing_datetime(min(driver_started)) if driver_started else None,
         "driver_finished_at": _format_timing_datetime(max(driver_finished)) if driver_finished else None,
         "elapsed_sec": primary_elapsed,
