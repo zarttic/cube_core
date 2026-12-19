@@ -86,6 +86,227 @@ def test_deep_health_masks_connection_error_details(monkeypatch) -> None:
     assert "secret" not in str(result)
 
 
+def _ray_health_server(handler):
+    import threading
+    from http.server import ThreadingHTTPServer
+
+    server = ThreadingHTTPServer(("127.0.0.1", 0), handler)
+    server.daemon_threads = True
+    thread = threading.Thread(target=server.serve_forever, daemon=True)
+    thread.start()
+    return server, thread
+
+
+def test_ray_job_health_legacy_http_without_auth_remains_ok(monkeypatch) -> None:
+    from http.server import BaseHTTPRequestHandler
+
+    from cube_web.services import health_service
+
+    seen: list[tuple[str, str | None]] = []
+
+    class Handler(BaseHTTPRequestHandler):
+        def do_GET(self):
+            seen.append((self.path, self.headers.get("Authorization")))
+            body = b'{"ray_version":"2.55.1"}'
+            self.send_response(200)
+            self.send_header("Content-Type", "application/json")
+            self.send_header("Content-Length", str(len(body)))
+            self.end_headers()
+            self.wfile.write(body)
+
+        def log_message(self, *_args):
+            pass
+
+    server, thread = _ray_health_server(Handler)
+    try:
+        monkeypatch.setenv("CUBE_WEB_RAY_ADDRESS", "auto")
+        monkeypatch.setenv("CUBE_WEB_RAY_JOB_ADDRESS", f"http://127.0.0.1:{server.server_port}")
+        monkeypatch.setattr(health_service, "_ray_job_auth_headers", lambda: {})
+        result = health_service._check_ray()
+    finally:
+        server.shutdown()
+        server.server_close()
+        thread.join(timeout=2)
+
+    assert result["status"] == "ok"
+    assert result["mode"] == "ray_job"
+    assert result["address"] == f"http://127.0.0.1:{server.server_port}"
+    assert result["ray_version"] == "2.55.1"
+    assert seen == [("/api/version", None)]
+
+
+def test_ray_job_health_reuses_official_auth_headers_without_leaking_token(monkeypatch) -> None:
+    from http.server import BaseHTTPRequestHandler
+
+    from cube_web.services import health_service
+
+    seen: list[tuple[str, str | None]] = []
+
+    class Handler(BaseHTTPRequestHandler):
+        def do_GET(self):
+            seen.append((self.path, self.headers.get("Authorization")))
+            body = b'{"ray_version":"2.55.1"}'
+            self.send_response(200)
+            self.send_header("Content-Type", "application/json")
+            self.send_header("Content-Length", str(len(body)))
+            self.end_headers()
+            self.wfile.write(body)
+
+        def log_message(self, *_args):
+            pass
+
+    server, thread = _ray_health_server(Handler)
+    try:
+        monkeypatch.setenv("CUBE_WEB_RAY_ADDRESS", "auto")
+        monkeypatch.setenv("CUBE_WEB_RAY_JOB_ADDRESS", f"http://127.0.0.1:{server.server_port}")
+        monkeypatch.setattr(
+            health_service,
+            "_ray_job_auth_headers",
+            lambda: {"Authorization": "Bearer secret-ray-token"},
+        )
+        result = health_service._check_ray()
+    finally:
+        server.shutdown()
+        server.server_close()
+        thread.join(timeout=2)
+
+    assert result["status"] == "ok"
+    assert seen == [("/api/version", "Bearer secret-ray-token")]
+    assert "secret-ray-token" not in str(result)
+
+
+def test_ray_job_health_rejects_redirect_without_leaking_credentials(monkeypatch) -> None:
+    from http.server import BaseHTTPRequestHandler
+
+    from cube_web.services import health_service
+
+    target_requests: list[str | None] = []
+
+    class TargetHandler(BaseHTTPRequestHandler):
+        def do_GET(self):
+            target_requests.append(self.headers.get("Authorization"))
+            body = b'{"ray_version":"2.55.1"}'
+            self.send_response(200)
+            self.send_header("Content-Length", str(len(body)))
+            self.end_headers()
+            self.wfile.write(body)
+
+        def log_message(self, *_args):
+            pass
+
+    target, target_thread = _ray_health_server(TargetHandler)
+    try:
+        class RedirectHandler(BaseHTTPRequestHandler):
+            def do_GET(self):
+                self.send_response(302)
+                self.send_header("Location", f"http://127.0.0.1:{target.server_port}/api/version")
+                self.end_headers()
+
+            def log_message(self, *_args):
+                pass
+
+        redirect, redirect_thread = _ray_health_server(RedirectHandler)
+        try:
+            monkeypatch.setenv("CUBE_WEB_RAY_ADDRESS", "auto")
+            monkeypatch.setenv("CUBE_WEB_RAY_JOB_ADDRESS", f"http://127.0.0.1:{redirect.server_port}")
+            monkeypatch.setattr(
+                health_service,
+                "_ray_job_auth_headers",
+                lambda: {"Authorization": "Bearer secret-ray-token"},
+            )
+            result = health_service._check_ray()
+        finally:
+            redirect.shutdown()
+            redirect.server_close()
+            redirect_thread.join(timeout=2)
+    finally:
+        target.shutdown()
+        target.server_close()
+        target_thread.join(timeout=2)
+
+    assert result["status"] == "fail"
+    assert result["error_type"] == "HTTPError"
+    assert result["http_status"] == 302
+    assert target_requests == []
+    assert "secret-ray-token" not in str(result)
+
+
+def test_ray_job_health_401_and_timeout_are_visible(monkeypatch) -> None:
+    import urllib.error
+
+    from cube_web.services import health_service
+
+    def fail_with(exc):
+        def raise_exc(_address):
+            raise exc
+
+        return raise_exc
+
+    monkeypatch.setenv("CUBE_WEB_RAY_ADDRESS", "auto")
+    monkeypatch.setenv("CUBE_WEB_RAY_JOB_ADDRESS", "https://ray.example.test")
+    monkeypatch.setattr(health_service, "_open_ray_job_version", fail_with(
+        urllib.error.HTTPError("https://ray.example.test/api/version", 401, "Unauthorized", {}, None),
+    ))
+    unauthorized = health_service._check_ray()
+    assert unauthorized == {
+        "status": "fail",
+        "message": "Ray Jobs API health check failed",
+        "error_type": "HTTPError",
+        "http_status": 401,
+    }
+
+    monkeypatch.setattr(
+        health_service,
+        "_open_ray_job_version",
+        fail_with(urllib.error.URLError(TimeoutError("timed out"))),
+    )
+    timed_out = health_service._check_ray()
+    assert timed_out["status"] == "fail"
+    assert timed_out["error_type"] == "URLError"
+    assert timed_out["timeout"] is True
+    assert "secret" not in str(timed_out)
+
+
+def test_ray_job_health_uses_official_auth_loader_and_ca_bundle(monkeypatch, tmp_path) -> None:
+    from cube_web.services import health_service
+
+    auth_calls: list[dict[str, str]] = []
+
+    def loader(headers):
+        auth_calls.append(headers)
+        return {"Authorization": "Bearer official-token"}
+
+    monkeypatch.setattr(
+        "ray._private.authentication.http_token_authentication.get_auth_headers_if_auth_enabled",
+        loader,
+    )
+    assert health_service._ray_job_auth_headers() == {"Authorization": "Bearer official-token"}
+    assert auth_calls == [{}]
+
+    ca_file = tmp_path / "ca.crt"
+    ca_file.write_text("test-ca", encoding="utf-8")
+    contexts: list[dict[str, object]] = []
+
+    def create_context(**kwargs):
+        contexts.append(kwargs)
+        return object()
+
+    monkeypatch.setattr(health_service.ssl, "create_default_context", create_context)
+    monkeypatch.delenv("REQUESTS_CA_BUNDLE", raising=False)
+    monkeypatch.delenv("CURL_CA_BUNDLE", raising=False)
+    monkeypatch.delenv("SSL_CERT_FILE", raising=False)
+    health_service._ray_job_ssl_context()
+    assert contexts == [{}]
+
+    monkeypatch.setenv("SSL_CERT_FILE", str(ca_file))
+    health_service._ray_job_ssl_context()
+    assert contexts[-1] == {"cafile": str(ca_file)}
+
+    monkeypatch.setenv("REQUESTS_CA_BUNDLE", str(ca_file))
+    health_service._ray_job_ssl_context()
+    assert contexts[-1] == {"cafile": str(ca_file)}
+
+
 def test_auth_config_has_no_runtime_mode_switch() -> None:
     response = client.get("/api/config")
 

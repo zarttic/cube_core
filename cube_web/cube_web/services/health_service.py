@@ -2,7 +2,9 @@ from __future__ import annotations
 
 import json
 import os
+import ssl
 import time
+import urllib.error
 import urllib.request
 from pathlib import Path
 from typing import Any, Iterable
@@ -14,6 +16,12 @@ from cube_web.services.config_store import _masked_dsn
 
 ACTIVE_CHECKS = ("postgres", "ray", "minio", "bucket")
 ALL_CHECKS = ("config", *ACTIVE_CHECKS)
+RAY_JOB_HEALTH_TIMEOUT_SECONDS = 5.0
+
+
+class _RejectRedirect(urllib.request.HTTPRedirectHandler):
+    def redirect_request(self, req, fp, code, msg, headers, newurl):
+        return None
 
 
 def health_report(requested_checks: Iterable[str] | None = None) -> dict[str, Any]:
@@ -137,10 +145,20 @@ def _check_ray() -> dict[str, Any]:
     job_address = runtime_config.env_text("CUBE_WEB_RAY_JOB_ADDRESS")
     if address == "auto" and job_address:
         try:
-            with urllib.request.urlopen(job_address.rstrip("/") + "/api/version", timeout=5) as resp:
+            with _open_ray_job_version(job_address) as resp:
                 payload = json.loads(resp.read().decode("utf-8") or "{}")
+        except urllib.error.HTTPError as exc:
+            return _fail(
+                "Ray Jobs API health check failed",
+                error_type=exc.__class__.__name__,
+                http_status=exc.code,
+            )
         except Exception as exc:
-            return _fail("Ray Jobs API health check failed", error_type=exc.__class__.__name__)
+            reason = getattr(exc, "reason", None)
+            details: dict[str, Any] = {"error_type": exc.__class__.__name__}
+            if isinstance(exc, TimeoutError) or isinstance(reason, TimeoutError):
+                details["timeout"] = True
+            return _fail("Ray Jobs API health check failed", **details)
         return {
             "status": "ok",
             "latency_ms": _elapsed_ms(start),
@@ -173,6 +191,36 @@ def _check_ray() -> dict[str, Any]:
         "alive_nodes": sum(1 for node in nodes if node.get("Alive")),
         "resources": resources,
     }
+
+
+def _ray_job_auth_headers() -> dict[str, str]:
+    # Reuse Ray's official token-auth loader (RAY_AUTH_MODE=token,
+    # RAY_AUTH_TOKEN_PATH/RAY_AUTH_TOKEN) rather than reading tokens ourselves.
+    from ray._private.authentication.http_token_authentication import get_auth_headers_if_auth_enabled
+
+    headers = get_auth_headers_if_auth_enabled({})
+    return dict(headers) if headers else {}
+
+
+def _ray_job_ssl_context() -> ssl.SSLContext:
+    # Match the official Ray/requests trust configuration without logging the CA path.
+    for name in ("REQUESTS_CA_BUNDLE", "CURL_CA_BUNDLE", "SSL_CERT_FILE"):
+        ca_bundle = os.environ.get(name, "").strip()
+        if ca_bundle:
+            return ssl.create_default_context(cafile=ca_bundle)
+    return ssl.create_default_context()
+
+
+def _open_ray_job_version(job_address: str):
+    url = job_address.rstrip("/") + "/api/version"
+    request = urllib.request.Request(url, headers=_ray_job_auth_headers(), method="GET")
+    # No ambient proxy and no redirect: a bearer header must never be forwarded
+    # to another host or downgraded by a redirect.
+    handlers: list[Any] = [urllib.request.ProxyHandler({}), _RejectRedirect()]
+    if url.lower().startswith("https://"):
+        handlers.append(urllib.request.HTTPSHandler(context=_ray_job_ssl_context()))
+    opener = urllib.request.build_opener(*handlers)
+    return opener.open(request, timeout=RAY_JOB_HEALTH_TIMEOUT_SECONDS)
 
 
 def _check_minio() -> dict[str, Any]:
