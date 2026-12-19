@@ -12,6 +12,71 @@ import pytest
 from cube_web.services.partition_dispatch_store import PartitionDispatchQueueFull, PartitionDispatchStore
 from cube_web.services.partition_job_store import PartitionBatchAlreadyActiveError, PostgresPartitionJobStore
 
+_TEST_DB_DIALECTS: dict[str, str] = {}
+
+
+def dispatch_test_dialect(dsn: str) -> str:
+    cached = _TEST_DB_DIALECTS.get(dsn)
+    if cached:
+        return cached
+
+    import psycopg
+    from psycopg.conninfo import make_conninfo
+
+    probe = make_conninfo(dsn, options="-c search_path= -c statement_timeout=8000")
+    with psycopg.connect(probe, connect_timeout=8) as conn:
+        version = str(conn.execute("SELECT version()").fetchone()[0])
+    dialect = "opengauss" if "opengauss" in version.lower() else "postgresql"
+    _TEST_DB_DIALECTS[dsn] = dialect
+    return dialect
+
+
+def dispatch_test_dsn(
+    raw_dsn: str,
+    *,
+    search_path: str,
+    lock_timeout_ms: int = 5000,
+    statement_timeout_ms: int = 30000,
+    extra_options: str = "",
+) -> str:
+    from psycopg.conninfo import make_conninfo
+
+    if dispatch_test_dialect(raw_dsn) == "opengauss":
+        # openGauss has no lock_timeout parameter; DDL and row/DML locks use
+        # two separate millisecond settings.
+        lock_options = (
+            f"-c lockwait_timeout={int(lock_timeout_ms)} "
+            f"-c update_lockwait_timeout={int(lock_timeout_ms)}"
+        )
+    else:
+        lock_options = f"-c lock_timeout={int(lock_timeout_ms)}"
+    options = (
+        f"-c search_path={search_path} {lock_options} "
+        f"-c statement_timeout={int(statement_timeout_ms)}"
+    )
+    if extra_options.strip():
+        options = f"{options} {extra_options.strip()}"
+    return make_conninfo(raw_dsn, options=options)
+
+
+def set_local_lock_timeout(connection, milliseconds: int) -> None:
+    version = str(connection.execute("SELECT version()").fetchone()[0])
+    if "opengauss" in version.lower():
+        connection.execute(f"SET LOCAL lockwait_timeout = {int(milliseconds)}")
+        connection.execute(f"SET LOCAL update_lockwait_timeout = {int(milliseconds)}")
+    else:
+        connection.execute(f"SET LOCAL lock_timeout = '{int(milliseconds)}ms'")
+
+
+def lock_timeout_error_type(dsn: str):
+    if dispatch_test_dialect(dsn) == "opengauss":
+        from psycopg.errors import DatabaseError
+
+        return DatabaseError
+    from psycopg.errors import LockNotAvailable
+
+    return LockNotAvailable
+
 
 @pytest.fixture
 def attempts() -> Iterator[PostgresPartitionJobStore]:
@@ -21,14 +86,14 @@ def attempts() -> Iterator[PostgresPartitionJobStore]:
 
     import psycopg
     from psycopg import sql
-    from psycopg.conninfo import make_conninfo
 
     schema = f"test_dispatch_{uuid4().hex}"
-    with psycopg.connect(dsn, autocommit=True) as conn:
+    admin_dsn = dispatch_test_dsn(dsn, search_path="", lock_timeout_ms=5000, statement_timeout_ms=30000)
+    with psycopg.connect(admin_dsn, autocommit=True, connect_timeout=8) as conn:
         conn.execute(sql.SQL("CREATE SCHEMA {}").format(sql.Identifier(schema)))
         try:
             # Exclude public so a missing fixture object can't resolve to a live table.
-            scoped = make_conninfo(dsn, options=f"-c search_path={schema}")
+            scoped = dispatch_test_dsn(dsn, search_path=schema, lock_timeout_ms=5000, statement_timeout_ms=30000)
             store = PostgresPartitionJobStore(scoped)
             store.ensure_schema()
             yield store

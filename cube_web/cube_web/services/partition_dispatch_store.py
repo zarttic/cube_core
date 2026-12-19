@@ -40,7 +40,12 @@ def schema_ready(cursor: Any) -> bool:
     cursor.execute(
         """
         SELECT count(*) = 10
-          AND to_regclass(format('%I.postprocess_dispatch_reservation', current_schema())) IS NOT NULL
+          AND EXISTS (
+              SELECT 1 FROM pg_catalog.pg_class c
+              JOIN pg_catalog.pg_namespace n ON n.oid = c.relnamespace
+              WHERE n.nspname = current_schema()
+                AND c.relname = 'postprocess_dispatch_reservation' AND c.relkind = 'r'
+          )
           AND 3 = (
               SELECT count(*) FROM pg_catalog.pg_indexes
               WHERE schemaname = current_schema()
@@ -50,14 +55,18 @@ def schema_ready(cursor: Any) -> bool:
                          AND indexname IN ('idx_postprocess_dispatch_one_live','idx_postprocess_dispatch_available')))
           )
           AND EXISTS (
-              SELECT 1 FROM pg_trigger
-              WHERE tgrelid = to_regclass(format('%I.partition_dispatch_queue', current_schema()))
-                AND tgname = 'partition_dispatch_joint_budget' AND tgenabled = 'O'
+              SELECT 1 FROM pg_catalog.pg_trigger t
+              JOIN pg_catalog.pg_class c ON c.oid = t.tgrelid
+              JOIN pg_catalog.pg_namespace n ON n.oid = c.relnamespace
+              WHERE n.nspname = current_schema() AND c.relname = 'partition_dispatch_queue'
+                AND t.tgname = 'partition_dispatch_joint_budget' AND t.tgenabled = 'O'
           )
           AND EXISTS (
-              SELECT 1 FROM pg_trigger
-              WHERE tgrelid = to_regclass(format('%I.partition_dispatch_queue', current_schema()))
-                AND tgname = 'partition_dispatch_microbatch_budget' AND tgenabled = 'O'
+              SELECT 1 FROM pg_catalog.pg_trigger t
+              JOIN pg_catalog.pg_class c ON c.oid = t.tgrelid
+              JOIN pg_catalog.pg_namespace n ON n.oid = c.relnamespace
+              WHERE n.nspname = current_schema() AND c.relname = 'partition_dispatch_queue'
+                AND t.tgname = 'partition_dispatch_microbatch_budget' AND t.tgenabled = 'O'
           )
         FROM information_schema.columns WHERE table_schema = current_schema()
           AND ((table_name = 'partition_dispatch_queue'
@@ -184,12 +193,23 @@ def apply_schema(cursor: Any) -> None:
     # Old partition pollers share the revision lock but do not count quality
     # or ingest. Block their fresh claims when these reservations are present.
     # This is an upgrade guard, not a security boundary against direct SQL.
+    # Hold the queue table exclusively while guards are replaced so an old
+    # poller cannot claim capacity with the triggers absent. openGauss lacks
+    # CREATE OR REPLACE TRIGGER and current_setting(name, missing_ok).
+    cursor.execute("LOCK TABLE partition_dispatch_queue IN ACCESS EXCLUSIVE MODE")
     cursor.execute(
         """
         CREATE OR REPLACE FUNCTION partition_dispatch_require_joint_budget()
         RETURNS trigger LANGUAGE plpgsql SET search_path FROM CURRENT AS $$
+        DECLARE
+          budget_flag TEXT;
         BEGIN
-          IF current_setting('cube.dispatch_joint_budget_v1', TRUE) IS DISTINCT FROM '1'
+          BEGIN
+            budget_flag := current_setting('cube.dispatch_joint_budget_v1');
+          EXCEPTION WHEN undefined_object THEN
+            budget_flag := NULL;
+          END;
+          IF budget_flag IS DISTINCT FROM '1'
              AND EXISTS (SELECT 1 FROM postprocess_dispatch_reservation WHERE released_at IS NULL)
           THEN
             RAISE EXCEPTION 'partition dispatch poller must account for live postprocess reservations'
@@ -200,9 +220,10 @@ def apply_schema(cursor: Any) -> None:
         $$
         """
     )
+    cursor.execute("DROP TRIGGER IF EXISTS partition_dispatch_joint_budget ON partition_dispatch_queue")
     cursor.execute(
         """
-        CREATE OR REPLACE TRIGGER partition_dispatch_joint_budget BEFORE UPDATE OF reserved_at
+        CREATE TRIGGER partition_dispatch_joint_budget BEFORE UPDATE OF reserved_at
         ON partition_dispatch_queue FOR EACH ROW
         WHEN (OLD.reserved_at IS NULL AND NEW.reserved_at IS NOT NULL)
         EXECUTE FUNCTION partition_dispatch_require_joint_budget()
@@ -215,8 +236,15 @@ def apply_schema(cursor: Any) -> None:
         """
         CREATE OR REPLACE FUNCTION partition_dispatch_require_microbatch_budget()
         RETURNS trigger LANGUAGE plpgsql SET search_path FROM CURRENT AS $$
+        DECLARE
+          budget_flag TEXT;
         BEGIN
-          IF current_setting('cube.dispatch_microbatch_budget_v1', TRUE) IS DISTINCT FROM '1'
+          BEGIN
+            budget_flag := current_setting('cube.dispatch_microbatch_budget_v1');
+          EXCEPTION WHEN undefined_object THEN
+            budget_flag := NULL;
+          END;
+          IF budget_flag IS DISTINCT FROM '1'
              AND EXISTS (
                  SELECT 1 FROM partition_dispatch_queue
                  WHERE microbatch_group_id IS NOT NULL AND microbatch_is_anchor AND released_at IS NULL
@@ -230,9 +258,10 @@ def apply_schema(cursor: Any) -> None:
         $$
         """
     )
+    cursor.execute("DROP TRIGGER IF EXISTS partition_dispatch_microbatch_budget ON partition_dispatch_queue")
     cursor.execute(
         """
-        CREATE OR REPLACE TRIGGER partition_dispatch_microbatch_budget BEFORE UPDATE OF reserved_at
+        CREATE TRIGGER partition_dispatch_microbatch_budget BEFORE UPDATE OF reserved_at
         ON partition_dispatch_queue FOR EACH ROW
         WHEN (OLD.reserved_at IS NULL AND NEW.reserved_at IS NOT NULL)
         EXECUTE FUNCTION partition_dispatch_require_microbatch_budget()

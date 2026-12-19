@@ -1555,7 +1555,7 @@ class OpenGaussSceneRepository:
                             SET status = 'pending', error_message = NULL,
                                 completed_at = NULL, attributes = attributes || %s::jsonb
                             WHERE partition_run_id = %s AND (attributes ->> 'task_id') IS NULL
-                              AND (merge_state = 'open' OR attributes ->> 'durable_admission' IS DISTINCT FROM 'true')
+                              AND (merge_state = 'open' OR (attributes ->> 'durable_admission') IS DISTINCT FROM 'true')
                               AND (
                                 status = 'failed'
                                 OR (

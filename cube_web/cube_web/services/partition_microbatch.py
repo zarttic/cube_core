@@ -216,15 +216,24 @@ def _catalog(
             ARRAY(SELECT b.band_unit_id FROM scene_bands b
                   WHERE b.scene_id = s.scene_id AND b.asset_id = a.asset_id
                     AND b.band_unit_id = ANY(%s::text[]) ORDER BY b.band_unit_id),
-            ARRAY(SELECT jsonb_build_array(b.band_unit_id, b.band_code, b.band_name, b.band_type,
-                         b.unit, b.display_order, b.attributes, extract(epoch FROM b.created_at))::text
+            ARRAY(SELECT to_json(ARRAY[
+                         to_json(b.band_unit_id)::jsonb, to_json(b.band_code)::jsonb,
+                         to_json(b.band_name)::jsonb, to_json(b.band_type)::jsonb,
+                         to_json(b.unit)::jsonb, to_json(b.display_order)::jsonb,
+                         b.attributes,
+                         to_json(extract(epoch FROM b.created_at))::jsonb
+                     ]::jsonb[])::jsonb::text
                   FROM scene_bands b
                   WHERE b.scene_id = s.scene_id AND b.asset_id = a.asset_id
                     AND b.band_unit_id = ANY(%s::text[]) ORDER BY b.band_unit_id),
             COALESCE(a.bbox,s.bbox), COALESCE(a.crs,s.crs),
-            ARRAY(SELECT jsonb_build_array(b.band_unit_id, b.band_code, COALESCE(b.band_name,b.band_code),
-                         COALESCE(b.band_type,'spectral'), b.unit, b.display_order,
-                         b.attributes || jsonb_build_object('band_unit_id',b.band_unit_id))::text
+            ARRAY(SELECT to_json(ARRAY[
+                         to_json(b.band_unit_id)::jsonb, to_json(b.band_code)::jsonb,
+                         to_json(COALESCE(b.band_name,b.band_code))::jsonb,
+                         to_json(COALESCE(b.band_type,'spectral'))::jsonb,
+                         to_json(b.unit)::jsonb, to_json(b.display_order)::jsonb,
+                         b.attributes || json_build_object('band_unit_id',b.band_unit_id)::jsonb
+                     ]::jsonb[])::jsonb::text
                   FROM scene_bands b
                   WHERE b.scene_id = s.scene_id AND b.asset_id = a.asset_id
                     AND b.band_unit_id = ANY(%s::text[]) ORDER BY b.band_unit_id)
@@ -438,10 +447,31 @@ def propose_microbatch(
         if items is None:
             return None
         plan, fingerprint = microbatch_plan(items)
-        cursor.execute(
-            "INSERT INTO partition_dispatch_microbatch_plans "
-            "(plan_id, submission_id, fingerprint, task_ids, total_cost) VALUES (%s,%s,%s,%s,%s) "
-            "ON CONFLICT (plan_id) DO NOTHING",
-            (plan.plan_id, plan.submission_id, fingerprint, list(plan.task_ids), plan.total_cost),
-        )
+        # MERGE is portable across PostgreSQL and openGauss (which lacks
+        # INSERT ... ON CONFLICT). A concurrent first proposal can still race
+        # the unique primary key, so ignore only that duplicate-winner error.
+        try:
+            cursor.execute(
+                """
+                MERGE INTO partition_dispatch_microbatch_plans target
+                USING (
+                  SELECT %s::text AS plan_id, %s::text AS submission_id,
+                         %s::text AS fingerprint, %s::text[] AS task_ids,
+                         %s::integer AS total_cost
+                ) source
+                ON (target.plan_id = source.plan_id)
+                WHEN NOT MATCHED THEN INSERT
+                  (plan_id, submission_id, fingerprint, task_ids, total_cost)
+                VALUES
+                  (source.plan_id, source.submission_id, source.fingerprint,
+                   source.task_ids, source.total_cost)
+                """,
+                (plan.plan_id, plan.submission_id, fingerprint, list(plan.task_ids), plan.total_cost),
+            )
+        except Exception as error:
+            from psycopg.errors import UniqueViolation
+
+            if not isinstance(error, UniqueViolation):
+                raise
+            conn.rollback()
         return plan

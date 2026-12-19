@@ -106,8 +106,11 @@ def _group_schema(cursor: Any) -> None:
         CREATE TABLE IF NOT EXISTS partition_dispatch_microbatch_groups (
           group_id TEXT PRIMARY KEY, submission_id TEXT NOT NULL UNIQUE, owner TEXT NOT NULL,
           ray_target_fingerprint TEXT NOT NULL, source_realm TEXT NOT NULL,
-          members TEXT[] NOT NULL CHECK (cardinality(members) BETWEEN 2 AND 8),
-          source_versions TEXT[] NOT NULL CHECK (cardinality(source_versions) = cardinality(members)),
+          members TEXT[] NOT NULL
+            CHECK (COALESCE(array_length(members, 1), 0) BETWEEN 2 AND 8),
+          source_versions TEXT[] NOT NULL
+            CHECK (COALESCE(array_length(source_versions, 1), 0)
+                   = COALESCE(array_length(members, 1), 0)),
           authorization_expires_at TIMESTAMPTZ NOT NULL, catalog_authority TEXT NOT NULL,
           slot_grant INTEGER NOT NULL CHECK (slot_grant BETWEEN 1 AND 64),
           resource_reservation JSONB NOT NULL,
@@ -763,7 +766,7 @@ class MicrobatchGroupStore:
             if not self._lock_held(cur, lease):
                 return False
             cur.execute(
-                "SELECT cardinality(members),observed_terminal_status FROM partition_dispatch_microbatch_groups "
+                "SELECT COALESCE(array_length(members, 1), 0),observed_terminal_status FROM partition_dispatch_microbatch_groups "
                 "WHERE group_id=%s",
                 (lease.group_id,),
             )

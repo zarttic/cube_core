@@ -303,7 +303,7 @@ class PostprocessDispatchStore:
               AND owner = %s AND submission_id = %s AND target_fingerprint = %s
               AND manifest_sha256 = %s AND released_at IS NOT NULL
               AND slot_grant = %s AND (resource_reservation - 'cpu_millis' - 'memory_mib')
-                  = jsonb_build_object(%s::text, slot_grant)
+                  = json_build_object(%s::text, slot_grant)::jsonb
             """ + guard,
             (
                 *lease.key.values(), lease.owner, lease.submission_id, lease.target_fingerprint,
@@ -428,7 +428,7 @@ class PostprocessDispatchStore:
                   AND owner = %s AND submission_id = %s AND target_fingerprint = %s AND lease_generation = %s
                   AND manifest_sha256 = %s AND slot_grant = %s
                   AND (resource_reservation - 'cpu_millis' - 'memory_mib')
-                      = jsonb_build_object(%s::text, slot_grant)
+                      = json_build_object(%s::text, slot_grant)::jsonb
                   AND released_at IS NULL AND lease_expires_at > clock_timestamp()
                   {extra}
                 """,

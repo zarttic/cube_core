@@ -9,7 +9,11 @@ from uuid import uuid4
 
 import pytest
 from psycopg.types.json import Jsonb
-from test_partition_dispatch_store import attempts as attempts
+from test_partition_dispatch_store import (
+    attempts as attempts,
+    lock_timeout_error_type,
+    set_local_lock_timeout,
+)
 from test_postprocess_claim_guards import _ingest_fixture, _quality_fixture
 from test_postprocess_dispatch import POLICY, _receipt
 
@@ -316,7 +320,6 @@ def _catalog_raster_fixture(attempts):
 
 def test_final_raster_snapshot_locks_same_version_asset_index_and_new_index_fk(attempts):
     from cube_split.ingest.managed_output_ingest import _load_snapshot
-    from psycopg.errors import LockNotAvailable
 
     _catalog_raster_fixture(attempts)
     with attempts._connect() as writer:
@@ -332,8 +335,8 @@ def test_final_raster_snapshot_locks_same_version_asset_index_and_new_index_fk(a
                 grid_level_name,space_code,'another-time','s3://source/new.tif' FROM partition_indexes WHERE output_id='index1'
             """,
         ):
-            with pytest.raises(LockNotAvailable), attempts._connect() as racing:
-                racing.execute("SET LOCAL lock_timeout='100ms'")
+            with pytest.raises(lock_timeout_error_type(attempts.dsn)), attempts._connect() as racing:
+                set_local_lock_timeout(racing, 100)
                 racing.execute(statement)
 
 

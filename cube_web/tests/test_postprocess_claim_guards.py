@@ -7,7 +7,7 @@ from threading import Event
 from uuid import uuid4
 
 import pytest
-from test_partition_dispatch_store import _batch, _enqueue
+from test_partition_dispatch_store import _batch, _enqueue, lock_timeout_error_type, set_local_lock_timeout
 from test_partition_dispatch_store import attempts as attempts
 from test_postprocess_dispatch import MANIFEST, POLICY, TARGET, _receipt
 
@@ -80,8 +80,6 @@ def test_quality_rejects_wrong_principal_version_rule_or_data_type(attempts, wro
 
 
 def test_quality_result_is_usable_only_during_the_same_current_run_and_claim(attempts):
-    from psycopg.errors import LockNotAvailable
-
     quality_lease = _quality_fixture(attempts)
     claim = _quality_claim(quality_lease)
     store = PostprocessDispatchStore(attempts)
@@ -92,8 +90,8 @@ def test_quality_result_is_usable_only_during_the_same_current_run_and_claim(att
     assert store.settle(lease, _receipt(lease, "SUCCEEDED"))
     with attempts._connect() as conn, conn.cursor() as cur:
         assert store.accepts_successful_result(cur, lease, claim=claim)
-        with pytest.raises(LockNotAvailable), attempts._connect() as racing:
-            racing.execute("SET LOCAL lock_timeout = '50ms'")
+        with pytest.raises(lock_timeout_error_type(attempts.dsn)), attempts._connect() as racing:
+            set_local_lock_timeout(racing, 50)
             racing.execute("UPDATE partition_quality_runs SET attempt_count = 2 WHERE quality_run_id = %s", (quality_lease.quality_run_id,))
     with attempts._connect() as conn:
         conn.execute("UPDATE partition_quality_runs SET attempt_count=2, claimed_at=now() WHERE quality_run_id=%s",
@@ -142,7 +140,7 @@ def test_submission_rechecks_claim_after_a_wait_on_the_reservation_row(attempts)
             assert entered.wait(timeout=3)
             assert not checked.wait(timeout=0.25)
             with attempts._connect() as conn:
-                conn.execute("SET LOCAL lock_timeout = '200ms'")
+                set_local_lock_timeout(conn, 200)
                 conn.execute("UPDATE partition_quality_runs SET claimed_at=now()-interval '6 minutes'")
         assert not result.result(timeout=3)
     assert checked.is_set()
@@ -171,7 +169,7 @@ def _ingest_fixture(attempts):
             INSERT INTO ingest_run_scenes (ingest_run_id,scene_id,partition_run_id,output_version,band_unit_ids,status,
                 idempotency_key,provenance,attempt_count)
             VALUES ('i1','s1','p1','v1','["b1"]'::jsonb,'running','i1-s1',
-                    jsonb_build_object('ingest_claim_token','test-claim','quality_run_id',%s::text),1)
+                    json_build_object('ingest_claim_token','test-claim','quality_run_id',%s::text)::jsonb,1)
             """,
             (quality.quality_run_id,),
         )

@@ -170,7 +170,8 @@ def test_forward_schema_upgrade_preserves_existing_unbudgeted_reservation(attemp
     # the row still has an accepted lease/reservation and no metered fields.
     with attempts._connect() as conn, conn.cursor() as cursor:
         cursor.execute("ALTER TABLE partition_dispatch_control DROP COLUMN resource_policy")
-        cursor.execute("ALTER TABLE partition_dispatch_queue DROP COLUMN slot_grant, DROP COLUMN resource_reservation")
+        cursor.execute("ALTER TABLE partition_dispatch_queue DROP COLUMN slot_grant")
+        cursor.execute("ALTER TABLE partition_dispatch_queue DROP COLUMN resource_reservation")
         conn.commit()
 
     start = Barrier(2)

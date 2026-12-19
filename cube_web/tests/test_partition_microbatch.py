@@ -79,11 +79,18 @@ def _submit(web, request, headers=None):
     return response.json()["task_id"]
 
 
+def _relation_exists(conn, name: str) -> bool:
+    return bool(conn.execute(
+        "SELECT count(*) FROM pg_catalog.pg_class c "
+        "JOIN pg_catalog.pg_namespace n ON n.oid = c.relnamespace "
+        "WHERE n.nspname = current_schema() AND c.relname = %s",
+        (name,),
+    ).fetchone()[0])
+
+
 def _eligible(attempts):
     with attempts._connect() as conn:
-        if conn.execute(
-            "SELECT to_regclass(current_schema() || '.partition_dispatch_microbatch_eligibility')",
-        ).fetchone()[0] is None:
+        if not _relation_exists(conn, "partition_dispatch_microbatch_eligibility"):
             return []
         return conn.execute(
             "SELECT task_id,owner,authority FROM partition_dispatch_microbatch_eligibility ORDER BY task_id",
@@ -150,9 +157,7 @@ def test_default_admission_and_unsigned_or_injected_identity_do_not_capture(atte
         admitted = _submit(web, payload)
     assert _eligible(attempts) == []
     with attempts._connect() as conn:
-        assert conn.execute(
-            "SELECT to_regclass(current_schema() || '.partition_dispatch_microbatch_plans')",
-        ).fetchone() == (None,)
+        assert not _relation_exists(conn, "partition_dispatch_microbatch_plans")
     assert attempts.get_attempt(admitted)["status"] == "queued"
 
 

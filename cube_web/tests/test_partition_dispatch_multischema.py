@@ -5,12 +5,13 @@ import json
 import os
 from collections.abc import Iterator
 from concurrent.futures import ThreadPoolExecutor
+from contextlib import contextmanager
 from dataclasses import dataclass
 from threading import Barrier
 from uuid import uuid4
 
 import pytest
-from test_partition_dispatch_store import _batch, _enqueue, _FakeRayJobs
+from test_partition_dispatch_store import _batch, _enqueue, _FakeRayJobs, dispatch_test_dsn
 
 from cube_web.services.partition_dispatch_store import PartitionDispatchQueueFull
 from cube_web.services.partition_dispatcher import PartitionDispatcher
@@ -22,6 +23,7 @@ from cube_web.services.partition_job_store import PostgresPartitionJobStore
 class Schemas:
     target: str
     fallback: str
+    raw_dsn: str
     dsn: str
     target_only_dsn: str
     fallback_dsn: str
@@ -35,22 +37,27 @@ def schemas() -> Iterator[Schemas]:
 
     import psycopg
     from psycopg import sql
-    from psycopg.conninfo import make_conninfo
 
     token = uuid4().hex
     # The target's mixed-case name also tests safe identifier quoting.
     target, fallback = f"Dispatch_{token}", f"dispatch_neighbor_{token}"
-    with psycopg.connect(raw_dsn, autocommit=True) as conn:
+    admin_dsn = dispatch_test_dsn(
+        raw_dsn, search_path="", lock_timeout_ms=1200, statement_timeout_ms=8000,
+    )
+    with psycopg.connect(admin_dsn, autocommit=True, connect_timeout=8) as conn:
         for name in (target, fallback):
             conn.execute(sql.SQL("CREATE SCHEMA {}").format(sql.Identifier(name)))
-        scoped = make_conninfo(
-            raw_dsn,
-            options=f'-c search_path="{target}",{fallback} -c lock_timeout=1200 -c statement_timeout=8000',
+        scoped = dispatch_test_dsn(
+            raw_dsn, search_path=f'"{target}",{fallback}', lock_timeout_ms=1200, statement_timeout_ms=8000,
         )
-        target_only = make_conninfo(raw_dsn, options=f'-c search_path="{target}"')
-        neighbor = make_conninfo(raw_dsn, options=f"-c search_path={fallback}")
+        target_only = dispatch_test_dsn(
+            raw_dsn, search_path=f'"{target}"', lock_timeout_ms=1200, statement_timeout_ms=8000,
+        )
+        neighbor = dispatch_test_dsn(
+            raw_dsn, search_path=fallback, lock_timeout_ms=1200, statement_timeout_ms=8000,
+        )
         try:
-            yield Schemas(target, fallback, scoped, target_only, neighbor)
+            yield Schemas(target, fallback, raw_dsn, scoped, target_only, neighbor)
         finally:
             for name in (target, fallback):
                 conn.execute(sql.SQL("DROP SCHEMA {} CASCADE").format(sql.Identifier(name)))
@@ -74,6 +81,35 @@ def _version(store):
         ).fetchone()
 
 
+def _object_exists(conn, schema: str, name: str) -> bool:
+    return bool(conn.execute(
+        "SELECT count(*) FROM pg_catalog.pg_class c "
+        "JOIN pg_catalog.pg_namespace n ON n.oid = c.relnamespace "
+        "WHERE n.nspname = %s AND c.relname = %s",
+        (schema, name),
+    ).fetchone()[0])
+
+
+class _IsolationStore(PostgresPartitionJobStore):
+    def __init__(self, dsn: str, isolation: str) -> None:
+        super().__init__(dsn)
+        self._isolation = isolation.upper()
+
+    def _connect(self):
+        base = super()._connect()
+        isolation = self._isolation
+
+        @contextmanager
+        def scoped():
+            with base as conn:
+                # SET TRANSACTION applies to the first statement in this new
+                # transaction and is portable across PostgreSQL and openGauss.
+                conn.execute(f"SET TRANSACTION ISOLATION LEVEL {isolation}")
+                yield conn
+
+        return scoped()
+
+
 def test_ready_schema_does_not_attempt_ddl_even_with_neighbor_objects_and_ddl_lock(schemas: Schemas) -> None:
     target, neighbor = _initialize(schemas)
     target_before, neighbor_before = _version(target), _version(neighbor)
@@ -90,19 +126,17 @@ def test_ready_schema_does_not_attempt_ddl_even_with_neighbor_objects_and_ddl_lo
 
 
 def test_empty_target_does_not_borrow_ready_fallback(schemas: Schemas) -> None:
-    from psycopg import sql
-
     neighbor = PostgresPartitionJobStore(schemas.fallback_dsn)
     neighbor.ensure_dispatch_schema()
     neighbor_before = _version(neighbor)
     target = PostgresPartitionJobStore(schemas.dsn)
-    local_attempts = sql.Identifier(schemas.target, "partition_job_attempts").as_string()
     with target._connect() as conn:
-        assert conn.execute("SELECT to_regclass(%s)", (local_attempts,)).fetchone() == (None,)
+        assert not _object_exists(conn, schemas.target, "partition_job_attempts")
+        assert _object_exists(conn, schemas.fallback, "partition_job_attempts")
         assert not target._schema_ready(conn)
     target.ensure_dispatch_schema()
     with target._connect() as conn:
-        assert conn.execute("SELECT to_regclass(%s)", (local_attempts,)).fetchone()[0] is not None
+        assert _object_exists(conn, schemas.target, "partition_job_attempts")
     assert _version(neighbor) == neighbor_before
 
 
@@ -127,10 +161,9 @@ def test_missing_local_markers_are_not_satisfied_by_later_schema(
         conn.execute(
             sql.SQL("DROP {} {}").format(sql.SQL(object_kind), sql.Identifier(schemas.target, object_name)),
         )
-        # The unqualified object is still visible through the later schema.
-        assert conn.execute("SELECT to_regclass(%s)", (object_name,)).fetchone()[0] is not None
-        missing = sql.Identifier(schemas.target, object_name).as_string()
-        assert conn.execute("SELECT to_regclass(%s)", (missing,)).fetchone() == (None,)
+        # The same-named fallback object still exists in the later schema.
+        assert _object_exists(conn, schemas.fallback, object_name)
+        assert not _object_exists(conn, schemas.target, object_name)
         if object_name == "partition_domain_schema_version":
             # The fallback has a valid version and must not make the target ready.
             assert conn.execute(
@@ -140,7 +173,7 @@ def test_missing_local_markers_are_not_satisfied_by_later_schema(
     fresh = PostgresPartitionJobStore(schemas.dsn)
     fresh.ensure_dispatch_schema()
     with target._connect() as conn:
-        assert conn.execute("SELECT to_regclass(%s)", (missing,)).fetchone()[0] is not None
+        assert _object_exists(conn, schemas.target, object_name)
     assert _version(neighbor) == neighbor_before
 
 
@@ -221,7 +254,6 @@ def test_missing_ingest_status_is_backfilled_before_setting_default(schemas: Sch
 
 @pytest.mark.parametrize("isolation", ["read committed", "repeatable read"])
 def test_two_schema_admission_and_first_poll_keep_single_atomic_winner(schemas: Schemas, isolation: str) -> None:
-    from psycopg.conninfo import make_conninfo
     from psycopg.errors import SerializationFailure
 
     target, neighbor = _initialize(schemas)
@@ -230,18 +262,16 @@ def test_two_schema_admission_and_first_poll_keep_single_atomic_winner(schemas: 
         _batch(neighbor, n)
     marker = _version(target)
     # The actual reservation transaction, not just the fixture, runs at this isolation.
-    isolation_option = isolation.replace(" ", "\\ ")
-    dsn = make_conninfo(
-        schemas.dsn,
-        options=f'-c search_path="{schemas.target}",{schemas.fallback} -c lock_timeout=1200 '
-        f'-c statement_timeout=8000 -c default_transaction_isolation={isolation_option}',
+    dsn = dispatch_test_dsn(
+        schemas.raw_dsn, search_path=f'"{schemas.target}",{schemas.fallback}',
+        lock_timeout_ms=1200, statement_timeout_ms=8000,
     )
-    with PostgresPartitionJobStore(dsn)._connect() as verification:
+    with _IsolationStore(dsn, isolation)._connect() as verification:
         assert verification.execute("SHOW transaction_isolation").fetchone() == (isolation,)
     simultaneous = Barrier(2)
 
     def admit(n):
-        worker = PostgresPartitionJobStore(dsn)
+        worker = _IsolationStore(dsn, isolation)
         simultaneous.wait(timeout=5)
         try:
             _enqueue(worker, n, limit=1)
@@ -260,7 +290,7 @@ def test_two_schema_admission_and_first_poll_keep_single_atomic_winner(schemas: 
 
     fake_ray = _FakeRayJobs()
     dispatcher = PartitionDispatcher(
-        PostgresPartitionJobStore(dsn), fake_ray,
+        _IsolationStore(dsn, isolation), fake_ray,
         max_active=1, lease_seconds=90, recheck_seconds=5,
     )
     first = dispatcher.step()
