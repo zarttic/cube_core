@@ -173,3 +173,23 @@ def test_prepare_execute_creates_extension_only_on_confirmed_database(monkeypatc
     output = capsys.readouterr().out
     assert '"mode": "execute"' in output
     assert '"ready": true' in output
+
+
+def test_prepare_execute_explains_initial_user_requirement_when_creation_is_denied(monkeypatch):
+    connection = _Connection(_Cursor())
+    _patch_psycopg(monkeypatch, connection)
+    monkeypatch.setattr(
+        script, "inspect_spatial_capability", lambda _conn: _report(available=True),
+    )
+    monkeypatch.setattr(
+        script,
+        "create_postgis_extension",
+        lambda _conn: (_ for _ in ()).throw(RuntimeError("permission denied: must be initial user")),
+    )
+
+    with pytest.raises(RuntimeError, match="initial user") as exc_info:
+        script.main([
+            "--postgres-dsn", "configured", "--execute", "--confirm-database", "cube_spatial46",
+        ])
+    assert "administrator" in str(exc_info.value)
+    assert "permission denied: must be initial user" in str(exc_info.value)

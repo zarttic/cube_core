@@ -60,7 +60,15 @@ def main(argv: list[str] | None = None) -> int:
                     "PostGIS extension is not available in the server extension directory; "
                     "install it on an isolated/target database first (the application does not install packages)"
                 )
-            create_postgis_extension(connection)
+            try:
+                create_postgis_extension(connection)
+            except Exception as exc:
+                raise RuntimeError(
+                    "failed to enable postgis on the confirmed database; connect as a database "
+                    "administrator/initial user (on openGauss, CREATE EXTENSION must be run by the "
+                    "initial user, for example omm via local socket) and retry: "
+                    f"{type(exc).__name__}: {exc}"
+                ) from exc
             report = inspect_spatial_capability(connection)
             mode = "execute"
         elif args.execute:

@@ -5,8 +5,9 @@ import json
 from typing import Any
 
 from grid_core.sdk import CubeEncoderSDK
-
+ 
 from cube_split.ingest.ray_ingest_job import cell_geometry_geojson
+from cube_split.ingest.spatial_capability import require_ingest_spatial_capability
 from cube_split.runtime_config import postgres_dsn
 
 ALTER_SQL = """
@@ -118,6 +119,7 @@ def main() -> int:
         if not args.execute:
             conn.rollback()
             return 0
+        require_ingest_spatial_capability(conn)
         try:
             with conn.cursor() as cur:
                 cur.execute(ALTER_SQL)

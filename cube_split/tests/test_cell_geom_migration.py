@@ -91,8 +91,9 @@ def test_preview_reads_and_rolls_back_without_schema_or_data_writes(monkeypatch)
 
 
 def test_execute_rolls_back_additive_alter_when_backfill_fails(monkeypatch):
+    capability_cursor = FakeCursor(fetchone=(True, 8))
     alter_cursor = FakeCursor()
-    conn = FakeConnection([alter_cursor])
+    conn = FakeConnection([capability_cursor, alter_cursor])
     monkeypatch.setattr(migration, "parse_args", lambda: SimpleNamespace(postgres_dsn="configured", execute=True))
     monkeypatch.setattr(migration, "_column_exists", lambda _conn: False)
     monkeypatch.setattr(migration, "_missing_cells", lambda _conn, column_exists: [("isea4h", 2, "39")])
@@ -102,9 +103,26 @@ def test_execute_rolls_back_additive_alter_when_backfill_fails(monkeypatch):
     with pytest.raises(ValueError, match="bad cell"):
         migration.main()
 
+    assert "pg_proc" in capability_cursor.calls[0][0]
     assert "ADD COLUMN IF NOT EXISTS cell_geom geometry(Polygon, 4326)" in alter_cursor.calls[0][0]
     assert conn.commits == 0
     assert conn.rollbacks == 1
+
+
+def test_execute_fails_before_alter_when_spatial_capability_is_missing(monkeypatch):
+    capability_cursor = FakeCursor(fetchone=(False, 0))
+    conn = FakeConnection([capability_cursor])
+    monkeypatch.setattr(migration, "parse_args", lambda: SimpleNamespace(postgres_dsn="configured", execute=True))
+    monkeypatch.setattr(migration, "_column_exists", lambda _conn: False)
+    monkeypatch.setattr(migration, "_missing_cells", lambda _conn, column_exists: [("geohash", 4, "wx4d")])
+    monkeypatch.setitem(sys.modules, "psycopg", SimpleNamespace(connect=lambda *args, **kwargs: conn))
+
+    with pytest.raises(RuntimeError, match="PostGIS spatial capability is required"):
+        migration.main()
+
+    all_sql = "\n".join(sql for cursor in conn.used for sql, _ in cursor.calls)
+    assert "ALTER TABLE" not in all_sql
+    assert conn.commits == 0
 
 
 def test_validate_rejects_wrong_polygon_point_count():
