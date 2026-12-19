@@ -1764,7 +1764,7 @@ class PostgresPartitionJobStore(PartitionJobStore):
         """
         if where:
             sql += " WHERE " + " AND ".join(where)
-        sql += " ORDER BY a.created_at DESC LIMIT %s OFFSET %s"
+        sql += " ORDER BY a.created_at DESC, a.task_id DESC LIMIT %s OFFSET %s"
         params.extend([limit, offset])
         with self._connect() as conn:
             with conn.cursor() as cur:

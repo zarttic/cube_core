@@ -10,11 +10,13 @@ from cube_web.services.quality_ingest_bridge import (
     AutoIngestPolicy,
     DatasetAutoIngestState,
     InMemoryQualityIngestBridge,
+    ManualIngestRejected,
     PartitionSceneOutput,
     _ensure_ingest_run,
     _ensure_ingest_scene,
     _insert_request,
     _require_domain_tables,
+    _require_latest_quality_approved,
     create_ingest_runs_after_quality,
     plan_ingest_requests,
 )
@@ -346,3 +348,25 @@ def test_auto_ingest_requires_a_fully_completed_partition_run() -> None:
     )
 
     assert created == 0
+
+
+def test_latest_quality_gate_accepts_complete_pass_or_warn_only() -> None:
+    for status in ("pass", "warn"):
+        gate = {"quality_run_id": "q-1", "status": status, "result_complete": True}
+        assert _require_latest_quality_approved(gate, dataset_id="dataset-a", output_version="output-v2") is gate
+    for status in ("fail", "error", "cancelled", "pending", "running"):
+        with pytest.raises(ManualIngestRejected, match=status):
+            _require_latest_quality_approved(
+                {"quality_run_id": "q-1", "status": status, "result_complete": True},
+                dataset_id="dataset-a", output_version="output-v2",
+            )
+
+
+def test_latest_quality_gate_rejects_incomplete_or_missing_latest_round() -> None:
+    with pytest.raises(ManualIngestRejected, match="complete"):
+        _require_latest_quality_approved(
+            {"quality_run_id": "q-1", "status": "pass", "result_complete": False},
+            dataset_id="dataset-a", output_version="output-v2",
+        )
+    with pytest.raises(ManualIngestRejected, match="requires a quality run"):
+        _require_latest_quality_approved(None, dataset_id="dataset-a", output_version="output-v2")

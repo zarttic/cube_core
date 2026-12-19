@@ -1702,7 +1702,7 @@ class OpenGaussDatasetManagementRepository:
             total = int(cursor.fetchone()["total"])
             cursor.execute(
                 f"SELECT {DELETION_COLUMN_LIST} FROM dataset_deletion_runs{where}"
-                " ORDER BY requested_at DESC LIMIT %s OFFSET %s",
+                " ORDER BY requested_at DESC, deletion_id DESC LIMIT %s OFFSET %s",
                 (*params, page_size, (page - 1) * page_size),
             )
             rows = cursor.fetchall()
@@ -1762,9 +1762,9 @@ class OpenGaussDatasetManagementRepository:
                                               AND EXISTS (SELECT 1 FROM ingest_run_scenes irs
                                                           WHERE irs.ingest_run_id=ir.ingest_run_id
                                                             AND irs.output_version=pd1.current_output_version))
-                              ORDER BY ir.created_at DESC LIMIT 1),'pending') AS ingest_status,
-                   COALESCE((SELECT pd.quality_status FROM partition_datasets pd WHERE pd.dataset_id=d.dataset_id),'pending') AS quality_status,
-                   COALESCE((SELECT pp.status FROM partition_publications pp WHERE pp.dataset_id=d.dataset_id ORDER BY pp.requested_at DESC LIMIT 1),'unpublished') AS publish_status,
+                               ORDER BY ir.created_at DESC, ir.ingest_run_id DESC LIMIT 1),'pending') AS ingest_status,
+                    COALESCE((SELECT pd.quality_status FROM partition_datasets pd WHERE pd.dataset_id=d.dataset_id),'pending') AS quality_status,
+                    COALESCE((SELECT pp.status FROM partition_publications pp WHERE pp.dataset_id=d.dataset_id ORDER BY pp.requested_at DESC, pp.publication_id DESC LIMIT 1),'unpublished') AS publish_status,
                    COALESCE((
                      SELECT json_agg(DISTINCT s.attributes->>'product_family')::jsonb
                      FROM scenes s WHERE s.dataset_id=d.dataset_id AND s.attributes ? 'product_family'
@@ -1805,13 +1805,13 @@ class OpenGaussDatasetManagementRepository:
             clauses.append("EXISTS (SELECT 1 FROM scenes fs WHERE fs.dataset_id=d.dataset_id AND fs.acquisition_time <= %s)")
             params.append(query.time_end)
         if query.ingest_status:
-            clauses.append("COALESCE((SELECT ir.status FROM ingest_runs ir WHERE ir.dataset_id=d.dataset_id ORDER BY ir.created_at DESC LIMIT 1),'pending')=%s")
+            clauses.append("COALESCE((SELECT ir.status FROM ingest_runs ir WHERE ir.dataset_id=d.dataset_id ORDER BY ir.created_at DESC, ir.ingest_run_id DESC LIMIT 1),'pending')=%s")
             params.append(query.ingest_status)
         if query.quality_status:
             clauses.append("COALESCE((SELECT pd.quality_status FROM partition_datasets pd WHERE pd.dataset_id=d.dataset_id),'pending')=%s")
             params.append(query.quality_status)
         if query.publish_status:
-            clauses.append("COALESCE((SELECT pp.status FROM partition_publications pp WHERE pp.dataset_id=d.dataset_id ORDER BY pp.requested_at DESC LIMIT 1),'unpublished')=%s")
+            clauses.append("COALESCE((SELECT pp.status FROM partition_publications pp WHERE pp.dataset_id=d.dataset_id ORDER BY pp.requested_at DESC, pp.publication_id DESC LIMIT 1),'unpublished')=%s")
             params.append(query.publish_status)
         return " AND ".join(clauses), tuple(params)
 
@@ -1827,24 +1827,28 @@ class OpenGaussDatasetManagementRepository:
         provenance_params = 6
         queries = {
             "scenes": "SELECT * FROM scenes WHERE dataset_id=%s ORDER BY acquisition_time DESC NULLS LAST,scene_id",
-            "assets": "SELECT sa.* FROM scene_assets sa JOIN scenes s ON s.scene_id=sa.scene_id WHERE s.dataset_id=%s ORDER BY sa.created_at DESC,sa.asset_id",
-            "bands": "SELECT sb.* FROM scene_bands sb JOIN scenes s ON s.scene_id=sb.scene_id WHERE s.dataset_id=%s ORDER BY sb.display_order,sb.band_code",
+            "assets": "SELECT sa.* FROM scene_assets sa JOIN scenes s ON s.scene_id=sa.scene_id WHERE s.dataset_id=%s ORDER BY sa.created_at DESC,sa.scene_id,sa.asset_id",
+            "bands": "SELECT sb.* FROM scene_bands sb JOIN scenes s ON s.scene_id=sb.scene_id WHERE s.dataset_id=%s ORDER BY sb.display_order,sb.scene_id,sb.asset_id,sb.band_code",
             "outputs": """
-                SELECT o.output_version,'executor-' || md5(o.task_id) AS partition_run_id,NULL::text AS scene_id,o.status,
-                       json_build_object('grid_type',o.grid_type,'grid_level',o.requested_grid_level,'partition_method',o.partition_method,'counts',o.counts::json)::jsonb AS details,
-                       o.created_at,COALESCE(o.completed_at,o.failed_at) AS updated_at,'partition_output' AS source_kind
-                  FROM partition_output_versions o JOIN datasets d ON d.dataset_id=o.dataset_id WHERE d.dataset_id=%s
-                UNION ALL SELECT prs.output_version,prs.partition_run_id,prs.scene_id,prs.status,prs.grid_config,prs.created_at,prs.updated_at,'scene_partition' FROM partition_run_scenes prs WHERE prs.dataset_id=%s
-                ORDER BY created_at DESC
+                SELECT * FROM (
+                  SELECT o.output_version,'executor-' || md5(o.task_id) AS partition_run_id,NULL::text AS scene_id,o.status,
+                         json_build_object('grid_type',o.grid_type,'grid_level',o.requested_grid_level,'partition_method',o.partition_method,'counts',o.counts::json)::jsonb AS details,
+                         o.created_at,COALESCE(o.completed_at,o.failed_at) AS updated_at,'partition_output' AS source_kind
+                    FROM partition_output_versions o JOIN datasets d ON d.dataset_id=o.dataset_id WHERE d.dataset_id=%s
+                  UNION ALL SELECT prs.output_version,prs.partition_run_id,prs.scene_id,prs.status,prs.grid_config,prs.created_at,prs.updated_at,'scene_partition' FROM partition_run_scenes prs WHERE prs.dataset_id=%s
+                ) output_rows
+                ORDER BY created_at DESC, output_version, source_kind, partition_run_id, COALESCE(scene_id,'')
             """,
             "grid": """
-                SELECT g.output_id,g.output_version,g.grid_type,g.grid_level,g.grid_level_name,g.space_code,g.bbox,g.geometry,g.created_at,'partition_grid_cell' AS source_kind
-                  FROM partition_grid_cells g JOIN datasets d ON d.dataset_id=g.dataset_id WHERE d.dataset_id=%s
-                UNION ALL SELECT 'partition-config:' || prs.partition_run_id || ':' || prs.scene_id,prs.output_version,
-                       prs.grid_config->>'grid_type',NULLIF(prs.grid_config->>'requested_grid_level','')::int,
-                       prs.grid_config->>'requested_grid_level_name',NULL::text,NULL::jsonb,NULL::jsonb,prs.created_at,'scene_grid_config'
-                  FROM partition_run_scenes prs WHERE prs.dataset_id=%s
-                ORDER BY created_at DESC
+                SELECT * FROM (
+                  SELECT g.output_id,g.output_version,g.grid_type,g.grid_level,g.grid_level_name,g.space_code,g.bbox,g.geometry,g.created_at,'partition_grid_cell' AS source_kind
+                    FROM partition_grid_cells g JOIN datasets d ON d.dataset_id=g.dataset_id WHERE d.dataset_id=%s
+                  UNION ALL SELECT 'partition-config:' || prs.partition_run_id || ':' || prs.scene_id,prs.output_version,
+                         prs.grid_config->>'grid_type',NULLIF(prs.grid_config->>'requested_grid_level','')::int,
+                         prs.grid_config->>'requested_grid_level_name',NULL::text,NULL::jsonb,NULL::jsonb,prs.created_at,'scene_grid_config'
+                    FROM partition_run_scenes prs WHERE prs.dataset_id=%s
+                ) grid_rows
+                ORDER BY created_at DESC, output_id, source_kind, output_version
             """,
             "tiles": """
                 SELECT t.output_id,t.output_version,t.source_asset_id,t.band_code,t.grid_type,t.grid_level,
@@ -1868,19 +1872,19 @@ class OpenGaussDatasetManagementRepository:
                       FROM partition_quality_runs q
                      WHERE q.dataset_id=t.dataset_id AND q.output_version=t.output_version
                      ORDER BY CASE WHEN q.quality_run_id=pd.current_quality_run_id THEN 1 ELSE 0 END DESC,
-                              q.quality_sequence DESC,q.created_at DESC
+                              q.quality_sequence DESC,q.created_at DESC,q.quality_run_id DESC
                      LIMIT 1
                   ) qr ON TRUE
                   JOIN datasets d ON d.dataset_id=t.dataset_id WHERE d.dataset_id=%s
-                ORDER BY created_at DESC
+                ORDER BY t.created_at DESC, t.output_id DESC
             """,
             "indexes": """
                 SELECT i.output_id,i.output_version,i.space_code,i.value_ref_uri,i.st_code,i.created_at,'partition_index' AS source_kind,NULL::jsonb AS provenance
                   FROM partition_indexes i JOIN datasets d ON d.dataset_id=i.dataset_id WHERE d.dataset_id=%s
-                ORDER BY created_at DESC
+                ORDER BY i.created_at DESC, i.output_id DESC
             """,
-            "ingest-records": "SELECT irs.*,irs.provenance->>'quality_run_id' AS quality_run_id,ir.dataset_id,ir.status AS run_status,ir.requested_by FROM ingest_run_scenes irs JOIN ingest_runs ir ON ir.ingest_run_id=irs.ingest_run_id WHERE ir.dataset_id=%s ORDER BY irs.updated_at DESC",
-            "quality": "SELECT q.* FROM partition_quality_runs q JOIN datasets d ON d.dataset_id=q.dataset_id WHERE d.dataset_id=%s ORDER BY q.created_at DESC",
+            "ingest-records": "SELECT irs.*,irs.provenance->>'quality_run_id' AS quality_run_id,ir.dataset_id,ir.status AS run_status,ir.requested_by FROM ingest_run_scenes irs JOIN ingest_runs ir ON ir.ingest_run_id=irs.ingest_run_id WHERE ir.dataset_id=%s ORDER BY irs.updated_at DESC,irs.ingest_run_id DESC,irs.scene_id DESC",
+            "quality": "SELECT q.* FROM partition_quality_runs q JOIN datasets d ON d.dataset_id=q.dataset_id WHERE d.dataset_id=%s ORDER BY q.created_at DESC,q.quality_sequence DESC,q.quality_run_id DESC",
             "publications": """
                 SELECT p.*,
                        COALESCE((SELECT json_agg(json_build_object(
@@ -1888,9 +1892,9 @@ class OpenGaussDatasetManagementRepository:
                        ) ORDER BY t.source_asset_id, t.band_code)
                        FROM partition_publication_targets t WHERE t.publication_id=p.publication_id), '[]'::json) AS targets
                   FROM partition_publications p JOIN datasets d ON d.dataset_id=p.dataset_id
-                 WHERE d.dataset_id=%s ORDER BY p.requested_at DESC
+                 WHERE d.dataset_id=%s ORDER BY p.requested_at DESC,p.publication_id DESC
             """,
-            "provenance": " UNION ALL ".join(provenance) + " ORDER BY created_at DESC",
+            "provenance": "SELECT * FROM (" + " UNION ALL ".join(provenance) + ") provenance_rows ORDER BY created_at DESC, relation_type, relation_id, COALESCE(scene_id,''), COALESCE(status,''), attributes::text",
         }
         if detail not in queries:
             raise ValueError(f"unknown dataset detail: {detail}")

@@ -23,6 +23,48 @@ class ManualIngestRejected(RuntimeError):
     pass
 
 
+_APPROVED_QUALITY_STATUSES = frozenset({"pass", "warn"})
+
+
+def _latest_quality_run(cur: Any, dataset_id: str, output_version: str) -> dict[str, Any] | None:
+    """Return the newest quality round for one dataset output, independent of status."""
+    cur.execute(
+        """
+        SELECT quality_run_id, output_version, quality_sequence, status, result_complete
+          FROM partition_quality_runs
+         WHERE dataset_id = %s AND output_version = %s
+         ORDER BY quality_sequence DESC, created_at DESC, quality_run_id DESC
+         LIMIT 1
+        """,
+        (dataset_id, output_version),
+    )
+    return cur.fetchone()
+
+
+def _require_latest_quality_approved(
+    latest: dict[str, Any] | None,
+    *,
+    dataset_id: str,
+    output_version: str,
+) -> dict[str, Any]:
+    if latest is None:
+        raise ManualIngestRejected(
+            f"manual ingest requires a quality run for the current output {output_version} of {dataset_id}"
+        )
+    status = str(latest.get("status") or "").lower()
+    if not bool(latest.get("result_complete")):
+        raise ManualIngestRejected(
+            f"manual ingest requires the latest quality run for {output_version} to be complete "
+            f"(status: {status or 'unknown'})"
+        )
+    if status not in _APPROVED_QUALITY_STATUSES:
+        raise ManualIngestRejected(
+            f"manual ingest requires the latest quality run for {output_version} to pass or warn "
+            f"(current status: {status or 'unknown'})"
+        )
+    return latest
+
+
 def request_manual_ingest_collection(partition_run_id: str, band_unit_ids: set[str], *, requested_by: str) -> dict[str, Any]:
     """Create ingest runs for exact quality-approved band units in one partition batch."""
     if not band_unit_ids:
@@ -32,17 +74,42 @@ def request_manual_ingest_collection(partition_run_id: str, band_unit_ids: set[s
         with tx.cursor(row_factory=dict_row) as cur:
             cur.execute(
                 """
-                SELECT g.band_unit_id, prs.scene_id, prs.dataset_id, prs.output_version,
-                       q.quality_run_id, q.status AS quality_status
+                SELECT DISTINCT prs.dataset_id, prs.output_version
                 FROM partition_data_unit_grid_status g
                 JOIN partition_run_scenes prs ON prs.partition_run_id=g.partition_run_id AND prs.scene_id=g.scene_id
                 JOIN partition_runs pr ON pr.partition_run_id=prs.partition_run_id AND pr.status='completed'
-                LEFT JOIN LATERAL (
-                  SELECT quality_run_id, status FROM partition_quality_runs
-                  WHERE dataset_id=prs.dataset_id AND output_version=prs.output_version
-                    AND status IN ('pass','warn') AND result_complete=true
-                  ORDER BY completed_at DESC NULLS LAST, created_at DESC LIMIT 1
-                ) q ON true
+                WHERE prs.partition_run_id=%s AND prs.status='completed'
+                  AND g.partition_status='completed' AND g.band_unit_id=ANY(%s)
+                ORDER BY prs.dataset_id, prs.output_version
+                """,
+                (partition_run_id, sorted(band_unit_ids)),
+            )
+            targets = cur.fetchall()
+            if not targets:
+                raise ManualIngestRejected("selected data units are not completed partition outputs")
+            for target in targets:
+                cur.execute(
+                    "SELECT 1 FROM partition_datasets WHERE dataset_id=%s FOR UPDATE",
+                    (target["dataset_id"],),
+                )
+            quality_by_target: dict[tuple[str, str], dict[str, Any]] = {}
+            for target in targets:
+                dataset_id = str(target["dataset_id"])
+                output_version = str(target.get("output_version") or "")
+                if not output_version:
+                    raise ManualIngestRejected("selected data units have no completed output version")
+                latest = _require_latest_quality_approved(
+                    _latest_quality_run(cur, dataset_id, output_version),
+                    dataset_id=dataset_id,
+                    output_version=output_version,
+                )
+                quality_by_target[(dataset_id, output_version)] = latest
+            cur.execute(
+                """
+                SELECT g.band_unit_id, prs.scene_id, prs.dataset_id, prs.output_version
+                FROM partition_data_unit_grid_status g
+                JOIN partition_run_scenes prs ON prs.partition_run_id=g.partition_run_id AND prs.scene_id=g.scene_id
+                JOIN partition_runs pr ON pr.partition_run_id=prs.partition_run_id AND pr.status='completed'
                 WHERE prs.partition_run_id=%s AND prs.status='completed'
                   AND g.partition_status='completed' AND g.quality_status IN ('pass','warn')
                   AND COALESCE(g.ingest_status, '') <> 'completed' AND g.band_unit_id=ANY(%s)
@@ -52,15 +119,19 @@ def request_manual_ingest_collection(partition_run_id: str, band_unit_ids: set[s
             rows = cur.fetchall()
         if not rows:
             raise ManualIngestRejected("selected data units are not completed partition outputs")
-        if any(row["quality_run_id"] is None for row in rows):
-            raise ManualIngestRejected("all selected data units must pass quality before ingest")
         if len(rows) != len(band_unit_ids):
             selected = {str(row["band_unit_id"]) for row in rows}
             missing = sorted(band_unit_ids - selected)
             raise ManualIngestRejected(f"selected band units are not eligible for ingest: {', '.join(missing)}")
         grouped: dict[tuple[str, str, str, str], set[str]] = {}
         for row in rows:
-            grouped.setdefault((str(row["dataset_id"]), str(row["output_version"]), str(row["quality_run_id"]), str(row["quality_status"])), set()).add(str(row["band_unit_id"]))
+            dataset_id = str(row["dataset_id"])
+            output_version = str(row["output_version"])
+            latest = quality_by_target[(dataset_id, output_version)]
+            grouped.setdefault(
+                (dataset_id, output_version, str(latest["quality_run_id"]), str(latest["status"])),
+                set(),
+            ).add(str(row["band_unit_id"]))
         created = 0
         for (dataset_id, output_version, quality_run_id, quality_status), selected in grouped.items():
             created += create_ingest_runs_after_quality(
@@ -72,44 +143,43 @@ def request_manual_ingest_collection(partition_run_id: str, band_unit_ids: set[s
 
 
 def request_manual_ingest(dataset_id: str, *, requested_by: str) -> dict[str, Any]:
-    """Queue the current quality-approved output only after an explicit action."""
+    """Queue the current output only when its latest quality round passed or warned."""
     store = require_open_gauss_domain_store()
     with store.transaction() as tx:
         with tx.cursor(row_factory=dict_row) as cur:
+            # Lock the managed dataset before reading the latest quality round so a
+            # concurrent allocation or completion cannot change the decision.
             cur.execute(
-                """
-                SELECT d.status,
-                       COALESCE(pd.current_output_version, d.current_output_version) AS output_version,
-                       q.quality_run_id, q.status AS quality_status
-                FROM datasets d
-                LEFT JOIN partition_datasets pd ON pd.dataset_id=d.dataset_id
-                LEFT JOIN LATERAL (
-                  SELECT quality_run_id, status FROM partition_quality_runs
-                  WHERE dataset_id=d.dataset_id
-                    AND output_version=COALESCE(pd.current_output_version, d.current_output_version)
-                    AND status IN ('pass','warn') AND result_complete=true
-                  ORDER BY completed_at DESC NULLS LAST, created_at DESC
-                  LIMIT 1
-                ) q ON true
-                WHERE d.dataset_id=%s
-                """,
+                "SELECT current_output_version FROM partition_datasets WHERE dataset_id=%s FOR UPDATE",
                 (dataset_id,),
             )
-            row = cur.fetchone()
-        if row is None:
-            raise ManualIngestRejected(f"dataset not found: {dataset_id}")
-        if row["status"] != "active" or not row["output_version"] or not row["quality_run_id"]:
-            raise ManualIngestRejected("manual ingest requires a current output that passed quality")
-        created = create_ingest_runs_after_quality(
-            tx,
-            quality_run_id=row["quality_run_id"],
-            dataset_id=dataset_id,
-            output_version=str(row["output_version"]),
-            quality_status=str(row["quality_status"]),
-            requested_by=requested_by,
-            manual=True,
-        )
-        return {"dataset_id": dataset_id, "output_version": str(row["output_version"]), "created": created}
+            managed = cur.fetchone()
+            cur.execute(
+                "SELECT status, current_output_version FROM datasets WHERE dataset_id=%s FOR UPDATE",
+                (dataset_id,),
+            )
+            dataset = cur.fetchone()
+            if dataset is None:
+                raise ManualIngestRejected(f"dataset not found: {dataset_id}")
+            output_version = (managed or {}).get("current_output_version") or dataset.get("current_output_version")
+            if str(dataset.get("status") or "") != "active" or not output_version:
+                raise ManualIngestRejected("manual ingest requires a current output that passed quality")
+            output_version = str(output_version)
+            latest = _require_latest_quality_approved(
+                _latest_quality_run(cur, dataset_id, output_version),
+                dataset_id=dataset_id,
+                output_version=output_version,
+            )
+            created = create_ingest_runs_after_quality(
+                tx,
+                quality_run_id=UUID(str(latest["quality_run_id"])),
+                dataset_id=dataset_id,
+                output_version=output_version,
+                quality_status=str(latest["status"]).lower(),
+                requested_by=requested_by,
+                manual=True,
+            )
+            return {"dataset_id": dataset_id, "output_version": output_version, "created": created}
 
 
 @dataclass(frozen=True)
