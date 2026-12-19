@@ -18,6 +18,7 @@ from grid_core.sdk import CubeEncoderSDK, GridAddress
 from shapely.geometry import Polygon, shape
 
 from cube_split import runtime_config
+from cube_split.ingest.spatial_capability import require_ingest_spatial_capability
 from cube_split.jobs.ray_partition_core import _local_file_identity, _object_identity, _read_identity_sidecar, _write_identity_sidecar
 from cube_split.logging_config import configure_logging
 from cube_split.tile_probe import TileProbeMetric, report_tile_metrics
@@ -198,6 +199,7 @@ def ensure_tables(conn: sqlite3.Connection) -> None:
 
 
 def ensure_tables_postgres(conn: Any) -> None:
+    require_ingest_spatial_capability(conn)
     with conn.cursor() as cur:
         cur.execute(
             """

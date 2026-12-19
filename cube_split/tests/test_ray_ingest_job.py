@@ -592,8 +592,11 @@ def test_ensure_tables_postgres_uses_additive_polygon_migration():
         def __exit__(self, exc_type, exc, tb):
             return False
 
-        def execute(self, sql):
+        def execute(self, sql, params=None):
             self.sql.append(sql)
+
+        def fetchone(self):
+            return (True, 8)
 
     class FakeConn:
         def __init__(self):
