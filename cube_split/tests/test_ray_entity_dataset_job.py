@@ -3,9 +3,12 @@
 from __future__ import annotations
 
 import os
+import re
 import sys
 import time
 from datetime import UTC, datetime
+from hashlib import sha256 as hash_sha256
+from pathlib import Path
 from types import SimpleNamespace
 
 import pytest
@@ -30,6 +33,7 @@ from cube_split.jobs.ray_entity_dataset_job import (
     run_dataset_on_ray,
     run_entity_dataset_jobs,
 )
+from cube_split.partition_timing import entity_compute_window
 
 
 class _FakeRay:
@@ -1718,6 +1722,206 @@ def test_entity_worker_naive_acquisition_time_is_utc_not_machine_local(monkeypat
     index = result["indexes"][0]
     assert index["acquisition_time"] == "2026-07-21T01:30:00"
     assert index["time_bucket"] == "20260721"
+
+def _run_timed_entity_worker(monkeypatch, tmp_path, *, stream: bool):
+    source_path = tmp_path / f"timed-source-{stream}.tif"
+    _write_entity_source(source_path, 2)
+    source_bytes = source_path.read_bytes()
+    digest = hash_sha256(source_bytes).hexdigest()
+    size = len(source_bytes)
+    geometry = {
+        "type": "Polygon",
+        "coordinates": [[[0.0, 0.0], [1.0, 0.0], [1.0, 1.0], [0.0, 1.0], [0.0, 0.0]]],
+    }
+    cells = [
+        {
+            "grid_type": "isea4h", "grid_level": 6, "space_code": f"cell-{index:02d}",
+            "topology_code": None, "bbox": [0.0, 0.0, 1.0, 1.0],
+            "center": [0.5, 0.5], "geometry": geometry,
+        }
+        for index in range(2)
+    ]
+    bands = [
+        {
+            "source_asset_id": "asset-w", "band_code": f"B{index + 1:02d}",
+            "attributes": {"band_unit_id": f"unit-{index + 1}", "source_band_index": index + 1},
+        }
+        for index in range(2)
+    ]
+    payload = {
+        "dataset": {
+            "dataset_id": "dataset-timed",
+            "data_type": "optical",
+            "assets": [{
+                "source_asset_id": "asset-w", "cog_uri": "s3://cube/source/source.tif",
+                "checksum": digest, "bbox": [0.0, 0.0, 1.0, 1.0],
+                "time_start": "2026-07-21T07:15:25+08:00",
+            }],
+            "bands": bands,
+        },
+        "task_id": "task-timed",
+        "output_version": "version-1",
+        "grid_type": "isea4h",
+        "requested_grid_level": 6,
+        "cover_mode": "intersect",
+        "max_cells_per_asset": 0,
+        "time_granularity": "day",
+        "max_observations": None,
+        "ray_address": "ray-address",
+        "entity_cover_cells": cells,
+        "entity_upload_workers": 1,
+        "entity_minio_parallel_uploads": 1,
+    }
+    monkeypatch.setenv("CUBE_ENTITY_READ_BLOCK_PIXELS", "4" if stream else "100000")
+    monkeypatch.setenv("CUBE_ENTITY_TILE_TMP_DIR", str(tmp_path / "entity_tiles"))
+    monkeypatch.setenv("CUBE_SOURCE_CACHE_DIR", str(tmp_path / "cache"))
+
+    stored: dict[str, bytes] = {}
+    excluded_events: list[tuple[str, datetime]] = []
+    included_events: list[tuple[str, datetime]] = []
+    excluded_sleep = 0.004
+    included_sleep = 0.005
+
+    def sleep_event(target, label: str, seconds: float) -> None:
+        started = datetime.now(UTC)
+        time.sleep(seconds)
+        finished = datetime.now(UTC)
+        target.append((label, started + (finished - started) / 2))
+
+    class _TimedMinio:
+        def __init__(self, *_args, **_kwargs) -> None:
+            pass
+
+        def stat_object(self, _bucket, key):
+            sleep_event(excluded_events, "stat", excluded_sleep)
+            raise _MissingMinioObject(key)
+
+        def put_object(self, bucket, key, data, _length, **_kwargs):
+            sleep_event(excluded_events, "upload", excluded_sleep)
+            stored[f"s3://{bucket}/{key}"] = data.getvalue()
+
+        def fput_object(self, bucket, key, path, **_kwargs):
+            sleep_event(excluded_events, "upload", excluded_sleep)
+            stored[f"s3://{bucket}/{key}"] = Path(path).read_bytes()
+
+    def fake_cache_source_cog(_uri, _cache_dir, _client, _bucket, *, metrics=None):
+        if metrics is not None:
+            metrics["cache_hit"] = True
+            metrics["download_elapsed_sec"] = 0.0
+        sleep_event(excluded_events, "source_cache", excluded_sleep)
+        return source_path
+
+    def fake_sha256_file_cached(_path):
+        sleep_event(excluded_events, "source_checksum", excluded_sleep)
+        return digest, size, False
+
+    original_sha256_file = entity_module._sha256_file
+
+    def slow_sha256_file(path):
+        sleep_event(excluded_events, "tile_checksum", excluded_sleep)
+        return original_sha256_file(path)
+
+    original_sha256 = entity_module.sha256
+
+    def slow_sha256(data=b""):
+        if isinstance(data, (bytes, bytearray)) and bytes(data[:4]) in (b"II*\x00", b"MM\x00*"):
+            sleep_event(excluded_events, "tile_checksum", excluded_sleep)
+        return original_sha256(data)
+
+    original_write_tile = entity_module._write_entity_tile_band
+
+    def slow_write_tile(*args, **kwargs):
+        sleep_event(included_events, "tile_compute", included_sleep)
+        return original_write_tile(*args, **kwargs)
+
+    sdk = _EntityWorkerSDK()
+    monkeypatch.setattr("grid_core.sdk.CubeEncoderSDK", lambda: sdk)
+    monkeypatch.setattr(
+        "cube_split.runtime_config.minio_settings",
+        lambda: SimpleNamespace(
+            endpoint="localhost:9000", access_key="key", secret_key="secret", bucket="cube", secure=False,
+        ),
+    )
+    monkeypatch.setattr("minio.Minio", _TimedMinio)
+    monkeypatch.setattr("cube_split.jobs.ray_partition_core.cache_source_cog", fake_cache_source_cog)
+    monkeypatch.setattr(entity_module, "_sha256_file_cached", fake_sha256_file_cached)
+    monkeypatch.setattr(entity_module, "_sha256_file", slow_sha256_file)
+    monkeypatch.setattr(entity_module, "sha256", slow_sha256)
+    monkeypatch.setattr(entity_module, "_write_entity_tile_band", slow_write_tile)
+
+    result = entity_module._execute_raster_dataset(payload)
+    return result, stored, excluded_events, included_events
+
+
+@pytest.mark.parametrize("stream", [False, True])
+def test_entity_worker_records_only_local_compute_intervals(monkeypatch, tmp_path, stream) -> None:
+    import rasterio
+
+    result, stored, excluded_events, included_events = _run_timed_entity_worker(
+        monkeypatch, tmp_path, stream=stream,
+    )
+    worker = result["timings"]["worker"]
+    assert worker["scope"] == "raster_worker"
+    assert worker["attributes"]["partition_method"] == "entity"
+    intervals = worker["attributes"]["entity_compute_intervals"]
+    assert isinstance(intervals, list) and intervals
+
+    worker_start = datetime.fromisoformat(worker["started_at"].replace("Z", "+00:00"))
+    worker_finish = datetime.fromisoformat(worker["finished_at"].replace("Z", "+00:00"))
+    parsed: list[tuple[datetime, datetime]] = []
+    for start_text, end_text in intervals:
+        assert re.fullmatch(r"\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}\.\d{6}Z", start_text)
+        assert re.fullmatch(r"\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}\.\d{6}Z", end_text)
+        start = datetime.fromisoformat(start_text.replace("Z", "+00:00"))
+        end = datetime.fromisoformat(end_text.replace("Z", "+00:00"))
+        assert start.utcoffset() is not None and start.utcoffset().total_seconds() == 0.0
+        assert end.utcoffset() is not None and end.utcoffset().total_seconds() == 0.0
+        assert start < end
+        assert worker_start <= start and end <= worker_finish
+        parsed.append((start, end))
+
+    assert [label for label, _ in included_events] == ["tile_compute"] * 4
+    covered_by: list[int] = []
+    for label, midpoint in included_events:
+        matches = [index for index, (start, end) in enumerate(parsed) if start <= midpoint <= end]
+        assert matches, f"included {label} was not covered"
+        covered_by.append(matches[0])
+    assert len(set(covered_by)) == 4
+    assert {"source_cache", "source_checksum", "tile_checksum", "stat", "upload"} <= {
+        label for label, _ in excluded_events
+    }
+    for label, midpoint in excluded_events:
+        assert not any(start <= midpoint <= end for start, end in parsed), f"excluded {label} was covered"
+
+    window = entity_compute_window([worker])
+    assert window is not None
+    window_start, window_finish, union_seconds = window
+    assert window_start == min(start for start, _ in parsed)
+    assert window_finish == max(end for _, end in parsed)
+    assert union_seconds > 0.0
+    assert union_seconds < (window_finish - window_start).total_seconds()
+
+    phases = worker["phases"]
+    for phase in (
+        "entity.tile_open", "entity.tile_read", "entity.tile_geometry",
+        "entity.tile_mask", "entity.tile_data_write", "entity.tile_close",
+    ):
+        assert phases[phase]["count"] >= 1
+    assert worker["elapsed_sec"] >= 0.0
+
+    assert len(result["tiles"]) == 4
+    assert len(result["indexes"]) == 4
+    assert len(result["grid_cells"]) == 2
+    assert len(stored) == 4
+    for tile in result["tiles"]:
+        assert tile["tile_kind"] == "entity_file"
+        payload = stored[tile["tile_uri"]]
+        assert len(payload) == tile["byte_size"]
+        assert hash_sha256(payload).hexdigest() == tile["checksum"]
+        with rasterio.MemoryFile(payload) as memory:
+            with memory.open() as dataset:
+                assert (dataset.width, dataset.height) == (tile["width"], tile["height"])
+                assert dataset.count == 1
 
 
 def test_entity_batch_timing_records_once_with_budget_peak_and_completed_tasks(monkeypatch) -> None:

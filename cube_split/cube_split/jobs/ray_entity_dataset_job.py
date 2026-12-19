@@ -13,6 +13,7 @@ import json
 import logging
 import math
 import os
+from contextlib import nullcontext
 from datetime import UTC, datetime
 from hashlib import sha256
 from io import BytesIO
@@ -804,24 +805,25 @@ def _stream_entity_tile(
     dest_profile = _entity_tile_profile(source, dest_window, profile)
     path.parent.mkdir(parents=True, exist_ok=True)
     try:
-        with rasterio.Env(GDAL_TIFF_INTERNAL_MASK="YES"):
-            open_started = perf_counter()
-            destination = rasterio.open(path, "w", **dest_profile)
-            _record_entity_phase(timing, "entity.tile_open", open_started)
-            try:
-                _write_entity_tile_band(
-                    destination,
-                    source=source,
-                    geometry=geometry,
-                    dest_window=dest_window,
-                    source_band_index=source_band_index,
-                    block_pixels=block_pixels,
-                    timing=timing,
-                )
-            finally:
-                close_started = perf_counter()
-                destination.close()
-                _record_entity_phase(timing, "entity.tile_close", close_started)
+        with (timing.compute_interval() if timing is not None else nullcontext()):
+            with rasterio.Env(GDAL_TIFF_INTERNAL_MASK="YES"):
+                open_started = perf_counter()
+                destination = rasterio.open(path, "w", **dest_profile)
+                _record_entity_phase(timing, "entity.tile_open", open_started)
+                try:
+                    _write_entity_tile_band(
+                        destination,
+                        source=source,
+                        geometry=geometry,
+                        dest_window=dest_window,
+                        source_band_index=source_band_index,
+                        block_pixels=block_pixels,
+                        timing=timing,
+                    )
+                finally:
+                    close_started = perf_counter()
+                    destination.close()
+                    _record_entity_phase(timing, "entity.tile_close", close_started)
     except BaseException:
         path.unlink(missing_ok=True)
         raise
@@ -844,29 +846,30 @@ def _encode_entity_tile(
 
     dest_profile = _entity_tile_profile(source, dest_window, profile)
     try:
-        with rasterio.Env(GDAL_TIFF_INTERNAL_MASK="YES"):
-            with MemoryFile() as memory:
-                open_started = perf_counter()
-                destination = memory.open(**dest_profile)
-                _record_entity_phase(timing, "entity.tile_open", open_started)
-                try:
-                    _write_entity_tile_band(
-                        destination,
-                        source=source,
-                        geometry=geometry,
-                        dest_window=dest_window,
-                        source_band_index=source_band_index,
-                        block_pixels=block_pixels,
-                        timing=timing,
-                    )
-                finally:
-                    close_started = perf_counter()
-                    destination.close()
-                    _record_entity_phase(timing, "entity.tile_close", close_started)
-                read_started = perf_counter()
-                payload = memory.read()
-                _record_entity_phase(timing, "entity.tile_memory_read", read_started)
-                return payload
+        with (timing.compute_interval() if timing is not None else nullcontext()):
+            with rasterio.Env(GDAL_TIFF_INTERNAL_MASK="YES"):
+                with MemoryFile() as memory:
+                    open_started = perf_counter()
+                    destination = memory.open(**dest_profile)
+                    _record_entity_phase(timing, "entity.tile_open", open_started)
+                    try:
+                        _write_entity_tile_band(
+                            destination,
+                            source=source,
+                            geometry=geometry,
+                            dest_window=dest_window,
+                            source_band_index=source_band_index,
+                            block_pixels=block_pixels,
+                            timing=timing,
+                        )
+                    finally:
+                        close_started = perf_counter()
+                        destination.close()
+                        _record_entity_phase(timing, "entity.tile_close", close_started)
+                    read_started = perf_counter()
+                    payload = memory.read()
+                    _record_entity_phase(timing, "entity.tile_memory_read", read_started)
+                    return payload
     except OSError as exc:
         raise RuntimeError(f"entity tile encode failed: {exc}") from None
 
@@ -1252,7 +1255,7 @@ def _entity_cover_cells(
             timing.add_counter("grid_cover_cache_hit_count")
             return cached
         sdk = CubeEncoderSDK()
-        with timing.phase("grid.cover"):
+        with timing.phase("grid.cover", compute=True):
             covered = sdk.cover(
                 grid_type=grid_type,
                 requested_grid_level=int(requested_grid_level),
@@ -1404,7 +1407,7 @@ def _execute_raster_dataset(value: dict[str, Any]) -> dict[str, Any]:
     grid_type = value["grid_type"]
     requested_grid_level = int(value["requested_grid_level"])
     entity = grid_type == "isea4h"
-    timing = TimingRecorder("raster_worker")
+    timing = TimingRecorder("raster_worker", capture_compute_intervals=True)
     timing.set_attribute("partition_method", "entity" if entity else "logical")
     timing.set_attribute("worker_hostname", socket.gethostname())
     timing.set_attribute("grid_type", grid_type)
@@ -1438,15 +1441,15 @@ def _execute_raster_dataset(value: dict[str, Any]) -> dict[str, Any]:
         timing.add_counter("source_checksum_cache_hit_count" if checksum_cache_hit else "source_checksum_cache_miss_count")
         if actual_source_checksum != asset["checksum"]:
             raise ValueError("source COG checksum does not match the strict loader contract")
-        open_started = perf_counter()
-        source = rasterio.open(local_path)
-        timing.add_phase("source.raster_open", perf_counter() - open_started)
+        with timing.phase("source.raster_open", compute=True):
+            source = rasterio.open(local_path)
         with source:
             bounds = source.bounds
             if source.crs and str(source.crs).upper() != "EPSG:4326":
-                source_bbox = _normalize_wgs84_bbox(transform_bounds(
-                    source.crs, "EPSG:4326", bounds.left, bounds.bottom, bounds.right, bounds.top,
-                ))
+                with timing.compute_interval():
+                    source_bbox = _normalize_wgs84_bbox(transform_bounds(
+                        source.crs, "EPSG:4326", bounds.left, bounds.bottom, bounds.right, bounds.top,
+                    ))
             else:
                 source_bbox = _normalize_wgs84_bbox([
                     bounds.left, bounds.bottom, bounds.right, bounds.top,
@@ -1468,7 +1471,7 @@ def _execute_raster_dataset(value: dict[str, Any]) -> dict[str, Any]:
                     if source_bbox[0] >= source_bbox[2] or source_bbox[1] >= source_bbox[3]:
                         continue
                 try:
-                    with timing.phase("grid.cover"):
+                    with timing.phase("grid.cover", compute=True):
                         covered = sdk.cover(
                             grid_type=grid_type,
                             requested_grid_level=requested_grid_level,
@@ -1488,11 +1491,12 @@ def _execute_raster_dataset(value: dict[str, Any]) -> dict[str, Any]:
             for cell in covered:
                 timing.add_counter("grid_cell_count")
                 if source.crs and str(source.crs).upper() != "EPSG:4326":
-                    cell_bounds = transform_bounds("EPSG:4326", source.crs, *cell.bbox)
+                    with timing.compute_interval():
+                        cell_bounds = transform_bounds("EPSG:4326", source.crs, *cell.bbox)
                 else:
                     cell_bounds = tuple(cell.bbox)
                 try:
-                    with timing.phase("grid.window_calculation"):
+                    with timing.phase("grid.window_calculation", compute=True):
                         window = intersection(
                             from_bounds(*cell_bounds, transform=source.transform).round_offsets().round_lengths(),
                             Window(0, 0, source.width, source.height),
@@ -1514,7 +1518,7 @@ def _execute_raster_dataset(value: dict[str, Any]) -> dict[str, Any]:
                     space_code=cell.space_code,
                     topology_code=cell.topology_code,
                 )
-                with timing.phase("grid.geometry"):
+                with timing.phase("grid.geometry", compute=True):
                     cell_geometry = cell.geometry or sdk.code_to_geometry(address=address)
                 cells.setdefault(
                     cell_key,
@@ -1565,8 +1569,9 @@ def _execute_raster_dataset(value: dict[str, Any]) -> dict[str, Any]:
                     # Entity batch tasks always take this branch.
                     geometry = cell_geometry
                     if source.crs and str(source.crs).upper() != "EPSG:4326":
-                        geometry = transform_geom("EPSG:4326", source.crs, geometry)
-                    with timing.phase("entity.tile_window"):
+                        with timing.compute_interval():
+                            geometry = transform_geom("EPSG:4326", source.crs, geometry)
+                    with timing.phase("entity.tile_window", compute=True):
                         dest_window = intersection(
                             geometry_window(source, [geometry]).round_offsets().round_lengths(),
                             Window(0, 0, source.width, source.height),
