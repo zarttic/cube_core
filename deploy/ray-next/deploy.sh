@@ -17,6 +17,8 @@ set -euo pipefail
 #   MICROBATCH_CA_FILE CA cert mounted at /etc/cube-mb53/ca.crt
 #   CLEAN_TEST_PROFILE=1 remove microbatch profile/CA mounts + test secrets
 #                     (renders the base clean workers-only RayCluster)
+#   ALLOW_POD_ROLLOUT=1 required for spec changes while pods exist; deletes
+#                     only this RayCluster's pods so KubeRay v1.2.2 recreates them
 : "${IMAGE:?set IMAGE to the cube-ray-next runtime image reference}"
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 export KUBECONFIG="${KUBECONFIG:-$HOME/.kube/cube-kubeconfig}"
@@ -160,6 +162,16 @@ SPEC_CHANGED=0
 if [ -z "$BEFORE_SPEC_HASH" ] || [ "$BEFORE_SPEC_HASH" != "$AFTER_SPEC_HASH" ]; then
   SPEC_CHANGED=1
 fi
+# KubeRay v1.2.2 keeps Running pods even after their templates change. Never
+# report success against stale pods: require an explicit rollout approval.
+if [ "$SPEC_CHANGED" = "1" ] && [ -n "$OLD_HEAD_UID" ]; then
+  if [ "${ALLOW_POD_ROLLOUT:-0}" = "1" ]; then
+    kubectl -n "$NAMESPACE" delete pods -l "ray.io/cluster=$CLUSTER" --wait=false >/dev/null
+  else
+    echo "RayCluster spec changed while cube-ray-next pods exist; KubeRay v1.2.2 does not roll pods automatically. Drain jobs and rerun with ALLOW_POD_ROLLOUT=1." >&2
+    exit 1
+  fi
+fi
 
 # Wait for the head pod to become Ready (KubeRay head + injected autoscaler).
 HEAD_POD=""
@@ -171,9 +183,11 @@ for _ in $(seq 1 150); do
     if [ "$SPEC_CHANGED" = "1" ] && [ -n "$OLD_HEAD_UID" ] && [ "$POD_UID" = "$OLD_HEAD_UID" ]; then
       continue
     fi
+    DELETING="$(kubectl -n "$NAMESPACE" get pod "$NAME" -o jsonpath='{.metadata.deletionTimestamp}' 2>/dev/null || true)"
+    POD_IMAGE="$(kubectl -n "$NAMESPACE" get pod "$NAME" -o jsonpath='{.spec.containers[?(@.name=="ray-head")].image}' 2>/dev/null || true)"
     PHASE="$(kubectl -n "$NAMESPACE" get pod "$NAME" -o jsonpath='{.status.phase}' 2>/dev/null || true)"
     READY="$(kubectl -n "$NAMESPACE" get pod "$NAME" -o jsonpath='{range .status.containerStatuses[*]}{.name}={.ready} {end}' 2>/dev/null || true)"
-    if [ "$PHASE" = "Running" ] && [[ "$READY" == *"ray-head=true"* ]]; then
+    if [ -z "$DELETING" ] && [ "$POD_IMAGE" = "$IMAGE" ] && [ "$PHASE" = "Running" ] && [[ "$READY" == *"ray-head=true"* ]]; then
       HEAD_POD="$NAME"
       break
     fi
@@ -204,6 +218,29 @@ done
 if [[ -z "$SESSION" || "$RAY_VERSION" != 2.55.* ]]; then
   echo "$CLUSTER is not a live Ray 2.55 dashboard (session=$SESSION version=$RAY_VERSION)" >&2
   exit 1
+fi
+
+if [ "${CLEAN_TEST_PROFILE:-0}" = "1" ]; then
+  GROUPS="$(kubectl -n "$NAMESPACE" get raycluster "$CLUSTER" -o jsonpath='{range .spec.workerGroupSpecs[*]}{.groupName} {end}')"
+  if [[ "$GROUPS" == *"microbatch-workers"* ]]; then
+    echo "clean profile still contains microbatch-workers group" >&2
+    exit 1
+  fi
+  if kubectl -n "$NAMESPACE" get secret cube-ray-next-microbatch-env >/dev/null 2>&1; then
+    echo "test microbatch secret still exists" >&2
+    exit 1
+  fi
+  kubectl -n "$NAMESPACE" exec "$HEAD_POD" -c ray-head -- python - <<'PY'
+import os
+forbidden = ["CUBE_WEB_POSTGRES_DSN", "CUBE_WEB_MINIO_ACCESS_KEY", "CUBE_WEB_MINIO_SECRET_KEY",
+             "CUBE_WEB_MICROBATCH_RUNNER", "CUBE_GROUP_RAY_BEARER_TOKEN",
+             "CUBE_GROUP_SOURCE_MINIO_ACCESS_KEY", "CUBE_GROUP_SOURCE_MINIO_SECRET_KEY"]
+present = [key for key in forbidden if os.environ.get(key)]
+assert not present, f"head still has test profile env: {present}"
+assert not os.path.exists("/etc/cube-mb53/ca.crt"), "test CA mount remains"
+assert not os.path.exists("/etc/cube-ray-next/ca.crt"), "jobs CA mount remains"
+print("CLEAN_PROFILE_OK")
+PY
 fi
 
 # Render the ClusterIP proxy Deployment/Service using the same image.
@@ -343,16 +380,19 @@ PY
 # Wait for the clean min=1 worker and verify SA, token isolation, packages.
 WORKER_POD=""
 for _ in $(seq 1 120); do
-  WORKER_POD="$(kubectl -n "$NAMESPACE" get pods \
+  for NAME in $(kubectl -n "$NAMESPACE" get pods \
     -l "ray.io/cluster=$CLUSTER,ray.io/node-type=worker,ray.io/group=workers" \
-    -o jsonpath='{.items[0].metadata.name}' 2>/dev/null || true)"
-  if [ -n "$WORKER_POD" ]; then
-    PHASE="$(kubectl -n "$NAMESPACE" get pod "$WORKER_POD" -o jsonpath='{.status.phase}' 2>/dev/null || true)"
-    READY="$(kubectl -n "$NAMESPACE" get pod "$WORKER_POD" -o jsonpath='{.status.containerStatuses[0].ready}' 2>/dev/null || true)"
-    if [ "$PHASE" = "Running" ] && [ "$READY" = "true" ]; then
+    -o jsonpath='{range .items[*]}{.metadata.name} {end}' 2>/dev/null || true); do
+    DELETING="$(kubectl -n "$NAMESPACE" get pod "$NAME" -o jsonpath='{.metadata.deletionTimestamp}' 2>/dev/null || true)"
+    POD_IMAGE="$(kubectl -n "$NAMESPACE" get pod "$NAME" -o jsonpath='{.spec.containers[0].image}' 2>/dev/null || true)"
+    PHASE="$(kubectl -n "$NAMESPACE" get pod "$NAME" -o jsonpath='{.status.phase}' 2>/dev/null || true)"
+    READY="$(kubectl -n "$NAMESPACE" get pod "$NAME" -o jsonpath='{.status.containerStatuses[0].ready}' 2>/dev/null || true)"
+    if [ -z "$DELETING" ] && [ "$POD_IMAGE" = "$IMAGE" ] && [ "$PHASE" = "Running" ] && [ "$READY" = "true" ]; then
+      WORKER_POD="$NAME"
       break
     fi
-  fi
+  done
+  if [ -n "$WORKER_POD" ]; then break; fi
   sleep 3
 done
 if [ -z "$WORKER_POD" ]; then
