@@ -3115,6 +3115,23 @@ def _attempt_runner_result(attempt: dict[str, Any]) -> dict[str, Any] | None:
     return result if isinstance(result, dict) else None
 
 
+def _dataset_scene_ids(dataset: dict[str, Any]) -> list[str]:
+    """Return the scene ids declared by one runner_result dataset entry."""
+    scene_ids: list[str] = []
+    entries = dataset.get("scenes")
+    if isinstance(entries, list):
+        for entry in entries:
+            if not isinstance(entry, dict):
+                continue
+            scene_id = str(entry.get("scene_id") or entry.get("scene_key") or "").strip()
+            if scene_id:
+                scene_ids.append(scene_id)
+    scene_id = str(dataset.get("scene_id") or "").strip()
+    if scene_id:
+        scene_ids.append(scene_id)
+    return scene_ids
+
+
 def _partition_scene_count(result: dict[str, Any] | None) -> int | None:
     """Count distinct dataset scenes when the runner result carries scene metadata."""
     if not isinstance(result, dict):
@@ -3127,18 +3144,202 @@ def _partition_scene_count(result: dict[str, Any] | None) -> int | None:
         if not isinstance(dataset, dict):
             continue
         dataset_id = str(dataset.get("dataset_id") or index)
+        for scene_id in _dataset_scene_ids(dataset):
+            scenes.add((dataset_id, scene_id))
+    return len(scenes) if scenes else None
+
+
+def _timing_record_key(record: dict[str, Any]) -> str:
+    try:
+        return json.dumps(record, ensure_ascii=False, sort_keys=True, separators=(",", ":"), default=str)
+    except (TypeError, ValueError):
+        return repr(record)
+
+
+def _entity_worker_records(value: Any) -> list[dict[str, Any]]:
+    return _dedupe_timing_records([
+        record
+        for record in _timing_records(value)
+        if str(record.get("scope") or "") == _PARTITION_METHOD_TIMING_SCOPES["entity"]["worker"]
+        and _timing_partition_method(record) == "entity"
+    ])
+
+
+def _entity_scene_timings(
+    result: dict[str, Any] | None,
+    *,
+    entity_workers: list[dict[str, Any]],
+    task_count: int | None,
+    single_scene_elapsed: float | None,
+    scene_count: int | None,
+) -> list[dict[str, Any]] | None:
+    """Return per-scene entity compute unions only for fully mapped scene batches.
+
+    Batch units are matched to the dataset's ``scenes`` array by the unit driver's
+    ``batch_unit_index`` (global across the entity payloads passed to one batch
+    run), never by list position alone.  Missing, duplicate or out-of-range
+    driver indexes, failed scenes, incomplete worker evidence, or unaccounted
+    entity workers make the mapping untrustworthy and omit this field.
+    """
+    if not isinstance(result, dict):
+        return None
+    unique_workers = _dedupe_timing_records(entity_workers)
+    if not unique_workers or task_count != len(unique_workers):
+        return None
+    datasets = result.get("datasets")
+    if not isinstance(datasets, list) or not datasets:
+        return None
+
+    entity_scopes = _PARTITION_METHOD_TIMING_SCOPES["entity"]
+    mapped_units: dict[str, list[dict[str, Any]]] = {}
+    scene_sources: dict[str, int] = {}
+    mapped_workers: list[dict[str, Any]] = []
+    expected_batch_unit_count: int | None = None
+    unit_offset = 0
+    mapped_datasets = 0
+
+    for dataset_index, dataset in enumerate(datasets):
+        if not isinstance(dataset, dict):
+            return None
+        timings = dataset.get("timings")
+        dataset_records = list(_timing_records(timings)) if timings is not None else []
+        is_entity = any(
+            _timing_partition_method(record) == "entity"
+            and str(record.get("scope") or "") in {
+                entity_scopes["batch_driver"],
+                entity_scopes["driver"],
+                entity_scopes["worker"],
+            }
+            for record in dataset_records
+        )
+        if not is_entity:
+            continue
+        mapped_datasets += 1
+        if dataset.get("status") not in (None, "completed"):
+            return None
+        scenes = dataset.get("scenes")
+        if not isinstance(scenes, list) or not scenes:
+            return None
+        if not isinstance(timings, dict):
+            return None
+        units = timings.get("units")
+        if not isinstance(units, list) or len(units) != len(scenes):
+            return None
+
+        scene_ids: list[str] = []
+        for scene in scenes:
+            if not isinstance(scene, dict):
+                return None
+            if scene.get("status") not in (None, "completed"):
+                return None
+            scene_id = str(scene.get("scene_id") or scene.get("scene_key") or "").strip()
+            if not scene_id:
+                return None
+            owner = scene_sources.get(scene_id)
+            if owner is not None and owner != dataset_index:
+                return None
+            scene_sources[scene_id] = dataset_index
+            scene_ids.append(scene_id)
+
+        unit_by_index: dict[int, dict[str, Any]] = {}
+        for unit in units:
+            if not isinstance(unit, dict):
+                return None
+            driver = unit.get("driver")
+            if not isinstance(driver, dict):
+                return None
+            if str(driver.get("scope") or "") != entity_scopes["driver"]:
+                return None
+            if _timing_partition_method(driver) != "entity":
+                return None
+            attributes = driver.get("attributes")
+            if not isinstance(attributes, dict):
+                return None
+            unit_index = attributes.get("batch_unit_index")
+            unit_count = attributes.get("batch_unit_count")
+            if isinstance(unit_index, bool) or not isinstance(unit_index, int) or unit_index < 0:
+                return None
+            if unit_index in unit_by_index:
+                return None
+            if unit_count is not None:
+                if isinstance(unit_count, bool) or not isinstance(unit_count, int) or unit_count <= 0:
+                    return None
+                if expected_batch_unit_count is None:
+                    expected_batch_unit_count = unit_count
+                elif expected_batch_unit_count != unit_count:
+                    return None
+            unit_by_index[unit_index] = unit
+
+        expected_indices = set(range(unit_offset, unit_offset + len(scenes)))
+        if set(unit_by_index) != expected_indices:
+            return None
+
+        dataset_unit_workers: list[dict[str, Any]] = []
+        for scene_position, scene_id in enumerate(scene_ids):
+            unit = unit_by_index[unit_offset + scene_position]
+            workers = unit.get("workers")
+            if not isinstance(workers, list) or not workers:
+                return None
+            validated_workers: list[dict[str, Any]] = []
+            for worker in workers:
+                if not isinstance(worker, dict):
+                    return None
+                if str(worker.get("scope") or "") != entity_scopes["worker"]:
+                    return None
+                if _timing_partition_method(worker) != "entity":
+                    return None
+                validated_workers.append(worker)
+            dataset_unit_workers.extend(validated_workers)
+            mapped_units.setdefault(scene_id, []).extend(validated_workers)
+        mapped_workers.extend(dataset_unit_workers)
+
+        dataset_workers = _entity_worker_records(timings)
+        unit_workers = _dedupe_timing_records(dataset_unit_workers)
+        if sorted(_timing_record_key(record) for record in dataset_workers) != sorted(
+            _timing_record_key(record) for record in unit_workers
+        ):
+            return None
+        unit_offset += len(scenes)
+
+    if mapped_datasets:
+        if expected_batch_unit_count is not None and expected_batch_unit_count != unit_offset:
+            return None
+        if sorted(_timing_record_key(record) for record in _dedupe_timing_records(mapped_workers)) != sorted(
+            _timing_record_key(record) for record in unique_workers
+        ):
+            return None
+        scene_timings: list[dict[str, Any]] = []
+        for scene_id, workers in mapped_units.items():
+            compute_window = entity_compute_window(_dedupe_timing_records(workers))
+            if compute_window is None or compute_window[2] <= 0.0:
+                return None
+            scene_timings.append({
+                "scene_id": scene_id,
+                "elapsed_sec": round(compute_window[2], 6),
+            })
+        return scene_timings or None
+
+    # Compatibility result shape: scene metadata sits beside top-level timing records.
+    if scene_count != 1 or single_scene_elapsed is None:
+        return None
+    scene_ids: set[str] = set()
+    for dataset in datasets:
+        if not isinstance(dataset, dict):
+            return None
+        if dataset.get("status") not in (None, "completed"):
+            return None
         entries = dataset.get("scenes")
         if isinstance(entries, list):
             for entry in entries:
-                if not isinstance(entry, dict):
-                    continue
-                scene_id = str(entry.get("scene_id") or entry.get("scene_key") or "").strip()
-                if scene_id:
-                    scenes.add((dataset_id, scene_id))
-        scene_id = str(dataset.get("scene_id") or "").strip()
-        if scene_id:
-            scenes.add((dataset_id, scene_id))
-    return len(scenes) if scenes else None
+                if isinstance(entry, dict) and entry.get("status") not in (None, "completed"):
+                    return None
+        scene_ids.update(_dataset_scene_ids(dataset))
+    if len(scene_ids) != 1:
+        return None
+    return [{
+        "scene_id": next(iter(scene_ids)),
+        "elapsed_sec": round(float(single_scene_elapsed), 6),
+    }]
 
 
 def _method_timing_entry(
@@ -3147,6 +3348,7 @@ def _method_timing_entry(
     *,
     batch_scope: str,
     scene_count: int | None,
+    result: dict[str, Any] | None = None,
 ) -> dict[str, Any] | None:
     scopes = _PARTITION_METHOD_TIMING_SCOPES[method]
     method_records = [record for record in records if _timing_partition_method(record) == method]
@@ -3228,6 +3430,16 @@ def _method_timing_entry(
     if task_count != len(workers):
         primary_elapsed = None
 
+    scene_timings = None
+    if method == "entity":
+        scene_timings = _entity_scene_timings(
+            result,
+            entity_workers=workers,
+            task_count=task_count,
+            single_scene_elapsed=primary_elapsed,
+            scene_count=scene_count,
+        )
+
     peaks = [
         value for value in (
             _timing_attribute_number(record, "in_flight_peak") for record in selected_drivers
@@ -3240,7 +3452,7 @@ def _method_timing_entry(
         )
         if value is not None
     ]
-    return {
+    timing = {
         "schema_version": 1,
         "scope": "partition_method",
         "partition_method": method,
@@ -3273,6 +3485,9 @@ def _method_timing_entry(
         "in_flight_peak": max(peaks) if peaks else None,
         "in_flight_budget": max(budgets) if budgets else None,
     }
+    if scene_timings is not None:
+        timing["scene_timings"] = scene_timings
+    return timing
 
 
 def _partition_method_timings(attempts: list[dict[str, Any]]) -> dict[str, dict[str, Any] | None]:
@@ -3300,7 +3515,7 @@ def _partition_method_timings(attempts: list[dict[str, Any]]) -> dict[str, dict[
             "logical", records, batch_scope=batch_scope, scene_count=scene_count,
         )
         entity = _method_timing_entry(
-            "entity", records, batch_scope=batch_scope, scene_count=scene_count,
+            "entity", records, batch_scope=batch_scope, scene_count=scene_count, result=result,
         )
         if logical is None and entity is None:
             continue

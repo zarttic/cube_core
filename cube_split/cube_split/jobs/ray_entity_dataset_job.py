@@ -2016,7 +2016,11 @@ def run_entity_dataset_jobs(
         capacity_poll = RayCapacityPoll(
             lambda: read_ray_capacity(ray, options),
             interval=max(1.0, capacity_interval),
-            allow_pending_probe=managed_grant is not None,
+            # A driver capped at the current slot count cannot signal demand
+            # to KubeRay. Keep at most one extra real task inside all limits.
+            allow_pending_probe=managed_grant is not None or runtime_config.env_text(
+                "CUBE_ENTITY_AUTOSCALE_PROBE", "0"
+            ) == "1",
             unavailable_timeout=max(
                 1.0, _capacity_refresh_seconds("CUBE_ENTITY_CAPACITY_UNAVAILABLE_SECONDS", 300)
             ),

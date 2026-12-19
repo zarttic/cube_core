@@ -949,6 +949,48 @@ def _method_worker(
     }
 
 
+def _entity_batch_driver(task_count: int) -> dict:
+    return {
+        "scope": "raster_batch_driver",
+        "started_at": "2026-08-25T10:00:00Z",
+        "finished_at": "2026-08-25T10:01:00Z",
+        "elapsed_sec": 60.0,
+        "attributes": {"partition_method": "entity"},
+        "counters": {"ray_task_completed_count": task_count},
+    }
+
+
+def _entity_unit_timing(
+    index: int,
+    count: int,
+    intervals: list[list[str]],
+    *,
+    hostname: str = "entity-host",
+    include_index: bool = True,
+) -> dict:
+    attributes: dict[str, Any] = {"partition_method": "entity"}
+    if include_index:
+        attributes.update({"batch_unit_index": index, "batch_unit_count": count})
+    worker = _method_worker(
+        "raster_worker",
+        "2026-08-25T10:00:00Z",
+        "2026-08-25T10:01:00Z",
+        "entity",
+        f"{hostname}-{index}",
+        intervals,
+    )
+    return {
+        "driver": {
+            "scope": "raster_driver",
+            "started_at": "2026-08-25T10:00:00Z",
+            "finished_at": "2026-08-25T10:01:00Z",
+            "elapsed_sec": 60.0,
+            "attributes": attributes,
+        },
+        "workers": [worker],
+    }
+
+
 def test_partition_method_timings_split_mixed_routes_without_gap() -> None:
     logical_driver = {
         "scope": "logical_batch_driver",
@@ -1508,6 +1550,146 @@ def test_partition_method_timings_entity_without_workers_does_not_report_single_
     assert entity["task_count"] == 0
     assert entity["in_flight_peak"] == 0
     assert entity["in_flight_budget"] == 4
+
+
+def test_partition_method_timings_multi_scene_groups_by_driver_unit_index() -> None:
+    scenes = [
+        {"scene_id": "scene-a", "band_unit_id": "band-a1", "status": "completed"},
+        {"scene_id": "scene-a", "band_unit_id": "band-a2", "status": "completed"},
+        {"scene_id": "scene-b", "band_unit_id": "band-b1", "status": "completed"},
+        {"scene_id": "scene-b", "band_unit_id": "band-b2", "status": "completed"},
+    ]
+    unit_a1 = _entity_unit_timing(0, 4, [
+        ["2026-08-25T10:00:01.000000Z", "2026-08-25T10:00:02.000000Z"],
+        ["2026-08-25T10:00:02.500000Z", "2026-08-25T10:00:03.000000Z"],
+    ])
+    unit_a2 = _entity_unit_timing(1, 4, [
+        ["2026-08-25T10:00:01.500000Z", "2026-08-25T10:00:02.500000Z"],
+    ])
+    unit_b1 = _entity_unit_timing(2, 4, [
+        ["2026-08-25T10:00:05.000000Z", "2026-08-25T10:00:06.000000Z"],
+    ])
+    unit_b2 = _entity_unit_timing(3, 4, [
+        ["2026-08-25T10:00:05.500000Z", "2026-08-25T10:00:06.250000Z"],
+    ])
+    unit_a1["batch_driver"] = _entity_batch_driver(4)
+    # The timing list is intentionally reordered; batch_unit_index maps it back
+    # to the dataset's scenes list.
+    units = [unit_b2, unit_a1, unit_b1, unit_a2]
+    attempt = {
+        "status": "succeeded",
+        "runner_result": {
+            "datasets": [{
+                "dataset_id": "dataset-entity",
+                "status": "completed",
+                "scenes": scenes,
+                "timings": {"units": units},
+            }],
+        },
+    }
+
+    entity = _partition_method_timings([attempt])["entity"]
+
+    assert entity is not None
+    assert entity["batch_scope"] == "multi_scene_batch"
+    assert entity["scene_count"] == 2
+    assert entity["elapsed_sec"] is None
+    assert entity["scene_timings"] == [
+        {"scene_id": "scene-a", "elapsed_sec": 2.0},
+        {"scene_id": "scene-b", "elapsed_sec": 1.25},
+    ]
+
+
+def test_partition_method_timings_single_scene_keeps_elapsed_and_adds_scene_timing() -> None:
+    unit_a = _entity_unit_timing(0, 2, [
+        ["2026-08-25T10:00:01.000000Z", "2026-08-25T10:00:02.000000Z"],
+    ])
+    unit_b = _entity_unit_timing(1, 2, [
+        ["2026-08-25T10:00:01.500000Z", "2026-08-25T10:00:03.000000Z"],
+    ])
+    unit_a["batch_driver"] = _entity_batch_driver(2)
+    attempt = {
+        "status": "succeeded",
+        "runner_result": {
+            "datasets": [{
+                "dataset_id": "dataset-entity",
+                "status": "completed",
+                "scenes": [
+                    {"scene_id": "scene-only", "band_unit_id": "band-1", "status": "completed"},
+                    {"scene_id": "scene-only", "band_unit_id": "band-2", "status": "completed"},
+                ],
+                "timings": {"units": [unit_a, unit_b]},
+            }],
+        },
+    }
+
+    entity = _partition_method_timings([attempt])["entity"]
+
+    assert entity is not None
+    assert entity["batch_scope"] == "single_scene"
+    assert entity["scene_count"] == 1
+    assert entity["elapsed_sec"] == 2.0
+    assert entity["scene_timings"] == [{"scene_id": "scene-only", "elapsed_sec": 2.0}]
+
+
+@pytest.mark.parametrize("untrustworthy", [
+    "missing_unit",
+    "missing_driver_index",
+    "duplicate_driver_index",
+    "failed_scene",
+    "unaccounted_worker",
+    "malformed_worker_intervals",
+])
+def test_partition_method_timings_omits_scene_timings_when_mapping_untrustworthy(untrustworthy: str) -> None:
+    scenes = [
+        {"scene_id": "scene-a", "band_unit_id": "band-a", "status": "completed"},
+        {"scene_id": "scene-b", "band_unit_id": "band-b", "status": "completed"},
+    ]
+    unit_a = _entity_unit_timing(0, 2, [
+        ["2026-08-25T10:00:01.000000Z", "2026-08-25T10:00:02.000000Z"],
+    ])
+    unit_b = _entity_unit_timing(1, 2, [
+        ["2026-08-25T10:00:03.000000Z", "2026-08-25T10:00:04.000000Z"],
+    ])
+    unit_a["batch_driver"] = _entity_batch_driver(2)
+    timings: dict[str, Any] = {"units": [unit_a, unit_b]}
+    if untrustworthy == "missing_unit":
+        timings["units"] = [unit_a]
+    elif untrustworthy == "missing_driver_index":
+        unit_b["driver"]["attributes"].pop("batch_unit_index")
+    elif untrustworthy == "duplicate_driver_index":
+        unit_b["driver"]["attributes"]["batch_unit_index"] = 0
+    elif untrustworthy == "failed_scene":
+        scenes[1]["status"] = "failed"
+    elif untrustworthy == "unaccounted_worker":
+        timings["workers"] = [_method_worker(
+            "raster_worker",
+            "2026-08-25T10:00:00Z",
+            "2026-08-25T10:01:00Z",
+            "entity",
+            "stray-host",
+            [["2026-08-25T10:00:04.500000Z", "2026-08-25T10:00:05.000000Z"]],
+        )]
+    elif untrustworthy == "malformed_worker_intervals":
+        unit_b["workers"][0]["attributes"]["entity_compute_intervals"] = [
+            ["2026-08-25T10:00:03.000000Z", "not-a-time"],
+        ]
+    attempt = {
+        "status": "succeeded",
+        "runner_result": {
+            "datasets": [{
+                "dataset_id": "dataset-entity",
+                "status": "completed",
+                "scenes": scenes,
+                "timings": timings,
+            }],
+        },
+    }
+
+    entity = _partition_method_timings([attempt])["entity"]
+
+    assert entity is not None
+    assert "scene_timings" not in entity
 
 
 def test_partition_quality_failure_can_resubmit_only_failed_band_units(api) -> None:

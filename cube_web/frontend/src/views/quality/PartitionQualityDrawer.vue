@@ -27,17 +27,72 @@ const cancelConfirmVisible = ref(false);
 const treeProps = { children: 'children', label: 'label' };
 const title = computed(() => props.detail ? `剖分批次 ${props.detail.partition_run_id}` : '剖分批次质检');
 const summary = computed(() => props.detail?.summary || {});
-const partitionTiming = computed(() => props.detail?.partition_worker_timing
-  || props.detail?.partition_compute_timing
-  || props.detail?.partition_execution_timing
-  || props.detail?.partition_timing);
 const partitionCompleted = computed(() => String(props.detail?.status || '') === 'completed');
-const hasPartitionTiming = computed(() => Boolean(partitionTiming.value));
-const partitionTimingValue = computed(() => (
-  partitionCompleted.value ? partitionTiming.value?.elapsed_sec : null
+const partitionMethodTimings = computed(() => props.detail?.partition_method_timings || {});
+const entityTiming = computed(() => partitionMethodTimings.value.entity || null);
+const logicalTiming = computed(() => partitionMethodTimings.value.logical || null);
+const sceneKeysById = computed(() => {
+  const keys = new Map();
+  for (const dataset of props.detail?.datasets || []) {
+    for (const scene of dataset?.scenes || []) {
+      const sceneId = scene?.scene_id;
+      const sceneKey = scene?.scene_key;
+      if (sceneId && sceneKey) keys.set(String(sceneId), String(sceneKey));
+    }
+  }
+  return keys;
+});
+const entitySceneTimings = computed(() => {
+  const entries = entityTiming.value?.scene_timings;
+  if (!Array.isArray(entries)) return [];
+  return entries
+    .filter((entry) => entry && typeof entry === 'object')
+    .map((entry) => {
+      const sceneId = String(entry.scene_id ?? '未知景');
+      const sceneKey = String(entry.scene_key || sceneKeysById.value.get(String(entry.scene_id)) || '');
+      return {
+        scene_id: sceneId,
+        label: sceneKey || sceneId,
+        elapsed_sec: numericMetric(entry.elapsed_sec),
+      };
+    });
+});
+const isPurelyLogicalBatch = computed(() => !entityTiming.value && Boolean(logicalTiming.value));
+const entityIsMultiScene = computed(() => {
+  const entity = entityTiming.value;
+  if (!entity) return false;
+  if (entity.batch_scope === 'multi_scene_batch') return true;
+  if (Number(entity.scene_count) > 1) return true;
+  return entitySceneTimings.value.length > 1;
+});
+const entityElapsedValue = computed(() => (
+  partitionCompleted.value ? numericMetric(entityTiming.value?.elapsed_sec) : null
 ));
 const partitionTimingPendingLabel = computed(() => (
   partitionCompleted.value ? '无计时记录' : '等待剖分完成'
+));
+const workerWindowTiming = computed(() => {
+  if (props.detail?.partition_worker_timing) return props.detail.partition_worker_timing;
+  const entity = entityTiming.value;
+  if (entity && (entity.worker_elapsed_sec !== undefined || entity.worker_started_at)) {
+    return { elapsed_sec: entity.worker_elapsed_sec };
+  }
+  return null;
+});
+const workerWindowElapsed = computed(() => (
+  partitionCompleted.value ? numericMetric(workerWindowTiming.value?.elapsed_sec) : null
+));
+const logicalTimingRow = computed(() => {
+  const logical = logicalTiming.value;
+  if (!logical) return null;
+  const workerElapsed = numericMetric(logical.worker_elapsed_sec);
+  if (workerElapsed !== null) return { label: '逻辑剖分耗时', elapsed_sec: workerElapsed };
+  const elapsed = numericMetric(logical.elapsed_sec);
+  if (elapsed !== null) return { label: '逻辑剖分耗时', elapsed_sec: elapsed };
+  return { label: '逻辑剖分耗时', elapsed_sec: null };
+});
+const logicalElapsedValue = computed(() => (
+  partitionCompleted.value ? logicalTimingRow.value?.elapsed_sec : null
 ));
 const hasFailedPartition = computed(() => Number(summary.value.partition_failed_count || 0) > 0);
 const hasFailedQuality = computed(() => Number(summary.value.quality_failed_count || 0) > 0);
@@ -387,8 +442,31 @@ const tree = computed(() => (props.detail?.datasets || []).map((dataset) => ({
         <div><span>质检失败</span><strong class="failure">{{ summary.quality_failed_count || 0 }}</strong></div>
         <div><span>完成入库</span><strong>{{ summary.ingested_count || 0 }}/{{ summary.band_count || 0 }}</strong></div>
       </section>
-      <section v-if="hasPartitionTiming" class="partition-timing" data-testid="partition-timing">
-        <div v-if="partitionTiming"><span>剖分耗时</span><strong>{{ formatElapsed(partitionTimingValue, partitionTimingPendingLabel) }}</strong></div>
+      <section class="partition-timing" data-testid="partition-timing">
+        <div v-if="!isPurelyLogicalBatch" class="partition-timing-entity" :class="{ 'is-multi': entityIsMultiScene }" data-testid="partition-entity-timing">
+          <span>实体剖分耗时</span>
+          <template v-if="!partitionCompleted">
+            <strong>{{ formatElapsed(null, '等待剖分完成') }}</strong>
+          </template>
+          <template v-else-if="entityIsMultiScene">
+            <div v-if="entitySceneTimings.length" class="partition-scene-timings">
+              <div v-for="item in entitySceneTimings" :key="item.scene_id" class="partition-scene-timing" :data-testid="`partition-scene-timing-${item.scene_id}`">
+                <span :title="item.scene_id">{{ item.label }}</span>
+                <strong>{{ formatElapsed(item.elapsed_sec, '无计时记录') }}</strong>
+              </div>
+            </div>
+            <strong v-else>无分景计时记录</strong>
+          </template>
+          <strong v-else>{{ formatElapsed(entityElapsedValue, '无计时记录') }}</strong>
+        </div>
+        <div v-if="workerWindowTiming" data-testid="partition-worker-window-timing">
+          <span>Worker 总耗时（含下载与上传）</span>
+          <strong>{{ formatElapsed(workerWindowElapsed, partitionTimingPendingLabel) }}</strong>
+        </div>
+        <div v-if="logicalTimingRow" data-testid="partition-logical-timing">
+          <span>{{ logicalTimingRow.label }}</span>
+          <strong>{{ formatElapsed(logicalElapsedValue, partitionTimingPendingLabel) }}</strong>
+        </div>
       </section>
       <section class="dataset-associations" data-testid="quality-dataset-associations">
         <h3>关联数据集</h3>
@@ -508,6 +586,11 @@ const tree = computed(() => (props.detail?.datasets || []).map((dataset) => ({
 .partition-timing > div, .quality-throughput > div { border: 1px solid #dfe4ec; background: #fafbfd; padding: 9px 10px; min-width: 0; }
 .partition-timing span, .quality-throughput span { display: block; color: #667085; font-size: 12px; margin-bottom: 3px; }
 .partition-timing strong, .quality-throughput strong { display: block; color: #1f5f8b; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.partition-timing-entity.is-multi { grid-column: 1 / -1; }
+.partition-scene-timings { display: grid; gap: 4px; margin-top: 4px; }
+.partition-scene-timing { display: grid; grid-template-columns: minmax(0, 1fr) auto; gap: 8px; align-items: center; }
+.partition-scene-timing span { margin: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.partition-scene-timing strong { text-align: right; }
 .dataset-associations { margin-bottom: 14px; border: 1px solid #dfe4ec; background: #fafbfd; padding: 10px; }
 .dataset-associations h3 { margin: 0 0 8px; color: #344054; font-size: 14px; }
 .dataset-association { display: grid; grid-template-columns: minmax(0, 1fr); gap: 8px; padding: 6px 0; border-top: 1px solid #edf0f4; }

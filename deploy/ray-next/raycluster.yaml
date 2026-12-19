@@ -125,15 +125,14 @@ spec:
                   path: ca.crt
           # END MICROBATCH PROFILE
   workerGroupSpecs:
-    # One elastic clean group, 1..4 pods, schedulable on both cluster nodes.
-    # Declares both common worker resources so logical/quality/ingest and
-    # entity jobs share this credential-free pool (one task still takes one pod).
+    # Keep a single scene parallel after scale-in. The placement label is
+    # fractional for entity work; metered tasks still reserve a full label.
     - groupName: workers
-      replicas: 1
-      minReplicas: 1
-      maxReplicas: 4
+      replicas: 4
+      minReplicas: 4
+      maxReplicas: 6
       rayStartParams:
-        num-cpus: "1"
+        num-cpus: "4"
         resources: '"{\"cube_partition_worker\": 1, \"cube_partition_worker_large\": 1}"'
       template:
         metadata:
@@ -169,12 +168,12 @@ spec:
                     optional: true
               resources:
                 requests:
-                  cpu: "1"
-                  memory: "4Gi"
+                  cpu: "4"
+                  memory: "8Gi"
                   ephemeral-storage: "5Gi"
                 limits:
-                  cpu: "2"
-                  memory: "6Gi"
+                  cpu: "4"
+                  memory: "8Gi"
                   ephemeral-storage: "12Gi"
               volumeMounts:
                 - name: source-cache

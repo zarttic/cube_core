@@ -1233,7 +1233,9 @@ def test_entity_cpu_capacity_respects_node_resource_and_cluster_fallback(monkeyp
     assert entity_module._entity_max_in_flight(None, ray=no_capacity_ray, parallelism=4) == 4
 
 
-def test_entity_scheduler_refreshes_while_waiting_and_dispatches_to_added_slots(monkeypatch) -> None:
+@pytest.mark.parametrize(('probe', 'initial_window'), [('0', 1), ('1', 2)])
+def test_entity_scheduler_refreshes_while_waiting_and_dispatches_to_added_slots(monkeypatch, probe, initial_window) -> None:
+    monkeypatch.setenv('CUBE_ENTITY_AUTOSCALE_PROBE', probe)
     from cube_split.jobs.ray_capacity import RayCapacity, RayCapacityPoll
 
     now = [0.0]
@@ -1253,7 +1255,7 @@ def test_entity_scheduler_refreshes_while_waiting_and_dispatches_to_added_slots(
     class GrowingRay(_FakeSchedulerRay):
         def wait(self, refs, *, num_returns=1, timeout=None):
             if not now[0]:
-                assert self.active == 1
+                assert self.active == initial_window
                 now[0] = 1.0
                 return [], list(refs)
             return super().wait(refs, num_returns=num_returns, timeout=timeout)

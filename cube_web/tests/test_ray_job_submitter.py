@@ -77,6 +77,7 @@ def test_submit_propagates_ray_batch_runtime_options(monkeypatch) -> None:
         "CUBE_ENTITY_MAX_IN_FLIGHT": "6",
         "CUBE_ENTITY_WAIT_TIMEOUT_SECONDS": "0.5",
         "CUBE_ENTITY_CAPACITY_REFRESH_SECONDS": "5",
+        "CUBE_ENTITY_AUTOSCALE_PROBE": "1",
         "CUBE_ENTITY_CAPACITY_UNAVAILABLE_SECONDS": "300",
         "CUBE_WEB_RAY_WORKER_RESOURCE": "cube_partition_worker",
     }.get(name, default))
@@ -108,6 +109,7 @@ def test_submit_propagates_ray_batch_runtime_options(monkeypatch) -> None:
     assert env_vars["CUBE_ENTITY_MAX_IN_FLIGHT"] == "6"
     assert env_vars["CUBE_ENTITY_WAIT_TIMEOUT_SECONDS"] == "0.5"
     assert env_vars["CUBE_ENTITY_CAPACITY_REFRESH_SECONDS"] == "5"
+    assert env_vars["CUBE_ENTITY_AUTOSCALE_PROBE"] == "1"
     assert env_vars["CUBE_ENTITY_CAPACITY_UNAVAILABLE_SECONDS"] == "300"
     assert env_vars["CUBE_WEB_RAY_WORKER_RESOURCE"] == "cube_partition_worker"
     assert module.DISPATCH_SLOT_ENV not in env_vars

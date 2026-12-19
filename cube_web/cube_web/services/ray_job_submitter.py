@@ -146,6 +146,7 @@ class RayJobPartitionSubmitter:
             "CUBE_ENTITY_MAX_IN_FLIGHT",
             "CUBE_ENTITY_WAIT_TIMEOUT_SECONDS",
             "CUBE_ENTITY_CAPACITY_REFRESH_SECONDS",
+            "CUBE_ENTITY_AUTOSCALE_PROBE",
             "CUBE_ENTITY_CAPACITY_UNAVAILABLE_SECONDS",
             "CUBE_WEB_RAY_WORKER_RESOURCE",
             # 逻辑剖分的分片/分块规划（2026-09-19 起支持预估格元动态分片）
