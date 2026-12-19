@@ -339,16 +339,20 @@ body {
     background: rgba(255, 255, 255, 0.2);
 }
 
-@media (max-width: 1439px) {
+@media (min-width: 769px) and (max-width: 1535px) {
     .portal-header-inner {
         gap: 12px;
     }
 
     .portal-nav a {
-        padding: 0 12px;
+        padding: 0 clamp(6px, calc(7vw - 90px), 16px);
+    }
+}
+
+@media (max-width: 1399px) {
+    .portal-nav a {
         font-size: 13px;
     }
-
 }
 
 .user-chip {
