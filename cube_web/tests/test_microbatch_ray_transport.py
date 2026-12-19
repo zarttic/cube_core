@@ -44,6 +44,23 @@ def _adapter(*results):
     return RayMicrobatchTransport(_ADDRESS, _SESSION, _INCARNATION, bearer_token=_TOKEN, http=http), http
 
 
+def test_in_cluster_request_address_can_use_pinned_public_fingerprint_address():
+    internal = "https://cube-ray-next-jobs-proxy.cube.svc.cluster.local:8443"
+    group = Group()
+    response = SimpleNamespace(status_code=200, json=lambda: {"submission_id": group.submission_id})
+    http = FakeHttp(_V, response, _V)
+    ray = RayMicrobatchTransport(
+        internal, _SESSION, _INCARNATION, bearer_token=_TOKEN, http=http,
+        fingerprint_address=_ADDRESS,
+    )
+    assert ray.address == internal and ray.fingerprint_address == _ADDRESS
+    assert ray.target_fingerprint == group.ray_target_fingerprint
+    assert ray.submit(group) == group.submission_id
+    assert all(url.startswith(internal) for _, url, _ in http.calls)
+    runtime = http.calls[1][2]["json"]["runtime_env"]["env_vars"]
+    assert runtime["CUBE_GROUP_RAY_FINGERPRINT_ADDRESS"] == _ADDRESS
+
+
 def test_group_submission_uses_same_pinned_session_without_forwarding_secret():
     group = Group()
     response = SimpleNamespace(status_code=200, json=lambda: {"submission_id": group.submission_id})
@@ -64,6 +81,7 @@ def test_group_submission_uses_same_pinned_session_without_forwarding_secret():
     assert job["runtime_env"]["env_vars"][DISPATCH_WORKER_RESOURCE_ENV] == "cube.worker"
     assert _TOKEN not in str(job)
     assert job["metadata"]["cube_group_target"] == group.ray_target_fingerprint
+    assert job["runtime_env"]["env_vars"]["CUBE_GROUP_RAY_FINGERPRINT_ADDRESS"] == _ADDRESS
 
 
 def test_incarnation_session_and_protected_token_are_not_optional():

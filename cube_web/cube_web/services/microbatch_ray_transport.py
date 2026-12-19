@@ -43,12 +43,19 @@ class RayMicrobatchTransport:
     def __init__(
         self, address: str, session_name: str, incarnation_id: str, *,
         bearer_token: str, http: Any | None = None, ca_bundle: str | None = None,
+        fingerprint_address: str | None = None,
     ) -> None:
         if not isinstance(bearer_token, str) or not re.fullmatch(r"[!-~]{24,1024}", bearer_token):
             raise ValueError("logical group requires the protected private Ray bearer token")
+        target_address = address if fingerprint_address is None else fingerprint_address
+        request_fingerprint = group_ray_fingerprint(address, session_name, incarnation_id)
         self.address = address
+        self.fingerprint_address = target_address
         self.session_name = session_name
-        self.target_fingerprint = group_ray_fingerprint(address, session_name, incarnation_id)
+        self.target_fingerprint = (
+            request_fingerprint if target_address == address
+            else group_ray_fingerprint(target_address, session_name, incarnation_id)
+        )
         self._http = http if http is not None else requests.Session()
         # No ambient credentials, redirect, or proxy fallback to another Dashboard.
         self._http.trust_env = False
@@ -141,6 +148,7 @@ class RayMicrobatchTransport:
                     "CUBE_WEB_RAY_JOB_DRIVER": "1",
                     "CUBE_GROUP_RAY_EXPECTED_SESSION": self.session_name,
                     "CUBE_GROUP_RAY_TARGET_FINGERPRINT": self.target_fingerprint,
+                    "CUBE_GROUP_RAY_FINGERPRINT_ADDRESS": self.fingerprint_address,
                     DISPATCH_SLOT_ENV: str(group.slot_grant),
                     DISPATCH_WORKER_RESOURCE_ENV: group.slot_resource,
                 }},
@@ -167,6 +175,7 @@ def configured_group_ray_transport() -> RayMicrobatchTransport:
         os.environ.get("CUBE_GROUP_RAY_INCARNATION_ID", ""),
         bearer_token=os.environ.get("CUBE_GROUP_RAY_BEARER_TOKEN", ""),
         ca_bundle=os.environ.get("CUBE_GROUP_RAY_CA_BUNDLE") or None,
+        fingerprint_address=os.environ.get("CUBE_GROUP_RAY_FINGERPRINT_ADDRESS") or None,
     )
 
 
