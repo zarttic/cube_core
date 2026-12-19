@@ -69,12 +69,50 @@ def test_runtime_rejects_inherited_db_or_source_access_key(monkeypatch, name):
 
 
 def test_job_request_and_sts_bearer_values_are_filtered_even_at_debug(caplog):
-    protect_postprocess_sdk_logs()
-    with caplog.at_level(logging.DEBUG):
-        logging.getLogger("ray.dashboard.modules.dashboard_sdk").debug("ready")
-        logging.getLogger("ray.dashboard.modules.dashboard_sdk").debug("POST env={'CUBE_POSTPROCESS_INPUT_URL':'test'}")
-        logging.getLogger("urllib3.connectionpool").debug("POST /?WebIdentityToken=test")
-    assert [record.getMessage() for record in caplog.records] == ["ready"]
+    logger_names = (
+        "ray",
+        "ray.dashboard.modules.dashboard_sdk",
+        "ray.dashboard.modules.job.sdk",
+        "urllib3.connectionpool",
+    )
+    saved = {
+        name: (
+            logging.getLogger(name).level,
+            logging.getLogger(name).propagate,
+            logging.getLogger(name).disabled,
+            list(logging.getLogger(name).filters),
+        )
+        for name in logger_names
+    }
+    try:
+        # Importing Ray configures its parent logger at INFO/non-propagating.
+        # Enable DEBUG through the real Ray logger hierarchy for this check,
+        # then restore every touched logger setting and filter below.
+        ray_logger = logging.getLogger("ray")
+        ray_logger.setLevel(logging.DEBUG)
+        ray_logger.propagate = True
+        for name in (
+            "ray.dashboard.modules.dashboard_sdk",
+            "ray.dashboard.modules.job.sdk",
+            "urllib3.connectionpool",
+        ):
+            logging.getLogger(name).setLevel(logging.NOTSET)
+        protect_postprocess_sdk_logs()
+        with caplog.at_level(logging.DEBUG):
+            logging.getLogger("ray.dashboard.modules.dashboard_sdk").debug("ready")
+            logging.getLogger("ray.dashboard.modules.dashboard_sdk").debug("POST env={'CUBE_POSTPROCESS_INPUT_URL':'test'}")
+            logging.getLogger("urllib3.connectionpool").debug("POST /?WebIdentityToken=test")
+        assert [record.getMessage() for record in caplog.records] == ["ready"]
+        assert [record.name for record in caplog.records] == ["ray.dashboard.modules.dashboard_sdk"]
+        assert all("CUBE_POSTPROCESS_INPUT_URL" not in record.getMessage() for record in caplog.records)
+        assert all("WebIdentityToken" not in record.getMessage() for record in caplog.records)
+    finally:
+        for name, (level, propagate, disabled, filters) in saved.items():
+            logger = logging.getLogger(name)
+            logger.setLevel(level)
+            logger.propagate = propagate
+            logger.disabled = disabled
+            logger.filters[:] = filters
 
 
 @pytest.mark.parametrize("path", [
