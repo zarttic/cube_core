@@ -4,7 +4,7 @@ import { defineStore } from 'pinia';
 import { requestGet, requestJson, requestPost } from '@/api/client';
 import { pageQuery, normalizePageResponse } from '@/api/pagination';
 import { createRequestScope } from '@/api/requestScope';
-import { notifyApiError } from '@/utils/errorHandler';
+import { formatApiErrorText, notifyApiError } from '@/utils/errorHandler';
 
 const detailTabs = [
   'overview', 'scenes', 'bands', 'outputs', 'grid', 'tiles', 'indexes',
@@ -91,7 +91,7 @@ export const useDatasetsStore = defineStore('datasets', () => {
       }
     } catch (requestError) {
       if (request.signal.aborted || !listScope.isCurrent(request.token)) return;
-      error.value = requestError.message || '数据集加载失败';
+      error.value = formatApiErrorText(requestError, '数据集加载失败');
       throw requestError;
     } finally {
       if (listScope.isCurrent(request.token)) loading.value = false;
@@ -132,14 +132,14 @@ export const useDatasetsStore = defineStore('datasets', () => {
         }
       } catch (requestError) {
         if (!restrictionRequest.signal.aborted && selectedDatasetId.value === datasetId && generation === detailGeneration && roleRestrictionsScope.isCurrent(restrictionRequest.token)) {
-          error.value = requestError.message || '数据集权限加载失败';
+          error.value = formatApiErrorText(requestError, '数据集权限加载失败');
         }
       } finally {
         if (selectedDatasetId.value === datasetId && generation === detailGeneration && roleRestrictionsScope.isCurrent(restrictionRequest.token)) roleRestrictionsLoading.value = false;
       }
     } catch (requestError) {
       if (request.signal.aborted || selectedDatasetId.value !== datasetId || generation !== detailGeneration || !detailScope.isCurrent(request.token)) return;
-      error.value = requestError.message || '数据集详情加载失败';
+      error.value = formatApiErrorText(requestError, '数据集详情加载失败');
       throw requestError;
     } finally {
       if (selectedDatasetId.value === datasetId && generation === detailGeneration && detailScope.isCurrent(request.token)) detailLoading.value = false;
@@ -161,7 +161,7 @@ export const useDatasetsStore = defineStore('datasets', () => {
       Object.assign(page, { page: normalized.page, pageSize: normalized.pageSize, total: normalized.total });
     } catch (requestError) {
       if (request.signal.aborted || selectedDatasetId.value !== datasetId || generation !== detailGeneration || !tabScopes[tab].isCurrent(request.token)) return;
-      error.value = requestError.message || '数据集明细加载失败';
+      error.value = formatApiErrorText(requestError, '数据集明细加载失败');
       throw requestError;
     }
   }
@@ -203,16 +203,38 @@ export const useDatasetsStore = defineStore('datasets', () => {
       }
       return response;
     } catch (requestError) {
-      error.value = requestError.message || '数据集操作失败';
+      error.value = formatApiErrorText(requestError, '数据集操作失败');
       throw requestError;
     } finally {
       actionLoading.value = false;
     }
   }
 
-  function updateMetadata(payload) {
-    const id = encodeURIComponent(selectedDatasetId.value);
-    return runAction(`/v1/datasets/${id}`, payload, 'PATCH');
+  async function updateMetadata(payload) {
+    const datasetId = selectedDatasetId.value;
+    if (!datasetId) return undefined;
+    actionLoading.value = true;
+    error.value = '';
+    let response;
+    try {
+      response = await requestJson(`/v1/datasets/${encodeURIComponent(datasetId)}`, payload, { method: 'PATCH' });
+    } finally {
+      actionLoading.value = false;
+    }
+    if (selectedDatasetId.value === datasetId) {
+      if (detail.value.overview) {
+        detail.value.overview = { ...detail.value.overview, ...response };
+      }
+      try {
+        await loadList();
+      } catch (refreshError) {
+        notifyApiError(refreshError, { silent: true, scope: 'dataset-metadata-refresh' });
+        if (selectedDatasetId.value === datasetId) {
+          error.value = `元数据已保存，但列表刷新失败：${formatApiErrorText(refreshError, '请刷新页面')}`;
+        }
+      }
+    }
+    return response;
   }
 
   async function updateRoleRestrictions(roles) {
@@ -226,7 +248,7 @@ export const useDatasetsStore = defineStore('datasets', () => {
       hiddenRoles.value = response.hidden_roles || [];
       return response;
     } catch (requestError) {
-      error.value = requestError.message || '数据集权限保存失败';
+      error.value = formatApiErrorText(requestError, '数据集权限保存失败');
       throw requestError;
     } finally {
       actionLoading.value = false;
@@ -274,7 +296,7 @@ export const useDatasetsStore = defineStore('datasets', () => {
         } catch (requestError) {
           notifyApiError(requestError, { silent: true, scope: 'grid-delete-refresh' });
           if (selectedDatasetId.value === datasetId) {
-            error.value = `波段格网已删除，但页面刷新失败：${requestError.message || '请稍后刷新'}`;
+            error.value = `波段格网已删除，但页面刷新失败：${formatApiErrorText(requestError, '请稍后刷新')}`;
           }
         }
         return;
@@ -288,7 +310,7 @@ export const useDatasetsStore = defineStore('datasets', () => {
       if (pendingGridDeletes[key]?.taskId !== taskId) return;
       notifyApiError(requestError, { silent: true, scope: 'grid-delete-poll' });
       delete pendingGridDeletes[key];
-      if (selectedDatasetId.value === datasetId) error.value = requestError.message || '波段格网删除任务查询失败';
+      if (selectedDatasetId.value === datasetId) error.value = formatApiErrorText(requestError, '波段格网删除任务查询失败');
       return;
     }
     if (pendingGridDeletes[key]?.taskId === taskId) {
@@ -313,7 +335,7 @@ export const useDatasetsStore = defineStore('datasets', () => {
       await refreshAfterGridDelete(datasetId);
     } catch (requestError) {
       if (selectedDatasetId.value === datasetId) {
-        error.value = `删除任务已提交，但页面刷新失败：${requestError.message || '请稍后刷新'}`;
+        error.value = `删除任务已提交，但页面刷新失败：${formatApiErrorText(requestError, '请稍后刷新')}`;
       }
     }
     return response;
@@ -408,7 +430,7 @@ export const useDatasetsStore = defineStore('datasets', () => {
       void pollDatasetDeletion(deletionId);
       return response;
     } catch (requestError) {
-      error.value = requestError.message || '数据集删除失败';
+      error.value = formatApiErrorText(requestError, '数据集删除失败');
       throw requestError;
     } finally {
       actionLoading.value = false;

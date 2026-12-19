@@ -54,6 +54,32 @@ describe('router guards', () => {
     expect(redirectToAuth).toHaveBeenCalledWith('/data-management?status=completed');
   });
 
+  it('waits for auth bootstrap and preserves query and hash in a single redirect', async () => {
+    let releaseReady;
+    const ready = new Promise((resolve) => { releaseReady = resolve; });
+    const redirectToAuth = vi.fn();
+    const router = createRouter({
+      history: createMemoryHistory(),
+      routes: [{ path: '/data-management', component: { template: '<div />' }, meta: { requiresAuth: true } }],
+    });
+    installGuards(router, {
+      ready: () => ready,
+      authenticated: () => false,
+      admin: () => false,
+      redirectToAuth,
+    });
+
+    const navigation = router.push('/data-management?status=completed#dataset-row-3');
+    await Promise.resolve();
+    expect(redirectToAuth).not.toHaveBeenCalled();
+
+    releaseReady();
+    await navigation;
+
+    expect(redirectToAuth).toHaveBeenCalledTimes(1);
+    expect(redirectToAuth).toHaveBeenCalledWith('/data-management?status=completed#dataset-row-3');
+  });
+
   it('redirects a non-admin away from the partitioning route', async () => {
     const router = createRouter({
       history: createMemoryHistory(),
@@ -97,8 +123,16 @@ describe('router guards', () => {
 
   it('only accepts a same-origin local callback target', () => {
     expect(safeLocalTarget('/data-management?status=completed')).toBe('/data-management?status=completed');
+    expect(safeLocalTarget('/config#quality-report')).toBe('/config#quality-report');
+    expect(safeLocalTarget('/partition?module=optical&load_batch_id=batch-1#map')).toBe('/partition?module=optical&load_batch_id=batch-1#map');
     expect(safeLocalTarget('//portal.example')).toBe('');
     expect(safeLocalTarget('/\\portal.example')).toBe('');
+    expect(safeLocalTarget('/\t/portal.example')).toBe('');
+    expect(safeLocalTarget('/%2f%2fportal.example')).toBe('');
+    expect(safeLocalTarget('/%5cportal.example')).toBe('');
+    expect(safeLocalTarget('/data/%2e%2e//portal.example')).toBe('');
     expect(safeLocalTarget('https://portal.example')).toBe('');
+    expect(safeLocalTarget('javascript:alert(1)')).toBe('');
+    expect(safeLocalTarget('')).toBe('');
   });
 });

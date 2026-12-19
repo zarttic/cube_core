@@ -1,3 +1,19 @@
+import { statusPresentation } from '@/utils/status';
+
+/** Partition run statuses allowed by the partition_runs schema and list filter. */
+export const PARTITION_STATUS_FILTER_OPTIONS = Object.freeze([
+  'pending',
+  'queued',
+  'running',
+  'completed',
+  'partial_failure',
+  'failed',
+  'cancelled',
+].map((value) => Object.freeze({
+  value,
+  label: statusPresentation('partition', value).label,
+})));
+
 /** Rules removed from the active registry; hide from catalogs and live run summaries. */
 export const RETIRED_QUALITY_RULE_CODES = new Set([
   'product_band_contract',

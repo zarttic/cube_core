@@ -7,6 +7,7 @@ import AppTable from '@/components/AppTable.vue';
 import DetailDrawer from '@/components/DetailDrawer.vue';
 import StatusTag from '@/components/StatusTag.vue';
 import { bandDisplayLabel, dataUnitTypeLabel } from '@/utils/bands';
+import { formatApiErrorText } from '@/utils/errorHandler';
 import { derivedPartitionMethod, gridDefinition, nativeLevelLabel, recommendedGridLevel } from '@/utils/grid';
 import { formatShanghaiRange, formatShanghaiTime } from '@/utils/time';
 
@@ -16,10 +17,11 @@ const props = defineProps({
   pendingGridDeletes: { type: Object, default: () => ({}) },
   hiddenRoles: { type: Array, default: () => [] }, roleRestrictionsLoading: Boolean,
   writeEnabled: { type: Boolean, default: true },
+  saveMetadata: { type: Function, default: null }, reloadDetail: { type: Function, default: null },
   activeTab: { type: String, default: 'overview' }, tabPages: { type: Object, default: () => ({}) },
 });
 const emit = defineEmits([
-  'close', 'tab-change', 'tab-page-change', 'tab-page-size-change', 'update-metadata',
+  'close', 'tab-change', 'tab-page-change', 'tab-page-size-change',
   'reassign-scene', 'retry-band-ingest', 'queue-partition',
   'update-role-restrictions', 'delete-band-grid', 'delete-dataset',
 ]);
@@ -186,6 +188,9 @@ function lockRecommendedLevel() {
 }
 const editing = ref(false);
 const metadataForm = reactive({ dataset_title: '', description: '', keywords: '' });
+const metadataError = ref('');
+const metadataConflict = ref(false);
+const metadataSaving = ref(false);
 const reassignDialog = ref(false);
 const reassignForm = reactive({ scene_id: '', target_dataset_id: '', reason: '' });
 const queueConfirmDialog = ref(false);
@@ -208,6 +213,8 @@ const rolesPartiallySelected = computed(() => visibleRoleSelection.value.length 
 
 function resetLocalState() {
   editing.value = false;
+  metadataError.value = '';
+  metadataConflict.value = false;
   reassignDialog.value = false;
   queueConfirmDialog.value = false;
   draftName.value = '';
@@ -219,12 +226,7 @@ function resetLocalState() {
   repartitionGridLevelLocked.value = true;
   linkedQualityRunId.value = '';
   visibleRoleSelection.value = accessRoles.filter((role) => !props.hiddenRoles.includes(role));
-  const overview = props.detail?.overview || {};
-  Object.assign(metadataForm, {
-    dataset_title: overview.dataset_title || '',
-    description: overview.description || '',
-    keywords: Array.isArray(overview.keywords) ? overview.keywords.join(', ') : overview.keywords || '',
-  });
+  fillMetadataForm();
 }
 
 watch(() => [props.datasetId, props.detail?.overview, props.detail?.scenes, props.hiddenRoles], resetLocalState, { immediate: true });
@@ -307,12 +309,65 @@ function publicationTargets(row) {
   return `${targets.length} 个波段：${labels.slice(0, 3).join('、')}${labels.length > 3 ? ` 等 ${labels.length} 个` : ''}`;
 }
 
-function saveMetadata() {
-  emit('update-metadata', {
+function fillMetadataForm() {
+  const overview = props.detail?.overview || {};
+  Object.assign(metadataForm, {
+    dataset_title: overview.dataset_title || '',
+    description: overview.description || '',
+    keywords: Array.isArray(overview.keywords) ? overview.keywords.join(', ') : overview.keywords || '',
+  });
+}
+
+function openMetadataEditor() {
+  fillMetadataForm();
+  metadataError.value = '';
+  metadataConflict.value = false;
+  editing.value = true;
+}
+
+function cancelMetadataEdit() {
+  editing.value = false;
+  metadataError.value = '';
+  metadataConflict.value = false;
+}
+
+async function submitMetadata() {
+  if (metadataSaving.value || typeof props.saveMetadata !== 'function') return;
+  const overview = props.detail?.overview || {};
+  const payload = {
     ...metadataForm,
     keywords: metadataForm.keywords.split(',').map((item) => item.trim()).filter(Boolean),
-  });
-  editing.value = false;
+  };
+  if (overview.updated_at) payload.expected_updated_at = overview.updated_at;
+  metadataSaving.value = true;
+  metadataError.value = '';
+  metadataConflict.value = false;
+  try {
+    await props.saveMetadata(payload);
+    editing.value = false;
+  } catch (error) {
+    metadataConflict.value = error?.status === 409 && error?.code === 'dataset_metadata_conflict';
+    metadataError.value = error?.status === 403
+      ? '当前账号没有修改数据集元数据的权限'
+      : formatApiErrorText(error, '元数据保存失败');
+  } finally {
+    metadataSaving.value = false;
+  }
+}
+
+async function reloadLatestMetadata() {
+  if (metadataSaving.value || typeof props.reloadDetail !== 'function') return;
+  metadataSaving.value = true;
+  try {
+    await props.reloadDetail();
+    editing.value = false;
+    metadataError.value = '';
+    metadataConflict.value = false;
+  } catch (error) {
+    metadataError.value = formatApiErrorText(error, '载入最新内容失败');
+  } finally {
+    metadataSaving.value = false;
+  }
 }
 
 async function confirmDeleteDataset() {
@@ -372,14 +427,18 @@ function sceneCollapsed(sceneId) {
       <template v-if="key === 'overview'">
           <template v-if="detail?.overview">
             <div v-if="writeEnabled" class="section-actions">
-              <el-button link type="primary" :disabled="actionLoading" @click="editing = !editing">{{ editing ? '取消编辑' : '编辑元数据' }}</el-button>
-              <el-button data-testid="delete-dataset" link type="danger" :loading="actionLoading" @click="confirmDeleteDataset">删除数据集</el-button>
+              <el-button link type="primary" :disabled="actionLoading || metadataSaving" @click="editing ? cancelMetadataEdit() : openMetadataEditor()">{{ editing ? '取消编辑' : '编辑元数据' }}</el-button>
+              <el-button data-testid="delete-dataset" link type="danger" :disabled="metadataSaving" :loading="actionLoading" @click="confirmDeleteDataset">删除数据集</el-button>
             </div>
             <el-form v-if="editing" label-width="92px" class="metadata-form">
               <el-form-item label="名称"><el-input v-model="metadataForm.dataset_title" /></el-form-item>
               <el-form-item label="描述"><el-input v-model="metadataForm.description" type="textarea" :rows="3" /></el-form-item>
               <el-form-item label="关键词"><el-input v-model="metadataForm.keywords" placeholder="多个关键词使用逗号分隔" /></el-form-item>
-              <el-form-item><el-button type="primary" :loading="actionLoading" @click="saveMetadata">保存</el-button></el-form-item>
+              <el-alert v-if="metadataError" data-testid="metadata-error" class="metadata-error" type="error" :title="metadataError" :closable="false" show-icon />
+              <el-form-item>
+                <el-button type="primary" data-testid="metadata-save" :loading="metadataSaving || actionLoading" :disabled="metadataSaving || actionLoading" @click="submitMetadata">保存</el-button>
+                <el-button v-if="metadataConflict" data-testid="metadata-reload" link type="primary" :disabled="metadataSaving || actionLoading" @click="reloadLatestMetadata">载入最新内容</el-button>
+              </el-form-item>
             </el-form>
             <el-descriptions v-else :column="2" border>
               <el-descriptions-item label="数据集 ID">{{ detail.overview.dataset_id }}</el-descriptions-item>
@@ -496,6 +555,7 @@ function sceneCollapsed(sceneId) {
 .drawer-actions, .section-actions { display: flex; justify-content: flex-end; gap: 8px; margin-bottom: 10px; }
 .linked-quality-record { color: var(--el-color-success); font-weight: 600; }
 .metadata-form { max-width: 680px; padding-top: 8px; }
+.metadata-error { margin-bottom: 14px; }
 .dataset-access-control { display: flex; align-items: center; flex-wrap: wrap; gap: 12px 18px; margin-top: 16px; padding: 12px; border: 1px solid #dfe5ec; border-radius: 6px; background: #fbfcfd; }
 .dataset-access-control h3 { margin: 0; color: #344054; font-size: 13px; font-weight: 600; }
 .dataset-access-control :deep(.el-checkbox-group) { display: flex; flex-wrap: wrap; gap: 6px 14px; }

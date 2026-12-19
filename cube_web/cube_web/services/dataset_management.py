@@ -4,7 +4,7 @@ import copy
 import re
 from contextlib import contextmanager
 from dataclasses import dataclass
-from datetime import UTC, datetime
+from datetime import UTC, datetime, timedelta
 from threading import RLock
 from typing import Any, Callable, Iterator, Protocol
 from urllib.parse import unquote, urlparse
@@ -40,6 +40,10 @@ class DatasetManagementConflict(RuntimeError):
     pass
 
 
+class DatasetMetadataConflict(DatasetManagementConflict):
+    """The dataset metadata changed after the editor loaded it."""
+
+
 @dataclass(frozen=True)
 class ManagedDatasetQuery:
     keyword: str | None = None
@@ -70,7 +74,10 @@ class DatasetManagementRepository(Protocol):
 
     def list_detail(self, dataset_id: str, detail: str, *, limit: int, offset: int) -> tuple[list[dict[str, Any]], int]: ...
 
-    def update_metadata(self, dataset_id: str, changes: dict[str, Any], *, actor: str) -> dict[str, Any]: ...
+    def update_metadata(
+        self, dataset_id: str, changes: dict[str, Any], *, actor: str,
+        expected_updated_at: datetime | str | None = None,
+    ) -> dict[str, Any]: ...
 
     def update_dataset_asset(
         self, dataset_id: str, source_asset_id: str, changes: dict[str, Any], *, actor: str
@@ -178,9 +185,14 @@ class DatasetManagementService:
         )
         return {"items": items, "total": total, "page": page, "page_size": page_size}
 
-    def update_metadata(self, dataset_id: str, changes: dict[str, Any], *, actor: str) -> dict[str, Any]:
+    def update_metadata(
+        self, dataset_id: str, changes: dict[str, Any], *, actor: str,
+        expected_updated_at: datetime | str | None = None,
+    ) -> dict[str, Any]:
         self.get_dataset(dataset_id)
-        return self.repository.update_metadata(dataset_id, changes, actor=actor)
+        return self.repository.update_metadata(
+            dataset_id, changes, actor=actor, expected_updated_at=expected_updated_at,
+        )
 
     def update_dataset_asset(
         self, dataset_id: str, source_asset_id: str, changes: dict[str, Any], *, actor: str
@@ -555,12 +567,17 @@ class InMemoryDatasetManagementRepository:
                 rows.extend(copy.deepcopy([row for row in self.metadata_audit if row.get("dataset_id") == dataset_id]))
             return rows[offset : offset + limit], len(rows)
 
-    def update_metadata(self, dataset_id: str, changes: dict[str, Any], *, actor: str) -> dict[str, Any]:
+    def update_metadata(
+        self, dataset_id: str, changes: dict[str, Any], *, actor: str,
+        expected_updated_at: datetime | str | None = None,
+    ) -> dict[str, Any]:
         with self._lock:
             row = self._dataset(dataset_id)
+            current_updated_at = _parse_timestamp(row.get("updated_at"))
+            _require_current_metadata(current_updated_at, expected_updated_at)
             before = {key: copy.deepcopy(row.get(key)) for key in changes}
             row.update(copy.deepcopy(changes))
-            row["updated_at"] = _now_text()
+            row["updated_at"] = _format_timestamp(_next_timestamp(current_updated_at))
             self.metadata_audit.append({
                 "action": "metadata_update", "dataset_id": dataset_id, "before": before,
                 "after": copy.deepcopy(changes), "changed_by": actor, "changed_at": row["updated_at"],
@@ -1062,12 +1079,21 @@ class OpenGaussDatasetManagementRepository:
             total = int(cursor.fetchone()["total"])
         return items, total
 
-    def update_metadata(self, dataset_id: str, changes: dict[str, Any], *, actor: str) -> dict[str, Any]:
+    def update_metadata(
+        self, dataset_id: str, changes: dict[str, Any], *, actor: str,
+        expected_updated_at: datetime | str | None = None,
+    ) -> dict[str, Any]:
         with self._connection() as connection, connection.cursor(row_factory=dict_row) as cursor:
-            cursor.execute("SELECT dataset_title,attributes FROM datasets WHERE dataset_id=%s FOR UPDATE", (dataset_id,))
+            cursor.execute(
+                "SELECT dataset_title,attributes,updated_at FROM datasets WHERE dataset_id=%s FOR UPDATE",
+                (dataset_id,),
+            )
             before = cursor.fetchone()
             if before is None:
                 raise ManagedDatasetNotFound(dataset_id)
+            current_updated_at = _parse_timestamp(before.get("updated_at"))
+            _require_current_metadata(current_updated_at, expected_updated_at)
+            next_updated_at = _next_timestamp(current_updated_at)
             attributes = dict(before.get("attributes") or {})
             audit = list(attributes.get("management_audit") or [])
             before_snapshot = {
@@ -1076,7 +1102,8 @@ class OpenGaussDatasetManagementRepository:
                 "keywords": attributes.get("keywords"),
             }
             audit.append({
-                "action": "metadata_update", "changed_by": actor, "changed_at": _now_text(),
+                "action": "metadata_update", "changed_by": actor,
+                "changed_at": _format_timestamp(next_updated_at),
                 "before": before_snapshot, "after": changes,
             })
             if "description" in changes:
@@ -1085,7 +1112,10 @@ class OpenGaussDatasetManagementRepository:
                 attributes["keywords"] = changes["keywords"]
             attributes["management_audit"] = audit
             title = changes.get("dataset_title", before["dataset_title"])
-            cursor.execute("UPDATE datasets SET dataset_title=%s,attributes=%s,updated_at=now() WHERE dataset_id=%s", (title, Jsonb(attributes), dataset_id))
+            cursor.execute(
+                "UPDATE datasets SET dataset_title=%s,attributes=%s,updated_at=%s WHERE dataset_id=%s",
+                (title, Jsonb(attributes), next_updated_at, dataset_id),
+            )
         return self.get_dataset(dataset_id) or {}
 
     def update_dataset_asset(
@@ -1999,6 +2029,42 @@ def deletion_result(
 
 def _now_text() -> str:
     return datetime.now(UTC).isoformat()
+
+
+def _parse_timestamp(value: Any) -> datetime | None:
+    if value is None or value == "":
+        return None
+    if isinstance(value, datetime):
+        parsed = value
+    else:
+        text = str(value).strip()
+        if not text:
+            return None
+        try:
+            parsed = datetime.fromisoformat(text.replace("Z", "+00:00"))
+        except ValueError as exc:
+            raise DatasetMetadataConflict("invalid expected_updated_at timestamp") from exc
+    if parsed.tzinfo is None:
+        parsed = parsed.replace(tzinfo=UTC)
+    return parsed.astimezone(UTC)
+
+
+def _format_timestamp(value: datetime) -> str:
+    return value.astimezone(UTC).isoformat(timespec="microseconds")
+
+
+def _next_timestamp(current: datetime | None) -> datetime:
+    now = datetime.now(UTC)
+    if current is not None and now <= current:
+        return current + timedelta(microseconds=1)
+    return now
+
+
+def _require_current_metadata(current: datetime | None, expected: datetime | str | None) -> None:
+    if expected is None:
+        return
+    if _parse_timestamp(expected) != current:
+        raise DatasetMetadataConflict("数据集元数据已被其他页面修改，请载入最新内容后再保存")
 
 
 def _owned_partition_object(value: Any, dataset_id: str) -> bool:

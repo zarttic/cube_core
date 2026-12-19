@@ -3,7 +3,9 @@ import { computed, onMounted, onUnmounted } from 'vue';
 import { RefreshOutline, SearchOutline } from '@vicons/ionicons5';
 
 import AppTable from '@/components/AppTable.vue';
+import { authRequired } from '@/config';
 import { useDatasetsStore } from '@/stores/datasets';
+import { useSubUserStore } from '@/stores/subUser';
 import { formatShanghaiRange } from '@/utils/time';
 import DatasetDetailDrawer from '@/views/datasets/DatasetDetailDrawer.vue';
 
@@ -13,6 +15,8 @@ const props = defineProps({
 });
 const emit = defineEmits(['queue-partition']);
 const store = useDatasetsStore();
+const accessStore = useSubUserStore();
+const writeEnabled = computed(() => !authRequired() || accessStore.can('data_import:operate'));
 const dataTypeLabels = {
   optical: '光学遥感',
   radar: '雷达遥感',
@@ -58,6 +62,15 @@ function setPageSize(pageSize) {
 
 function queuePartition(payload) {
   emit('queue-partition', payload);
+}
+
+async function saveMetadata(payload) {
+  await store.updateMetadata(payload);
+}
+
+async function reloadDetail() {
+  if (!store.selectedDatasetId) return;
+  await store.openDetail(store.selectedDatasetId);
 }
 
 onMounted(() => { refresh().catch(() => {}); });
@@ -120,13 +133,15 @@ onUnmounted(() => store.dispose());
       :pending-grid-deletes="store.pendingGridDeletes"
       :hidden-roles="store.hiddenRoles"
       :role-restrictions-loading="store.roleRestrictionsLoading"
+      :write-enabled="writeEnabled"
+      :save-metadata="saveMetadata"
+      :reload-detail="reloadDetail"
       :active-tab="store.activeTab"
       :tab-pages="store.tabPages"
       @close="store.closeDetail"
       @tab-change="(tab) => store.setActiveTab(tab).catch(() => {})"
       @tab-page-change="({ tab, page }) => store.setTabPage(tab, page).catch(() => {})"
       @tab-page-size-change="({ tab, pageSize }) => store.setTabPageSize(tab, pageSize).catch(() => {})"
-      @update-metadata="(payload) => store.updateMetadata(payload).catch(() => {})"
       @update-role-restrictions="(roles) => store.updateRoleRestrictions(roles).catch(() => {})"
       @reassign-scene="({ scene_id, target_dataset_id, reason }) => store.reassignScene(scene_id, target_dataset_id, reason).catch(() => {})"
       @retry-band-ingest="(bandUnitId) => store.retryBandIngest(bandUnitId).catch(() => {})"

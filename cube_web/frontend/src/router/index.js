@@ -19,9 +19,26 @@ export function resolveApplicationAuthReady() {
   resolveApplicationAuth();
 }
 
+const UNSAFE_TARGET_CHARS = /[\u0000-\u001f\u007f\\]/;
+
 export function safeLocalTarget(value) {
   const target = String(value || '');
-  if (!target.startsWith('/') || target.startsWith('//') || target.includes('\\')) return '';
+  if (!target.startsWith('/') || target.startsWith('//')) return '';
+  if (UNSAFE_TARGET_CHARS.test(target)) return '';
+  try {
+    const resolved = new URL(target, 'http://local.invalid');
+    if (resolved.origin !== 'http://local.invalid' || resolved.pathname.startsWith('//')) return '';
+  } catch {
+    return '';
+  }
+  const rawPath = target.split(/[?#]/, 1)[0];
+  let decodedPath;
+  try {
+    decodedPath = decodeURIComponent(rawPath);
+  } catch {
+    return '';
+  }
+  if (!decodedPath.startsWith('/') || decodedPath.startsWith('//') || UNSAFE_TARGET_CHARS.test(decodedPath)) return '';
   return target;
 }
 

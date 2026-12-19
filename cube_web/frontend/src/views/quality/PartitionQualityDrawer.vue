@@ -18,9 +18,11 @@ const props = defineProps({
   loading: Boolean,
   submitting: Boolean,
   exporting: Boolean,
+  error: { type: String, default: '' },
   detail: { type: Object, default: null },
 });
-const emit = defineEmits(['close', 'cancel-partition', 'retry-failed-partition', 'retry-quality-run', 'export-quality-errors']);
+const emit = defineEmits(['close', 'retry-detail', 'cancel-partition', 'retry-failed-partition', 'retry-quality-run', 'export-quality-errors', 'open-quality-detail']);
+const cancelConfirmVisible = ref(false);
 
 const treeProps = { children: 'children', label: 'label' };
 const title = computed(() => props.detail ? `剖分批次 ${props.detail.partition_run_id}` : '剖分批次质检');
@@ -40,6 +42,23 @@ const partitionTimingPendingLabel = computed(() => (
 const hasFailedPartition = computed(() => Number(summary.value.partition_failed_count || 0) > 0);
 const hasFailedQuality = computed(() => Number(summary.value.quality_failed_count || 0) > 0);
 const activePartition = computed(() => ['pending', 'queued', 'running', 'retrying', 'cancel_requested'].includes(props.detail?.status));
+watch(
+  () => [props.visible, props.detail?.partition_run_id, activePartition.value],
+  ([visible, , active]) => {
+    if (!visible || !active) cancelConfirmVisible.value = false;
+  },
+);
+
+function requestCancel() {
+  if (props.submitting) return;
+  cancelConfirmVisible.value = true;
+}
+
+function confirmCancel() {
+  if (props.submitting) return;
+  cancelConfirmVisible.value = false;
+  emit('cancel-partition');
+}
 const canRetryPartition = computed(() => hasFailedPartition.value || hasFailedQuality.value
   || props.detail?.status === 'cancelled'
   || (props.detail?.attempts || []).some((attempt) => ['failed', 'cancelled', 'manual_required'].includes(attempt?.status)));
@@ -352,6 +371,10 @@ const tree = computed(() => (props.detail?.datasets || []).map((dataset) => ({
 <template>
   <DetailDrawer :visible="visible" :title="title" :loading="loading" @update:visible="(value) => !value && emit('close')" @closed="emit('close')">
     <div class="drawer-close-row"><el-button link type="primary" @click="emit('close')">关闭</el-button></div>
+    <section v-if="error" class="detail-error" role="alert" data-testid="partition-detail-error">
+      <p>{{ error }}</p>
+      <el-button size="small" data-testid="partition-detail-retry" @click="emit('retry-detail')">重试</el-button>
+    </section>
     <template v-if="detail">
       <section class="batch-overview">
         <div><span>来源载入批次</span><strong>{{ sourceLoadBatchLabels.join('、') || '-' }}</strong></div>
@@ -375,7 +398,7 @@ const tree = computed(() => (props.detail?.datasets || []).map((dataset) => ({
         <span v-if="!(detail.datasets || []).length" class="quality-pending">暂无关联数据集</span>
       </section>
       <div v-if="activePartition || canRetryPartition" class="drawer-actions">
-        <el-button v-if="activePartition" data-testid="force-cancel-partition" type="danger" plain :loading="submitting" @click="emit('cancel-partition')">强制终止剖分</el-button>
+        <el-button v-if="activePartition" data-testid="force-cancel-partition" type="danger" plain :loading="submitting" :disabled="submitting" @click="requestCancel">强制终止剖分</el-button>
         <el-button v-if="canRetryPartition" data-testid="retry-partition" :loading="submitting" @click="emit('retry-failed-partition')">重新提交失败数据剖分</el-button>
       </div>
       <section v-if="qualityRuns.length" class="quality-run-list" data-testid="partition-quality-items">
@@ -385,6 +408,7 @@ const tree = computed(() => (props.detail?.datasets || []).map((dataset) => ({
             <strong>{{ run.datasetLabel }}</strong><StatusTag domain="quality" :value="run.status" size="small" />
             <el-button v-if="['fail', 'error'].includes(run.status)" link type="primary" :loading="submitting" @click="emit('retry-quality-run', run)">立刻重试</el-button>
             <el-button v-if="canExportQualityRun(run)" :data-testid="`quality-export-content-${run.quality_run_id}`" link type="primary" :icon="DownloadOutline" :loading="exporting" @click="emit('export-quality-errors', run)">导出质检结果</el-button>
+            <el-button v-if="!isActiveQualityRun(run) && run.quality_run_id" :data-testid="`quality-view-issues-${run.quality_run_id}`" link type="primary" @click="emit('open-quality-detail', run)">查看问题明细</el-button>
           </header>
           <div v-if="run.items?.length" class="quality-item-list">
             <div v-for="item in run.items" :key="item.rule_code" class="quality-item-row">
@@ -455,11 +479,21 @@ const tree = computed(() => (props.detail?.datasets || []).map((dataset) => ({
         </div>
       </details>
     </template>
+    <el-dialog v-if="cancelConfirmVisible" v-model="cancelConfirmVisible" title="强制终止剖分？" width="min(440px, 92vw)" append-to-body>
+      <p class="confirm-copy">将请求取消当前剖分任务，执行中的任务可能稍后才停止。本批次未完成的输出不会发布，取消提交后不能撤销。</p>
+      <template #footer>
+        <el-button @click="cancelConfirmVisible = false">暂不终止</el-button>
+        <el-button type="danger" data-testid="force-cancel-confirm-button" :loading="submitting" :disabled="submitting" @click="confirmCancel">强制终止</el-button>
+      </template>
+    </el-dialog>
   </DetailDrawer>
 </template>
 
 <style scoped>
 .drawer-close-row { display: flex; justify-content: flex-end; margin-bottom: 8px; }
+.detail-error { display: flex; align-items: center; justify-content: space-between; gap: 10px; margin-bottom: 12px; border: 1px solid #f3c4be; border-left: 3px solid #c24d45; background: #fef3f2; padding: 10px 12px; color: #8a2c24; }
+.detail-error p { margin: 0; line-height: 1.6; overflow-wrap: anywhere; }
+.confirm-copy { margin: 0; color: #475467; line-height: 1.7; }
 .batch-overview, .batch-stats { display: grid; gap: 8px; margin-bottom: 12px; }
 .batch-overview { grid-template-columns: 2fr 1fr 1fr; }
 .batch-stats { grid-template-columns: repeat(4, minmax(0, 1fr)); }
@@ -484,7 +518,8 @@ const tree = computed(() => (props.detail?.datasets || []).map((dataset) => ({
 .quality-run-list h3 { margin: 0; color: #344054; font-size: 14px; }
 .quality-run-card { border: 1px solid #dfe4ec; background: #fafbfd; padding: 9px 10px; }
 .quality-run-card header, .quality-item-row { display: flex; align-items: center; gap: 8px; min-width: 0; }
-.quality-run-card header > strong { min-width: 0; overflow: hidden; color: #1f3b57; text-overflow: ellipsis; white-space: nowrap; }
+.quality-run-card header { flex-wrap: wrap; }
+.quality-run-card header > strong { flex: 1 1 140px; min-width: 0; overflow: hidden; color: #1f3b57; text-overflow: ellipsis; white-space: nowrap; }
 .quality-run-card header > span, .quality-item-row small, .quality-pending { color: #667085; font-size: 12px; }
 .quality-item-list { display: grid; gap: 5px; margin-top: 8px; }
 .quality-item-row > span { flex: 1; min-width: 0; }

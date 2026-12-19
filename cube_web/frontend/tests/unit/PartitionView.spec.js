@@ -30,6 +30,14 @@ const layoutStubs = {
   'el-button': { template: '<button v-bind="$attrs" @click="$emit(\'click\')"><slot /></button>' },
   'el-tag': { template: '<span><slot /></span>' },
 };
+const singleButtonStubs = {
+  ...layoutStubs,
+  'el-button': {
+    inheritAttrs: false,
+    emits: ['click'],
+    template: '<button v-bind="$attrs" @click="$emit(\'click\')"><slot /></button>',
+  },
+};
 
 describe('PartitionView map workspace', () => {
   beforeEach(() => {
@@ -397,6 +405,271 @@ describe('PartitionView map workspace', () => {
       grid_type: 'isea4h', requested_grid_level: 6,
     }), expect.objectContaining({ signal: expect.any(AbortSignal) }));
     expect(wrapper.get('[data-testid="partition-map-stub"]').attributes('data-geometry-count')).toBe('2');
+  });
+
+  it('keeps carbon footprint preview independent while the automatic grid preview is loading', async () => {
+    const store = usePartitionStore();
+    store.setDatasets('carbon', [{
+      dataset_id: 'carbon-a', dataset_title: 'TanSat A', data_type: 'carbon',
+      scenes: [{ scene_id: 'scene-a', source_batch_ids: ['load-a'] }],
+      assets: [{ source_asset_id: 'asset-a', bbox: [100, 20, 101, 21] }],
+      partition: { grid_type: 'isea4h', requested_grid_level: 6, partition_method: 'entity' },
+    }]);
+    const pending = {};
+    requestJson.mockImplementation((path) => new Promise((resolve) => { pending[path] = resolve; }));
+    const wrapper = mount(PartitionView, {
+      global: {
+        stubs: {
+          GlobeMap: GlobeMapStub, ...singleButtonStubs, GridParameters: true, BatchAssetsPanel: true,
+          QualityView: true, DataManagementView: true, 'el-drawer': { template: '<div><slot /></div>' },
+        },
+      },
+    });
+
+    await wrapper.get('[data-testid="partition-module-carbon"]').trigger('click');
+    wrapper.vm.updateDatasets([{
+      dataset_id: 'carbon-a', dataset_title: 'TanSat A', data_type: 'carbon',
+      scenes: [{ scene_id: 'scene-a', source_batch_ids: ['load-a'] }],
+      assets: [{ source_asset_id: 'asset-a', bbox: [100, 20, 101, 21] }],
+      partition: { grid_type: 'isea4h', requested_grid_level: 6, partition_method: 'entity' },
+    }]);
+    expect(wrapper.vm.gridPreviewLoading).toBe(true);
+    expect(wrapper.vm.carbonFootprintLoading).toBe(false);
+
+    await wrapper.get('[data-testid="load-carbon-footprints"]').trigger('click');
+    expect(Object.keys(pending).sort()).toEqual(['/v1/partition/carbon/footprints', '/v1/partition/carbon/grid-preview']);
+    const gridSignal = requestJson.mock.calls.find(([path]) => path === '/v1/partition/carbon/grid-preview')[2].signal;
+    const footprintSignal = requestJson.mock.calls.find(([path]) => path === '/v1/partition/carbon/footprints')[2].signal;
+    expect(gridSignal.aborted).toBe(false);
+    expect(footprintSignal.aborted).toBe(false);
+    expect(wrapper.vm.carbonFootprintLoading).toBe(true);
+
+    pending['/v1/partition/carbon/footprints']({
+      items: [
+        { scene_id: 'scene-a', observation_id: 'obs-1', geometry: { type: 'Point', coordinates: [100.5, 20.5] } },
+        { scene_id: 'scene-a', observation_id: 'obs-2', geometry: { type: 'Point', coordinates: [100.6, 20.6] } },
+      ],
+    });
+    await flushPromises();
+    expect(wrapper.vm.activeCarbonFootprints).toHaveLength(2);
+    expect(wrapper.vm.footprintCountsByDataset['carbon-a']).toBe(2);
+    expect(wrapper.vm.carbonFootprintLoading).toBe(false);
+    expect(wrapper.vm.gridPreviewLoading).toBe(true);
+
+    pending['/v1/partition/carbon/grid-preview']({
+      cells: [{ space_code: 'H5-auto', scene_id: 'scene-a', grid_level: 5, geometry: { type: 'Polygon', coordinates: [[[100, 20], [101, 20], [100.5, 21], [100, 20]]] } }],
+      items: [{ scene_id: 'scene-a', observation_id: 'auto-obs', geometry: { type: 'Point', coordinates: [100.5, 20.5] } }],
+    });
+    await flushPromises();
+    expect(wrapper.vm.gridPreviewLoading).toBe(false);
+    expect(wrapper.vm.activeGridGeometries.map((item) => item.label)).toEqual(['H5-auto']);
+    expect(wrapper.vm.activeCarbonFootprints.map((item) => item.observation_id)).toEqual(['obs-1', 'obs-2']);
+    expect(wrapper.vm.footprintCountsByDataset['carbon-a']).toBe(2);
+  });
+
+  it('ignores a late footprint response after a newer grid preview starts', async () => {
+    const store = usePartitionStore();
+    store.setDatasets('carbon', [{
+      dataset_id: 'carbon-a', dataset_title: 'TanSat A', data_type: 'carbon',
+      scenes: [{ scene_id: 'scene-a', source_batch_ids: ['load-a'] }],
+      assets: [],
+      partition: { grid_type: 'isea4h', requested_grid_level: 6, partition_method: 'entity' },
+    }]);
+    const pending = { footprints: [], grid: [] };
+    requestJson.mockImplementation((path) => new Promise((resolve) => {
+      if (path === '/v1/partition/carbon/footprints') pending.footprints.push(resolve);
+      else pending.grid.push(resolve);
+    }));
+    const wrapper = mount(PartitionView, {
+      global: {
+        stubs: {
+          GlobeMap: GlobeMapStub, ...singleButtonStubs, GridParameters: true, BatchAssetsPanel: true,
+          QualityView: true, DataManagementView: true, 'el-drawer': { template: '<div><slot /></div>' },
+        },
+      },
+    });
+
+    await wrapper.get('[data-testid="partition-module-carbon"]').trigger('click');
+    await wrapper.get('[data-testid="load-carbon-footprints"]').trigger('click');
+    await wrapper.get('[data-testid="load-map"]').trigger('click');
+    expect(pending.grid).toHaveLength(1);
+    expect(pending.footprints).toHaveLength(1);
+    const footprintCall = requestJson.mock.calls.find(([path]) => path === '/v1/partition/carbon/footprints');
+    expect(footprintCall[2].signal.aborted).toBe(false);
+
+    pending.grid[0]({
+      cells: [{ space_code: 'H5-new', scene_id: 'scene-a', grid_level: 5, geometry: { type: 'Polygon', coordinates: [[[100, 20], [101, 20], [100.5, 21], [100, 20]]] } }],
+      items: [{ scene_id: 'scene-a', observation_id: 'grid-obs', geometry: { type: 'Point', coordinates: [100.5, 20.5] } }],
+    });
+    await flushPromises();
+    expect(wrapper.vm.activeCarbonFootprints.map((item) => item.observation_id)).toEqual(['grid-obs']);
+    expect(wrapper.vm.gridPreviewLoading).toBe(false);
+    expect(wrapper.vm.carbonFootprintLoading).toBe(true);
+
+    pending.footprints[0]({
+      items: [
+        { scene_id: 'scene-a', observation_id: 'late-1', geometry: { type: 'Point', coordinates: [100.7, 20.7] } },
+        { scene_id: 'scene-a', observation_id: 'late-2', geometry: { type: 'Point', coordinates: [100.8, 20.8] } },
+      ],
+    });
+    await flushPromises();
+    expect(wrapper.vm.activeCarbonFootprints.map((item) => item.observation_id)).toEqual(['grid-obs']);
+    expect(wrapper.vm.footprintCountsByDataset['carbon-a']).toBe(1);
+    expect(wrapper.vm.carbonFootprintLoading).toBe(false);
+    expect(wrapper.vm.activeGridGeometries.map((item) => item.label)).toEqual(['H5-new']);
+  });
+
+  it('clears footprint counts with the footprint layer but keeps them when only the grid is reset', async () => {
+    const store = usePartitionStore();
+    store.setDatasets('carbon', [{
+      dataset_id: 'carbon-a', dataset_title: 'TanSat A', data_type: 'carbon',
+      scenes: [{ scene_id: 'scene-a', source_batch_ids: ['load-a'] }],
+      assets: [{ source_asset_id: 'asset-a', bbox: [100, 20, 101, 21] }],
+      partition: { grid_type: 'isea4h', requested_grid_level: 6, partition_method: 'entity' },
+    }]);
+    requestJson.mockImplementation(async (path) => (
+      path === '/v1/partition/carbon/footprints'
+        ? { items: [
+          { scene_id: 'scene-a', observation_id: 'obs-1', geometry: { type: 'Point', coordinates: [100.5, 20.5] } },
+          { scene_id: 'scene-a', observation_id: 'obs-2', geometry: { type: 'Point', coordinates: [100.6, 20.6] } },
+        ] }
+        : {
+          cells: [{ space_code: 'H5-a', scene_id: 'scene-a', grid_level: 5, geometry: { type: 'Polygon', coordinates: [[[100, 20], [101, 20], [100.5, 21], [100, 20]]] } }],
+          items: [{ scene_id: 'scene-a', observation_id: 'auto-obs', geometry: { type: 'Point', coordinates: [100.5, 20.5] } }],
+        }
+    ));
+    const wrapper = mount(PartitionView, {
+      global: {
+        stubs: {
+          GlobeMap: GlobeMapStub, ...singleButtonStubs, GridParameters: true, BatchAssetsPanel: true,
+          QualityView: true, DataManagementView: true, 'el-drawer': { template: '<div><slot /></div>' },
+        },
+      },
+    });
+
+    await wrapper.get('[data-testid="partition-module-carbon"]').trigger('click');
+    await wrapper.get('[data-testid="load-map"]').trigger('click');
+    await flushPromises();
+    expect(wrapper.vm.cellCountsByDataset['carbon-a']).toBe(1);
+    expect(wrapper.vm.footprintCountsByDataset['carbon-a']).toBe(1);
+
+    await wrapper.get('[data-testid="load-carbon-footprints"]').trigger('click');
+    await flushPromises();
+    expect(wrapper.vm.activeCarbonFootprints).toHaveLength(2);
+    expect(wrapper.vm.footprintCountsByDataset['carbon-a']).toBe(2);
+
+    await wrapper.get('[data-testid="reset-grid"]').trigger('click');
+    expect(wrapper.vm.activeGridGeometries).toEqual([]);
+    expect(wrapper.vm.cellCountsByDataset).toEqual({});
+    expect(wrapper.vm.activeCarbonFootprints).toHaveLength(2);
+    expect(wrapper.vm.footprintCountsByDataset['carbon-a']).toBe(2);
+    expect(wrapper.get('[data-testid="partition-map-stub"]').attributes('data-geometry-count')).toBe('3');
+
+    await wrapper.get('[data-testid="reset-carbon-footprints"]').trigger('click');
+    expect(wrapper.vm.activeCarbonFootprints).toEqual([]);
+    expect(wrapper.vm.footprintCountsByDataset).toEqual({});
+    expect(wrapper.get('[data-testid="partition-map-stub"]').attributes('data-geometry-count')).toBe('1');
+  });
+
+  it('does not restore footprints from an in-flight grid preview after footprints are cleared', async () => {
+    const store = usePartitionStore();
+    store.setDatasets('carbon', [{
+      dataset_id: 'carbon-a', dataset_title: 'TanSat A', data_type: 'carbon',
+      scenes: [{ scene_id: 'scene-a', source_batch_ids: ['load-a'] }],
+      assets: [],
+      partition: { grid_type: 'isea4h', requested_grid_level: 6, partition_method: 'entity' },
+    }]);
+    let resolveFootprints;
+    let resolveGrid;
+    requestJson.mockImplementation((path) => new Promise((resolve) => {
+      if (path === '/v1/partition/carbon/footprints') resolveFootprints = resolve;
+      else resolveGrid = resolve;
+    }));
+    const wrapper = mount(PartitionView, {
+      global: {
+        stubs: {
+          GlobeMap: GlobeMapStub, ...singleButtonStubs, GridParameters: true, BatchAssetsPanel: true,
+          QualityView: true, DataManagementView: true, 'el-drawer': { template: '<div><slot /></div>' },
+        },
+      },
+    });
+
+    await wrapper.get('[data-testid="partition-module-carbon"]').trigger('click');
+    await wrapper.get('[data-testid="load-carbon-footprints"]').trigger('click');
+    resolveFootprints({
+      items: [{ scene_id: 'scene-a', observation_id: 'old-obs', geometry: { type: 'Point', coordinates: [100.5, 20.5] } }],
+    });
+    await flushPromises();
+    expect(wrapper.vm.activeCarbonFootprints).toHaveLength(1);
+
+    await wrapper.get('[data-testid="load-map"]').trigger('click');
+    expect(wrapper.vm.gridPreviewLoading).toBe(true);
+    await wrapper.get('[data-testid="reset-carbon-footprints"]').trigger('click');
+    expect(wrapper.vm.activeCarbonFootprints).toEqual([]);
+    expect(wrapper.vm.footprintCountsByDataset).toEqual({});
+
+    resolveGrid({
+      cells: [{ space_code: 'H5-late', scene_id: 'scene-a', grid_level: 5, geometry: { type: 'Polygon', coordinates: [[[100, 20], [101, 20], [100.5, 21], [100, 20]]] } }],
+      items: [{ scene_id: 'scene-a', observation_id: 'late-obs', geometry: { type: 'Point', coordinates: [100.5, 20.5] } }],
+    });
+    await flushPromises();
+    expect(wrapper.vm.gridPreviewLoading).toBe(false);
+    expect(wrapper.vm.activeGridGeometries.map((item) => item.label)).toEqual(['H5-late']);
+    expect(wrapper.vm.activeCarbonFootprints).toEqual([]);
+    expect(wrapper.vm.footprintCountsByDataset).toEqual({});
+  });
+
+  it('cancels carbon grid and footprint requests when switching product pages', async () => {
+    const store = usePartitionStore();
+    store.setDatasets('carbon', [{
+      dataset_id: 'carbon-a', dataset_title: 'TanSat A', data_type: 'carbon',
+      scenes: [{ scene_id: 'scene-a', source_batch_ids: ['load-a'] }],
+      assets: [{ source_asset_id: 'asset-a', bbox: [100, 20, 101, 21] }],
+      partition: { grid_type: 'isea4h', requested_grid_level: 6, partition_method: 'entity' },
+    }]);
+    let resolveGrid;
+    let resolveFootprints;
+    requestJson.mockImplementation((path) => new Promise((resolve) => {
+      if (path === '/v1/partition/carbon/footprints') resolveFootprints = resolve;
+      else resolveGrid = resolve;
+    }));
+    const wrapper = mount(PartitionView, {
+      global: {
+        stubs: {
+          GlobeMap: GlobeMapStub, ...singleButtonStubs, GridParameters: true, BatchAssetsPanel: true,
+          QualityView: true, DataManagementView: true, 'el-drawer': { template: '<div><slot /></div>' },
+        },
+      },
+    });
+
+    await wrapper.get('[data-testid="partition-module-carbon"]').trigger('click');
+    await wrapper.get('[data-testid="load-map"]').trigger('click');
+    await wrapper.get('[data-testid="load-carbon-footprints"]').trigger('click');
+    const gridSignal = requestJson.mock.calls.find(([path]) => path === '/v1/partition/carbon/grid-preview')[2].signal;
+    const footprintSignal = requestJson.mock.calls.find(([path]) => path === '/v1/partition/carbon/footprints')[2].signal;
+    expect(gridSignal.aborted).toBe(false);
+    expect(footprintSignal.aborted).toBe(false);
+
+    await wrapper.get('[data-testid="partition-module-optical"]').trigger('click');
+    expect(gridSignal.aborted).toBe(true);
+    expect(footprintSignal.aborted).toBe(true);
+    expect(wrapper.vm.gridPreviewLoading).toBe(false);
+    expect(wrapper.vm.carbonFootprintLoading).toBe(false);
+
+    resolveGrid({
+      cells: [{ space_code: 'stale-grid', scene_id: 'scene-a', grid_level: 5, geometry: { type: 'Point', coordinates: [100.5, 20.5] } }],
+      items: [{ scene_id: 'scene-a', observation_id: 'stale-obs', geometry: { type: 'Point', coordinates: [100.5, 20.5] } }],
+    });
+    resolveFootprints({
+      items: [{ scene_id: 'scene-a', observation_id: 'stale-obs-2', geometry: { type: 'Point', coordinates: [100.6, 20.6] } }],
+    });
+    await flushPromises();
+    expect(wrapper.vm.activeGridGeometries).toEqual([]);
+    expect(wrapper.vm.activeCarbonFootprints).toEqual([]);
+    expect(wrapper.get('[data-testid="partition-map-stub"]').attributes('data-geometry-count')).toBe('0');
+
+    await wrapper.get('[data-testid="partition-module-carbon"]').trigger('click');
+    expect(wrapper.get('[data-testid="partition-map-stub"]').attributes('data-geometry-count')).toBe('1');
   });
 
   it('discards a carbon footprint response after the selected scenes change', async () => {

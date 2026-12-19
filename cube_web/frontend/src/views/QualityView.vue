@@ -1,5 +1,5 @@
 <script setup>
-import { onMounted, onUnmounted, reactive, ref } from 'vue';
+import { computed, onMounted, onUnmounted, reactive, ref } from 'vue';
 import { ListOutline, RefreshOutline, SearchOutline } from '@vicons/ionicons5';
 import { ElMessage } from 'element-plus';
 
@@ -8,10 +8,11 @@ import { normalizePageResponse, pageQuery } from '@/api/pagination';
 import AppTable from '@/components/AppTable.vue';
 import StatusTag from '@/components/StatusTag.vue';
 import { useQualityStore } from '@/stores/quality';
-import { qualityExecutionErrorLabel } from '@/utils/qualityLabels';
+import { PARTITION_STATUS_FILTER_OPTIONS, qualityExecutionErrorLabel } from '@/utils/qualityLabels';
 import { notifyApiError } from '@/utils/errorHandler';
 import { formatShanghaiTime } from '@/utils/time';
 import PartitionQualityDrawer from '@/views/quality/PartitionQualityDrawer.vue';
+import QualityDetailDrawer from '@/views/quality/QualityDetailDrawer.vue';
 
 const props = defineProps({ embedded: Boolean });
 const store = useQualityStore();
@@ -23,9 +24,19 @@ const loading = ref(false);
 const error = ref('');
 const selectedId = ref('');
 const detail = ref(null);
+const detailError = ref('');
 const detailLoading = ref(false);
 const detailVisible = ref(false);
 const submitting = ref(false);
+const qualityDetailError = ref('');
+const qualityResultsError = ref('');
+const qualityErrorsError = ref('');
+let pendingExpectedQualityRunIds = [];
+let qualityDetailGeneration = 0;
+const activeQualityDetailError = computed(() => {
+  if (qualityDetailError.value) return qualityDetailError.value;
+  return store.activeTab === 'results' ? qualityResultsError.value : qualityErrorsError.value;
+});
 
 const ruleDrawerVisible = ref(false);
 const ruleDetailVisible = ref(false);
@@ -105,19 +116,20 @@ function scheduleQualityPoll(partitionRunId, expectedQualityRunIds = []) {
     if (pollGeneration !== qualityPollGeneration || detailGeneration !== detailRequestGeneration || selectedId.value !== partitionRunId) return;
     if (Date.now() - pollingStartedAt >= MAX_QUALITY_POLL_DURATION_MS) {
       qualityPollTimer = null;
-      error.value = '批次质检长时间未完成，请刷新页面或到任务列表确认状态';
+      detailError.value = '批次质检长时间未完成，当前显示的内容可能不是最新';
       return;
     }
     try {
       const response = await requestGet(`/v1/partition/runs/${encodeURIComponent(partitionRunId)}/quality`);
       if (pollGeneration !== qualityPollGeneration || detailGeneration !== detailRequestGeneration || selectedId.value !== partitionRunId) return;
       consecutiveFailures = 0;
-      error.value = '';
+      detailError.value = '';
       syncBatchFromDetail(response);
       if (expectedIds.length && !hasQualityRuns(response, expectedIds)) {
         qualityPollTimer = setTimeout(poll, nextPollDelay());
         return;
       }
+      pendingExpectedQualityRunIds = [];
       detail.value = response;
       const runs = qualityRunsInBatch(response);
       const trackedIds = expectedIds.length ? expectedIds : runs.map((run) => String(run.quality_run_id));
@@ -132,14 +144,14 @@ function scheduleQualityPoll(partitionRunId, expectedQualityRunIds = []) {
     } catch (requestError) {
       if (pollGeneration !== qualityPollGeneration || detailGeneration !== detailRequestGeneration || selectedId.value !== partitionRunId) return;
       notifyApiError(requestError, { silent: true, scope: 'quality-batch-poll' });
-      error.value = qualityExecutionErrorLabel(requestError) || '质检任务状态刷新失败';
+      const message = qualityExecutionErrorLabel(requestError) || '质检任务状态刷新失败';
+      detailError.value = detail.value ? `${message}；当前显示的是上次加载的内容` : message;
       consecutiveFailures += 1;
       const permanent = requestError?.retryable === false || [401, 403, 404].includes(requestError?.status);
       if (!permanent && consecutiveFailures < MAX_QUALITY_POLL_FAILURES) {
         qualityPollTimer = setTimeout(poll, nextPollDelay());
       } else {
         qualityPollTimer = null;
-        error.value = `${error.value}；请刷新页面或重新打开批次详情`;
       }
     }
   };
@@ -235,6 +247,8 @@ async function openBatchForRun(partitionRunId, { expectedQualityRunIds = [] } = 
   selectedId.value = partitionRunId;
   detailVisible.value = true;
   detail.value = null;
+  detailError.value = '';
+  pendingExpectedQualityRunIds = [...new Set(expectedQualityRunIds.map((qualityRunId) => String(qualityRunId)))];
   detailLoading.value = true;
   try {
     const response = await requestGet(`/v1/partition/runs/${encodeURIComponent(selectedId.value)}/quality`);
@@ -245,7 +259,9 @@ async function openBatchForRun(partitionRunId, { expectedQualityRunIds = [] } = 
       scheduleQualityPoll(partitionRunId, expectedQualityRunIds);
       return;
     }
+    pendingExpectedQualityRunIds = [];
     detail.value = response;
+    detailError.value = '';
     const qualityRunIds = expectedQualityRunIds.length
       ? expectedQualityRunIds
       : qualityRunsInBatch(response)
@@ -253,10 +269,18 @@ async function openBatchForRun(partitionRunId, { expectedQualityRunIds = [] } = 
         .map((run) => run.quality_run_id);
     if (activePartitionStatuses.has(response.status) || qualityRunIds.length) scheduleQualityPoll(partitionRunId, qualityRunIds);
   } catch (requestError) {
-    if (generation === detailRequestGeneration && selectedId.value === partitionRunId) error.value = qualityExecutionErrorLabel(requestError) || '剖分批次详情加载失败';
+    if (generation === detailRequestGeneration && selectedId.value === partitionRunId) {
+      const message = qualityExecutionErrorLabel(requestError) || '剖分批次详情加载失败';
+      detailError.value = detail.value ? `${message}；当前显示的是上次加载的内容` : message;
+    }
   } finally {
     if (generation === detailRequestGeneration && selectedId.value === partitionRunId) detailLoading.value = false;
   }
+}
+
+function retryBatchDetail() {
+  if (!selectedId.value) return;
+  return openBatchForRun(selectedId.value, { expectedQualityRunIds: pendingExpectedQualityRunIds });
 }
 
 async function retryQualityRun(run) {
@@ -317,18 +341,129 @@ async function exportQualityErrors(qualityRun) {
   }
 }
 
+async function loadQualityResults(generation = qualityDetailGeneration) {
+  qualityResultsError.value = '';
+  try {
+    await store.loadResults();
+  } catch (requestError) {
+    if (generation === qualityDetailGeneration) {
+      qualityResultsError.value = qualityExecutionErrorLabel(requestError) || '质检规则结果加载失败';
+    }
+  }
+}
+
+async function loadQualityErrors(generation = qualityDetailGeneration) {
+  qualityErrorsError.value = '';
+  try {
+    await store.loadErrors();
+  } catch (requestError) {
+    if (generation === qualityDetailGeneration) {
+      qualityErrorsError.value = qualityExecutionErrorLabel(requestError) || '质检问题明细加载失败';
+    }
+  }
+}
+
+async function loadQualityRunDetail(qualityRunId) {
+  if (!qualityRunId) return;
+  const generation = ++qualityDetailGeneration;
+  qualityDetailError.value = '';
+  qualityResultsError.value = '';
+  qualityErrorsError.value = '';
+  try {
+    await store.openDetail(qualityRunId);
+  } catch (requestError) {
+    if (generation === qualityDetailGeneration) {
+      qualityDetailError.value = qualityExecutionErrorLabel(requestError) || '质检问题明细加载失败';
+    }
+    return;
+  }
+  if (generation !== qualityDetailGeneration) return;
+  await Promise.all([loadQualityResults(generation), loadQualityErrors(generation)]);
+}
+
+async function openQualityDetail(run) {
+  await loadQualityRunDetail(run?.quality_run_id);
+}
+
+async function retryQualityDetail() {
+  await loadQualityRunDetail(store.selectedQualityRunId);
+}
+
+function closeQualityDetail() {
+  qualityDetailGeneration += 1;
+  qualityDetailError.value = '';
+  qualityResultsError.value = '';
+  qualityErrorsError.value = '';
+  store.closeDetail();
+}
+
+async function changeQualityTab(tab) {
+  store.activeTab = tab;
+  store.selectedErrorRows = [];
+  if (tab === 'results') await loadQualityResults();
+  else await loadQualityErrors();
+}
+
+async function applyQualityErrorFilters() {
+  store.errorPage = 1;
+  await loadQualityErrors();
+}
+
+async function changeQualityErrorPage(page) {
+  store.errorPage = page;
+  await loadQualityErrors();
+}
+
+async function changeQualityErrorPageSize(pageSize) {
+  store.errorPageSize = pageSize;
+  store.errorPage = 1;
+  await loadQualityErrors();
+}
+
+async function exportQualityErrorList({ format = 'csv', filtered = false } = {}) {
+  try {
+    const result = await store.exportErrors(format, filtered);
+    if (!result) return;
+    ElMessage.success(`已导出：${result.filename || '质检问题明细'}`);
+  } catch (requestError) {
+    notifyApiError(requestError, { scope: 'QualityView', message: qualityExecutionErrorLabel(requestError) || '导出质检问题明细失败' });
+  }
+}
+
+async function rerunQualityDetail(payload) {
+  if (!payload?.dataset_id || !payload?.output_version) return;
+  try {
+    const response = await store.rerun(payload.dataset_id, payload.output_version);
+    if (!response?.quality_run_id) throw new Error('质检重试未返回新的任务');
+    qualityDetailError.value = '';
+    qualityResultsError.value = '';
+    qualityErrorsError.value = '';
+    ElMessage.success('已提交质检重试');
+    if (selectedId.value) {
+      await openBatchForRun(selectedId.value, { expectedQualityRunIds: [response.quality_run_id] });
+    }
+    await loadBatches();
+  } catch (requestError) {
+    notifyApiError(requestError, { scope: 'QualityView', message: qualityExecutionErrorLabel(requestError) || '质检立即重试提交失败' });
+  }
+}
+
 function closeDetail() {
   detailRequestGeneration += 1;
   clearQualityPoll();
   detailVisible.value = false;
   selectedId.value = '';
   detail.value = null;
+  detailError.value = '';
+  pendingExpectedQualityRunIds = [];
 }
 
 onMounted(() => { loadBatches(); });
 onUnmounted(() => {
   detailRequestGeneration += 1;
+  qualityDetailGeneration += 1;
   clearQualityPoll();
+  store.dispose();
 });
 </script>
 
@@ -345,13 +480,7 @@ onUnmounted(() => {
       </el-form-item>
       <el-form-item>
         <el-select v-model="filters.status" clearable placeholder="批次状态" style="width: 150px">
-          <el-option label="待处理" value="pending" />
-          <el-option label="排队中" value="queued" />
-          <el-option label="运行中" value="running" />
-          <el-option label="已完成" value="completed" />
-          <el-option label="部分失败" value="partial_failure" />
-          <el-option label="失败" value="failed" />
-          <el-option label="已取消" value="cancelled" />
+          <el-option v-for="option in PARTITION_STATUS_FILTER_OPTIONS" :key="option.value" :label="option.label" :value="option.value" />
         </el-select>
       </el-form-item>
       <el-form-item>
@@ -391,7 +520,32 @@ onUnmounted(() => {
         <el-table-column label="操作" width="105" fixed="right"><template #default="{ row }"><el-button :data-testid="`quality-task-detail-${row.partition_run_id}`" link type="primary" @click.stop="openBatch(row)">任务详情</el-button></template></el-table-column>
       </AppTable>
     </div>
-    <PartitionQualityDrawer :visible="detailVisible" :detail="detail" :loading="detailLoading" :submitting="submitting" :exporting="store.exporting" @close="closeDetail" @cancel-partition="cancelPartition" @retry-failed-partition="retryFailedPartition" @retry-quality-run="retryQualityRun" @export-quality-errors="exportQualityErrors" />
+    <PartitionQualityDrawer :visible="detailVisible" :detail="detail" :loading="detailLoading" :error="detailError" :submitting="submitting" :exporting="store.exporting" @close="closeDetail" @retry-detail="retryBatchDetail" @cancel-partition="cancelPartition" @retry-failed-partition="retryFailedPartition" @retry-quality-run="retryQualityRun" @export-quality-errors="exportQualityErrors" @open-quality-detail="openQualityDetail" />
+    <QualityDetailDrawer
+      :visible="store.detailVisible"
+      :loading="store.detailLoading"
+      :detail="store.detail"
+      :results="store.results"
+      :results-page="store.resultsPage"
+      :errors="store.errors"
+      :error-page="store.errorPage"
+      :error-page-size="store.errorPageSize"
+      :error-total="store.errorTotal"
+      :error-filters="store.errorFilters"
+      :active-tab="store.activeTab"
+      :exporting="store.exporting"
+      :rerunning="store.rerunning"
+      :export-filename="store.exportFilename"
+      :error="activeQualityDetailError"
+      @close="closeQualityDetail"
+      @retry-detail="retryQualityDetail"
+      @tab-change="changeQualityTab"
+      @load-errors="applyQualityErrorFilters"
+      @error-page-change="changeQualityErrorPage"
+      @error-page-size-change="changeQualityErrorPageSize"
+      @export="exportQualityErrorList"
+      @rerun="rerunQualityDetail"
+    />
 
     <el-drawer v-model="ruleDrawerVisible" title="质检规则" size="min(900px, 94vw)" destroy-on-close>
       <div class="rule-version">规则集版本 <strong>{{ store.ruleCatalog?.rule_set_version || '-' }}</strong></div>
@@ -475,7 +629,7 @@ onUnmounted(() => {
 </template>
 
 <style scoped>
-.quality-view { padding: 24px; }
+.quality-view { box-sizing: border-box; max-width: 100%; padding: 24px; }
 .quality-view.embedded { padding: 0; }
 .filter-bar { display: flex; align-items: center; flex-wrap: wrap; gap: 0 10px; margin-bottom: 16px; }
 .filter-bar :deep(.el-form-item) { margin-bottom: 8px; }
@@ -487,7 +641,7 @@ onUnmounted(() => {
 .filter-actions-end { display: flex; align-items: center; gap: 8px; margin-left: auto; }
 .quality-batch-table :deep(.el-table .cell) { padding-right: 14px; padding-left: 14px; }
 .quality-batch-table :deep(.el-table th .cell), .quality-batch-table :deep(.el-table td .cell) { text-align: center; }
-.quality-batch-table { width: 100%; }
+.quality-batch-table { width: 100%; min-width: 0; max-width: 100%; }
 .quality-batch-table :deep(.el-table) { width: 100%; }
 .batch-cell { display: flex; flex-direction: column; min-width: 0; gap: 3px; }
 .batch-cell strong { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
@@ -528,6 +682,21 @@ onUnmounted(() => {
 }
 @media (max-width: 760px) {
   .quality-view { padding: 16px; }
+  .filter-bar { flex-wrap: wrap; gap: 8px 0; margin-bottom: 12px; }
+  .filter-bar :deep(.el-form-item) { display: flex; flex: 0 0 100%; width: 100%; min-width: 0; margin: 0; }
+  .filter-bar :deep(.el-form-item__content) { flex: 1 1 auto; min-width: 0; max-width: 100%; }
+  .filter-bar :deep(.el-input),
+  .filter-bar :deep(.el-select),
+  .filter-bar :deep(.el-date-editor) { width: 100% !important; max-width: 100%; }
+  .filter-bar .filter-actions :deep(.el-form-item__content) { flex-wrap: wrap; gap: 8px; }
+  .filter-bar .filter-actions :deep(.el-button + .el-button) { margin-left: 0; }
+  .filter-actions-end { flex: 1 1 100%; min-width: 0; flex-wrap: wrap; margin-left: 0; }
+  .filter-actions-end :deep(.el-button) { flex: 1 1 auto; }
   .rule-detail-grid { grid-template-columns: 1fr; }
+  .quality-batch-table :deep(.el-pagination) { flex-wrap: wrap; justify-content: center; gap: 8px 4px; width: 100%; max-width: 100%; white-space: normal; }
+  .quality-batch-table :deep(.el-pagination__total),
+  .quality-batch-table :deep(.el-pagination__sizes) { margin-right: 0; }
+  .quality-batch-table :deep(.el-pager) { flex-wrap: wrap; justify-content: center; max-width: 100%; }
+  .quality-batch-table :deep(.el-pager li) { margin: 0 2px; }
 }
 </style>

@@ -49,6 +49,28 @@ function partitionedAwaitingIngest(bandUnitId, gridType, gridLevel) {
   };
 }
 
+function failedPartition(bandUnitId, gridType, gridLevel) {
+  return {
+    band_unit_id: bandUnitId,
+    grid_type: gridType,
+    grid_level: gridLevel,
+    partition_status: 'failed',
+    quality_status: null,
+    ingest_status: 'pending',
+    output_version: null,
+    error_message: 'mock partition failure for re-partition eligibility',
+    attempt_no: 1,
+    updated_at: '2026-07-20T08:00:00+08:00',
+  };
+}
+
+function partitionedIngested(bandUnitId, gridType, gridLevel) {
+  return {
+    ...partitionedAwaitingIngest(bandUnitId, gridType, gridLevel),
+    ingest_status: 'completed',
+  };
+}
+
 const DATASETS = [
   {
     dataset_id: 'optical-standard',
@@ -248,7 +270,14 @@ const DATASETS = [
           {
             band_unit_id: 'band-carbon-xco2', asset_id: 'carbon-asset', band_code: 'XCO2',
             band_name: '二氧化碳柱浓度', band_type: 'variable', unit: 'ppm', display_order: 0,
-            grid_statuses: [partitionedAwaitingIngest('band-carbon-xco2', 'isea4h', 5)],
+            // Carbon is locked to isea4h; a failed prior attempt stays selectable
+            // for re-partition in the dataset drawer (completed isea4h is blocked).
+            grid_statuses: [failedPartition('band-carbon-xco2', 'isea4h', 5)],
+          },
+          {
+            band_unit_id: 'band-carbon-xco2-done', asset_id: 'carbon-asset', band_code: 'XCO2_DONE',
+            band_name: '二氧化碳柱浓度（已完成）', band_type: 'variable', unit: 'ppm', display_order: 1,
+            grid_statuses: [partitionedIngested('band-carbon-xco2-done', 'isea4h', 6)],
           },
         ],
       },
@@ -470,9 +499,16 @@ function validateRun(body, state) {
   if (Object.hasOwn(body, 'batch_id')) return 'batch_id must not be sent';
   if (!Array.isArray(body.datasets) || !body.datasets.length) return 'datasets are required';
   for (const dataset of body.datasets) {
-    if (!DATASETS_BY_ID[dataset.dataset_id]) return `unknown dataset: ${dataset.dataset_id}`;
+    const fixtureDataset = DATASETS_BY_ID[dataset.dataset_id];
+    if (!fixtureDataset) return `unknown dataset: ${dataset.dataset_id}`;
     if (!Array.isArray(dataset.scene_ids) || !dataset.scene_ids.length) return 'scene_ids are required';
     if (!Array.isArray(dataset.band_unit_ids) || !dataset.band_unit_ids.length) return 'band_unit_ids are required';
+    const knownSceneIds = new Set(fixtureDataset.scenes.map((scene) => scene.scene_id));
+    if (dataset.scene_ids.some((sceneId) => !knownSceneIds.has(sceneId))) return 'scene does not belong to the selected dataset';
+    const knownBandUnitIds = new Set(allBands(fixtureDataset).map((band) => band.band_unit_id));
+    if (dataset.band_unit_ids.some((bandUnitId) => !knownBandUnitIds.has(bandUnitId))) {
+      return 'band_unit_ids do not belong to the selected dataset';
+    }
     if (Object.hasOwn(dataset, 'grid_config_locked')) return 'grid_config_locked must not be sent to runs';
     const partitionError = validatePartition(dataset.partition);
     if (partitionError) return partitionError;
@@ -503,8 +539,17 @@ export async function installFullChainRoutes(page) {
   // service. This is what makes the suite provably side-effect free.
   await page.route('**/*', async (route) => {
     const url = route.request().url();
-    const pathname = new URL(url).pathname;
-    if (pathname.startsWith('/v1/') || pathname.startsWith('/api/')) {
+    const parsed = new URL(url);
+    // Keep the whole run on loopback: static assets come from the Vite dev
+    // server, and any external request (for example Cesium preview imagery)
+    // is blocked instead of leaving the machine.
+    if ((parsed.protocol === 'http:' || parsed.protocol === 'https:')
+      && !['127.0.0.1', 'localhost', '[::1]'].includes(parsed.hostname)) {
+      await route.abort('blockedbyclient');
+      return;
+    }
+    const pathname = parsed.pathname;
+    if (pathname.startsWith('/v1/') || pathname.startsWith('/api/') || pathname.startsWith('/health')) {
       unmocked.push(url);
       await json(route, { detail: 'request not mocked; refusing to touch real services' }, 500);
       return;
@@ -541,7 +586,9 @@ export async function installFullChainRoutes(page) {
 
   await page.route('**/v1/partition/load-batches?**', async (route) => {
     const dataType = new URL(route.request().url()).searchParams.get('data_type');
-    const batches = DATASETS.map((dataset) => staticBatch(dataset));
+    const batches = DATASETS
+      .filter((dataset) => !dataType || dataset.data_type === dataType)
+      .map((dataset) => staticBatch(dataset));
     for (const reload of state.reloadBatches.values()) {
       if (!dataType || reload.dataType === dataType) batches.push(reload.batchSummary);
     }

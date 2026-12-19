@@ -2,6 +2,7 @@ import { describe, expect, it } from 'vitest';
 
 import {
   filterActiveQualityRules,
+  PARTITION_STATUS_FILTER_OPTIONS,
   qualityErrorLabel,
   qualityExecutionErrorLabel,
   qualityRecoveryLabel,
@@ -49,6 +50,15 @@ describe('quality recovery labels', () => {
       'asset_readability',
       'carbon_schema',
     ]);
+  });
+
+  it('matches the partition_runs schema statuses accepted by the list filter', () => {
+    expect(PARTITION_STATUS_FILTER_OPTIONS.map((item) => item.value)).toEqual([
+      'pending', 'queued', 'running', 'completed', 'partial_failure', 'failed', 'cancelled',
+    ]);
+    expect(PARTITION_STATUS_FILTER_OPTIONS.every((item) => item.label && item.label !== item.value)).toBe(true);
+    expect(PARTITION_STATUS_FILTER_OPTIONS.find((item) => item.value === 'pending').label).toBe('等待中');
+    expect(PARTITION_STATUS_FILTER_OPTIONS.find((item) => item.value === 'queued').label).toBe('已排队');
   });
 
   it('names the acquisition-time bucket explicitly', () => {

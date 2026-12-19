@@ -35,6 +35,10 @@
 
     /* 过渡 */
     --transition: all 0.3s ease;
+
+    /* Element Plus 次要文本与占位符满足 WCAG AA（白底与浅灰底 >= 4.5:1） */
+    --el-text-color-secondary: #596575;
+    --el-text-color-placeholder: #5f6b7a;
 }
 
 * {
@@ -163,18 +167,9 @@ body {
     top: 0;
     z-index: 1000;
     color: #fff;
-    background: linear-gradient(90deg, #1758aa 0%, #1f72d4 45%, #2f91ea 100%);
+    /* 最浅色停靠点与纯白文字对比度 >= 6:1，叠加状态背景仍有充足余量 */
+    background: linear-gradient(90deg, #0d3f80 0%, #1155a3 50%, #1761b5 100%);
     box-shadow: 0 10px 28px rgba(15, 78, 72, 0.24);
-}
-
-.portal-header::before {
-    content: '';
-    position: absolute;
-    inset: 0;
-    pointer-events: none;
-    background:
-        radial-gradient(360px 120px at 0% 0%, rgba(255, 255, 255, 0.15), transparent 70%),
-        linear-gradient(120deg, rgba(255, 255, 255, 0.08), transparent 30%);
 }
 
 .portal-header-inner {
@@ -192,6 +187,11 @@ body {
     display: flex;
     align-items: center;
     min-width: 0;
+    /* 品牌图是透明底深色字，浅色底板保证蓝色渐变与窄屏上都能读清 */
+    padding: 5px 10px;
+    background: #fff;
+    border-radius: 8px;
+    box-shadow: 0 2px 8px rgba(0, 0, 0, 0.16);
 }
 
 .portal-brand-image {
@@ -241,7 +241,7 @@ body {
 
 .portal-brand-subtitle {
     font-size: 12px;
-    color: rgba(255, 255, 255, 0.82);
+    color: #fff;
     line-height: 1.1;
     white-space: nowrap;
     max-width: min(52vw, 620px);
@@ -264,7 +264,7 @@ body {
 }
 
 .portal-nav a {
-    color: rgba(255, 255, 255, 0.9);
+    color: #fff;
     text-decoration: none;
     padding: 0 16px;
     font-size: 14px;
@@ -280,12 +280,12 @@ body {
 }
 
 .portal-nav a:hover {
-    background: rgba(255, 255, 255, 0.1);
+    background: rgba(0, 0, 0, 0.12);
     color: #fff;
 }
 
 .portal-nav a.active {
-    background: rgba(255, 255, 255, 0.16);
+    background: rgba(0, 0, 0, 0.18);
     color: #fff;
     border-bottom-color: #fff;
 }
@@ -301,7 +301,7 @@ body {
     align-items: center;
     gap: 8px;
     min-width: 0;
-    color: rgba(255, 255, 255, 0.9);
+    color: #fff;
     font-size: 14px;
 }
 
@@ -318,8 +318,8 @@ body {
 }
 
 .service-auth-btn {
-    border: 1px solid rgba(255, 255, 255, 0.3);
-    background: rgba(255, 255, 255, 0.1);
+    border: 1px solid rgba(255, 255, 255, 0.6);
+    background: rgba(0, 0, 0, 0.16);
     color: #fff;
     border-radius: 6px;
     padding: 6px 16px;
@@ -329,7 +329,7 @@ body {
 }
 
 .service-auth-btn:hover {
-    background: rgba(255, 255, 255, 0.2);
+    background: rgba(0, 0, 0, 0.26);
 }
 
 .service-auth-btn-compact {
@@ -351,8 +351,8 @@ body {
 }
 
 .user-chip {
-    border: 1px solid rgba(255, 255, 255, 0.18);
-    background: rgba(255, 255, 255, 0.14);
+    border: 1px solid rgba(255, 255, 255, 0.55);
+    background: rgba(0, 0, 0, 0.16);
     color: #fff;
     min-height: 36px;
     padding: 0 16px;
@@ -2623,6 +2623,88 @@ section {
     overflow-wrap: anywhere;
 }
 
+.config-readonly-value {
+    display: flex;
+    align-items: center;
+    width: 100%;
+    min-height: 32px;
+    padding: 0 11px;
+    border: 1px solid var(--border);
+    border-radius: 4px;
+    background: #f7f8fa;
+    color: var(--gray);
+    font-size: 13px;
+    line-height: 1.4;
+    overflow-wrap: anywhere;
+}
+
+@media (max-width: 992px) {
+    .config-layout {
+        grid-template-columns: minmax(0, 1fr);
+    }
+
+    .config-side-panel {
+        position: static;
+    }
+}
+
+@media (max-width: 768px) {
+    .config-page {
+        padding: 12px 12px 24px;
+    }
+
+    .config-toolbar {
+        grid-template-columns: minmax(0, 1fr);
+        padding: 14px;
+        gap: 12px;
+    }
+
+    .config-toolbar h1 {
+        overflow-wrap: anywhere;
+    }
+
+    .config-actions {
+        justify-content: flex-start;
+        gap: 8px;
+    }
+
+    .config-actions .el-button {
+        margin-left: 0;
+    }
+
+    .config-main-panel {
+        padding: 0 12px 16px;
+    }
+
+    .config-form-grid {
+        grid-template-columns: repeat(2, minmax(0, 1fr));
+        gap: 12px;
+    }
+
+    .config-form .el-form-item,
+    .config-form .el-form-item__content {
+        min-width: 0;
+    }
+}
+
+@media (max-width: 480px) {
+    .config-main-panel .el-tabs__item {
+        padding: 0 10px;
+    }
+
+    .config-form-grid {
+        grid-template-columns: minmax(0, 1fr);
+    }
+
+    .config-side-panel {
+        padding: 12px;
+    }
+
+    .config-actions .el-button {
+        flex: 1 1 calc(50% - 4px);
+    }
+}
+
 /* ========================================
    编码结构可视化
    ======================================== */
@@ -3103,11 +3185,14 @@ section {
 
     .portal-brand {
         grid-area: brand;
+        padding: 3px 6px;
+        border-radius: 6px;
+        max-width: 100%;
     }
 
     .portal-brand-image {
         width: min(420px, 100%);
-        height: 52px;
+        height: 40px;
         object-position: left center;
     }
 
@@ -4702,4 +4787,146 @@ section {
 /* 下划线连写的长 ID/文件名（如 S1C_..._COG.SAFE）在描述表格里也要能换行，避免溢出单元格 */
 .el-descriptions__content {
     overflow-wrap: anywhere;
+}
+
+@media (max-width: 480px) {
+    .portal-header-inner {
+        padding: 10px 12px;
+        gap: 8px;
+    }
+
+    .portal-brand-image {
+        height: 34px;
+    }
+
+    .portal-header-side {
+        min-width: 0;
+    }
+
+    .service-role-switch {
+        max-width: 140px;
+        gap: 4px;
+    }
+
+    .service-role-switch > .service-user-name {
+        max-width: 64px;
+    }
+
+    .service-role-switch > span:not(.service-user-name) {
+        display: none;
+    }
+
+    .service-auth-btn-compact {
+        padding: 4px 8px;
+        flex-shrink: 0;
+    }
+
+    .portal-nav a {
+        padding: 0 12px;
+    }
+}
+
+/* ========================================
+   Element Plus 对比度（WCAG AA）
+   ======================================== */
+
+/* 占位符（输入框、日期范围、选择器） */
+.el-input__inner::placeholder,
+.el-textarea__inner::placeholder,
+.el-date-editor .el-range-input::placeholder {
+    color: var(--el-text-color-placeholder);
+    opacity: 1;
+}
+
+.el-select__placeholder.is-transparent {
+    color: var(--el-text-color-placeholder);
+}
+
+/* 主色链接按钮、激活页签与分页页码 */
+.el-button--primary.is-link,
+.el-button--primary.is-text,
+.el-tabs__item.is-active,
+.el-tabs__item:hover {
+    color: var(--primary);
+}
+
+.el-button--primary.is-link:not(.is-disabled):hover,
+.el-button--primary.is-link:not(.is-disabled):focus-visible,
+.el-button--primary.is-text:not(.is-disabled):hover,
+.el-button--primary.is-text:not(.is-disabled):focus-visible {
+    color: var(--primary-dark);
+}
+
+.el-pagination.is-background .btn-prev.is-active,
+.el-pagination.is-background .btn-next.is-active,
+.el-pagination.is-background .el-pager li.is-active {
+    background-color: var(--primary);
+    color: #fff;
+}
+
+/* 状态标签：保留原有浅色底纹，文字加深到 AA */
+.el-tag.el-tag--primary {
+    --el-tag-text-color: #15559e;
+    --el-tag-bg-color: #ecf5ff;
+    --el-tag-border-color: #a9cdf5;
+    --el-tag-hover-color: #15559e;
+}
+
+.el-tag.el-tag--success {
+    --el-tag-text-color: #1f6b3c;
+    --el-tag-bg-color: #f0f9eb;
+    --el-tag-border-color: #b7dfc8;
+    --el-tag-hover-color: #1f6b3c;
+}
+
+.el-tag.el-tag--info {
+    --el-tag-text-color: #4e5969;
+    --el-tag-bg-color: #f4f4f5;
+    --el-tag-border-color: #d3d6db;
+    --el-tag-hover-color: #4e5969;
+}
+
+.el-tag.el-tag--warning {
+    --el-tag-text-color: #8a4f0b;
+    --el-tag-bg-color: #fdf6ec;
+    --el-tag-border-color: #ecd3a8;
+    --el-tag-hover-color: #8a4f0b;
+}
+
+.el-tag.el-tag--danger,
+.el-tag.el-tag--error {
+    --el-tag-text-color: #a52222;
+    --el-tag-bg-color: #fef0f0;
+    --el-tag-border-color: #f1b6b6;
+    --el-tag-hover-color: #a52222;
+}
+
+/* 组件内历史硬编码的浅灰次要文字：统一提升到 AA（覆盖 scoped 样式） */
+.datasets-view .dataset-cell span,
+.rule-name span,
+.rule-detail-grid span,
+.rule-detail-section h4,
+.rule-detail-section > span,
+.worker-limit-note,
+.grid-summary-row span,
+.repartition-controls label,
+.ingest-view .view-header span,
+.ingest-view .candidate-meta,
+.ingest-view .ingest-history-heading span,
+.ingest-view .pending-ingest-heading span,
+.ingest-view .pending-state,
+.ingest-view .run-cell span,
+.ingest-view .run-progress > span,
+.ingest-view .manual-tree-summary,
+.ingest-view .manual-tree-header small,
+.ingest-view .manual-scene-header small,
+.ingest-view .manual-band-chip small,
+.ingest-view .manual-tree-empty,
+.batch-identity small,
+.scene-row small,
+.dataset-heading span,
+.section-toolbar span,
+.detail-state,
+.batch-cell span {
+    color: var(--el-text-color-secondary) !important;
 }

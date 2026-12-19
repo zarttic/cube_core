@@ -209,6 +209,80 @@ def test_metadata_and_scene_reassignment_are_audited() -> None:
     assert client.get("/v1/datasets/dataset-b/scenes").json()["total"] == 1
 
 
+def test_metadata_expected_timestamp_rejects_stale_tab_and_remains_backwards_compatible() -> None:
+    client, repository, _ = _fixture()
+    original = client.get("/v1/datasets/dataset-a").json()["updated_at"]
+    first = client.patch("/v1/datasets/dataset-a", json={
+        "dataset_title": "Tab one", "expected_updated_at": original,
+    })
+    assert first.status_code == 200
+    first_updated = first.json()["updated_at"]
+    assert first_updated != original
+    assert repository.datasets["dataset-a"]["updated_at"] == first_updated
+
+    stale = client.patch("/v1/datasets/dataset-a", json={
+        "dataset_title": "Tab two", "expected_updated_at": original,
+    })
+    assert stale.status_code == 409
+    assert stale.json()["detail"] == {
+        "code": "dataset_metadata_conflict",
+        "message": "数据集元数据已被其他页面修改，请载入最新内容后再保存",
+    }
+    assert client.get("/v1/datasets/dataset-a").json()["dataset_title"] == "Tab one"
+
+    second = client.patch("/v1/datasets/dataset-a", json={
+        "dataset_title": "Tab two refreshed", "expected_updated_at": first_updated,
+    })
+    assert second.status_code == 200
+    second_updated = second.json()["updated_at"]
+    assert second_updated != first_updated
+    assert repository.datasets["dataset-a"]["updated_at"] == second_updated
+
+    legacy = client.patch("/v1/datasets/dataset-a", json={"description": "legacy client"})
+    assert legacy.status_code == 200
+    assert legacy.json()["description"] == "legacy client"
+    assert repository.metadata_audit[-1]["changed_at"] == legacy.json()["updated_at"]
+
+    empty_expected = client.patch("/v1/datasets/dataset-a", json={"expected_updated_at": original})
+    assert empty_expected.status_code == 422
+    invalid_expected = client.patch("/v1/datasets/dataset-a", json={
+        "dataset_title": "bad", "expected_updated_at": "not-a-timestamp",
+    })
+    assert invalid_expected.status_code == 422
+
+
+def test_rapid_metadata_edits_advance_subsecond_timestamps() -> None:
+    client, repository, _ = _fixture()
+    repository.datasets["dataset-a"]["updated_at"] = "2026-07-15T00:00:00.123456+00:00"
+    first = client.patch("/v1/datasets/dataset-a", json={
+        "dataset_title": "Rapid one", "expected_updated_at": "2026-07-15T00:00:00.123456+00:00",
+    })
+    second = client.patch("/v1/datasets/dataset-a", json={
+        "dataset_title": "Rapid two", "expected_updated_at": first.json()["updated_at"],
+    })
+    assert first.status_code == 200
+    assert second.status_code == 200
+    assert first.json()["updated_at"] != second.json()["updated_at"]
+    assert second.json()["updated_at"] > first.json()["updated_at"]
+    assert len(first.json()["updated_at"].partition(".")[2]) >= 6
+    assert repository.datasets["dataset-a"]["updated_at"] == second.json()["updated_at"]
+    stale = client.patch("/v1/datasets/dataset-a", json={
+        "dataset_title": "Stale", "expected_updated_at": first.json()["updated_at"],
+    })
+    assert stale.status_code == 409
+
+
+def test_metadata_timestamp_comparison_accepts_utc_z_suffix() -> None:
+    client, _, _ = _fixture()
+    original = client.get("/v1/datasets/dataset-a").json()["updated_at"]
+    updated = client.patch("/v1/datasets/dataset-a", json={
+        "dataset_title": "Z suffix",
+        "expected_updated_at": original.replace("+00:00", "Z"),
+    })
+    assert updated.status_code == 200
+    assert updated.json()["dataset_title"] == "Z suffix"
+
+
 def test_failed_band_retry_and_actions_use_injected_domain_hooks() -> None:
     client, repository, hooks = _fixture()
     retry = client.post("/v1/datasets/dataset-a/bands/band-a2-b01/ingest-retry", json={})
@@ -499,6 +573,7 @@ def test_dataset_mutations_require_admin() -> None:
 
     assert [response.status_code for response in requests] == [403] * len(requests)
     assert repository.datasets["dataset-a"]["dataset_title"] == "Optical A"
+    assert client.get("/v1/datasets/dataset-a", headers=headers).status_code == 200
     assert repository.list_detail("dataset-a", "scenes", limit=20, offset=0)[1] == 2
     assert repository.details["dataset-a"]["ingest-records"][0]["status"] == "failed"
     assert hooks == {"quality": [], "publish": [], "withdraw": []}

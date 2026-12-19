@@ -19,30 +19,32 @@ const LOAD_BATCH_SPECS = [
   {
     key: 'optical', module: 'optical', label: '光学遥感', dataType: 'optical',
     batch: 'optical-batch', dataset: 'optical-standard', datasetTitle: '光学遥感标准验收数据集',
-    gridType: 'geohash', gridTypeLabel: '经纬度格网', level: 4, switchGrid: false, carbon: false,
+    gridType: 'geohash', gridTypeLabel: '经纬度格网', level: 4, switchGrid: false, carbon: false, gridLocked: false,
     bandUnitIds: ['band-optical-b02', 'band-optical-b03', 'band-optical-b04'],
-    bandCount: 3, previewCells: 2,
+    bandCount: 3, previewCells: 2, previewFootprints: 0,
   },
   {
     key: 'radar', module: 'radar', label: '雷达遥感', dataType: 'radar',
     batch: 'radar-batch', dataset: 'radar-standard', datasetTitle: '雷达遥感标准验收数据集',
-    gridType: 'mgrs', gridTypeLabel: '平面格网', level: 1, switchGrid: true, carbon: false,
+    gridType: 'mgrs', gridTypeLabel: '平面格网', level: 1, switchGrid: true, carbon: false, gridLocked: false,
     bandUnitIds: ['band-radar-vv', 'band-radar-vh'],
-    bandCount: 2, previewCells: 2,
+    bandCount: 2, previewCells: 2, previewFootprints: 0,
   },
   {
     key: 'product', module: 'product', label: '信息产品', dataType: 'product',
     batch: 'product-batch', dataset: 'product-standard', datasetTitle: '信息产品标准验收数据集',
-    gridType: 'isea4h', gridTypeLabel: '六边形格网', level: 6, switchGrid: true, carbon: false,
+    gridType: 'isea4h', gridTypeLabel: '六边形格网', level: 6, switchGrid: true, carbon: false, gridLocked: false,
     bandUnitIds: ['band-product-value-1', 'band-product-value-2'],
-    bandCount: 2, previewCells: 4,
+    bandCount: 2, previewCells: 4, previewFootprints: 0,
   },
   {
     key: 'carbon', module: 'carbon', label: '碳卫星', dataType: 'carbon',
     batch: 'carbon-batch', dataset: 'carbon-standard', datasetTitle: '碳卫星标准验收数据集',
-    gridType: 'geohash', gridTypeLabel: '经纬度格网', level: 4, switchGrid: false, carbon: true,
+    // Carbon only supports isea4h (locked grid control) and falls back to level 6.
+    gridType: 'isea4h', gridTypeLabel: '六边形格网', level: 6, switchGrid: false, carbon: true, gridLocked: true,
     bandUnitIds: ['band-carbon-xco2'],
-    bandCount: 1, previewCells: 2,
+    disabledBandUnitIds: ['band-carbon-xco2-done'],
+    bandCount: 1, previewCells: 2, previewFootprints: 1,
   },
 ];
 
@@ -77,8 +79,10 @@ const REPARTITION_SPECS = [
   {
     key: 'carbon', module: 'carbon', label: '碳卫星', dataType: 'carbon',
     batch: 'carbon-batch', dataset: 'carbon-standard', datasetTitle: '碳卫星标准验收数据集',
-    gridType: 'mgrs', gridTypeLabel: '平面格网', level: 0,
-    partitionedBand: null,
+    // Carbon is locked to isea4h; recommended level for 3000 m is 2.
+    gridType: 'isea4h', gridTypeLabel: '六边形格网', level: 2, gridLocked: true,
+    // Completed isea4h band stays visibly disabled; the failed attempt is selectable.
+    partitionedBand: 'band-carbon-xco2-done',
     selectBandUnitIds: ['band-carbon-xco2'],
     expandSceneIds: ['carbon-scene'],
     sceneIds: ['carbon-scene'],
@@ -123,10 +127,18 @@ test('partition page walks the full run chain for all data types with MinIO-back
     await expect(drawer.getByTestId(`dataset-tree-${spec.batch}-${spec.dataset}`)).toBeVisible();
     // Select every selectable band of the dataset.
     await drawer.getByTestId(`select-dataset-${spec.dataset}`).click();
+    for (const bandUnitId of spec.disabledBandUnitIds || []) {
+      await expect(drawer.getByTestId(`band-unit-${bandUnitId}`)).toBeDisabled();
+    }
 
     if (spec.switchGrid) {
       await drawer.getByTestId(`dataset-grid-${spec.dataset}`).click();
       await page.locator('.el-select-dropdown:visible .el-select-dropdown__item', { hasText: spec.gridTypeLabel }).click();
+    }
+    if (spec.gridLocked) {
+      const lockedGrid = drawer.getByTestId(`dataset-grid-${spec.dataset}`);
+      await expect(lockedGrid).toContainText(spec.gridTypeLabel);
+      await expect(lockedGrid.locator('input')).toBeDisabled();
     }
     await expect(drawer.locator('.partition-drawer-heading')).toContainText(`已选 ${spec.bandCount} 个波段`);
     await drawer.locator('.el-drawer__close-btn').click();
@@ -136,17 +148,29 @@ test('partition page walks the full run chain for all data types with MinIO-back
       await expect(page.locator('.map-overlay-actions')).toContainText('1 个足迹');
     }
     await page.getByTestId('load-map').click();
-    if (spec.carbon) {
-      await expect(page.locator('.el-message__content', { hasText: '已加载 2 个格网单元和 1 个足迹。' }).last()).toBeVisible();
-    } else {
-      await expect(page.locator('.el-message__content', { hasText: `已加载 ${spec.previewCells} 个格网单元。` }).last()).toBeVisible();
-    }
 
-    const runRequest = page.waitForRequest((request) => (
-      request.url().includes('/v1/partition/runs') && request.method() === 'POST'
+    // Grid previews are reported on the dataset row (not as a global toast):
+    // reopen the queue, expand the batch and verify the rendered preview count.
+    await page.getByRole('button', { name: new RegExp(`已载入${spec.label}数据`) }).click();
+    const verifyDrawer = page.getByRole('dialog', { name: `${spec.label}待剖分数据队列` });
+    const verifyBatchTree = verifyDrawer.getByTestId(`batch-tree-${spec.batch}`);
+    await expect(verifyBatchTree).toBeVisible();
+    await verifyBatchTree.locator('.partition-batch-tree-header').click();
+    await expect(verifyDrawer.getByTestId(`dataset-tree-${spec.batch}-${spec.dataset}`)).toBeVisible();
+    const previewParts = [`加载 ${spec.previewCells} 个格网单元`];
+    if (spec.previewFootprints) previewParts.push(`${spec.previewFootprints} 个足迹`);
+    await expect(verifyDrawer.getByTestId(`dataset-cell-count-${spec.dataset}`)).toHaveText(previewParts.join(' · '));
+    await expect(verifyDrawer.locator('.partition-drawer-heading')).toContainText(`已选 ${spec.bandCount} 个波段`);
+    await verifyDrawer.locator('.el-drawer__close-btn').click();
+    await expect(verifyDrawer).toBeHidden();
+
+    const runResponsePromise = page.waitForResponse((response) => (
+      response.url().includes('/v1/partition/runs') && response.request().method() === 'POST'
     ));
     await page.getByRole('button', { name: '提交剖分' }).click();
-    const runBody = (await runRequest).postDataJSON();
+    const runResponse = await runResponsePromise;
+    expect(runResponse.status()).toBe(202);
+    const runBody = runResponse.request().postDataJSON();
     assertRunPayload(runBody, {
       batchId: spec.batch,
       gridType: spec.gridType,
@@ -155,7 +179,11 @@ test('partition page walks the full run chain for all data types with MinIO-back
       selectionId: `${spec.batch}:${spec.dataset}`,
       sourceBatchId: spec.batch,
     });
-    await expect(page.locator('.el-message__content', { hasText: '剖分任务已提交。' }).last()).toBeVisible();
+    const runResponseBody = await runResponse.json();
+    expect(runResponseBody.partition_run_id).toBe(runBody.partition_run_id);
+    await expect(page.locator('.el-message__content', {
+      hasText: `剖分任务已提交，剖分批次：${runResponseBody.partition_run_id}`,
+    }).last()).toBeVisible();
   }
 
   expect(api.state.tasks.map((task) => task.data_type)).toEqual(['optical', 'radar', 'product', 'carbon']);
@@ -173,18 +201,32 @@ test('dataset-side grid re-partition covers all data types and submits through t
     await expect(detailDrawer).toContainText(spec.datasetTitle);
     await page.getByTestId('dataset-detail-tab-scenes').click();
 
-    // Pick the unpartitioned grid type in the repartition toolbar.
-    await detailDrawer.locator('.repartition-controls label').first().locator('.el-select').click();
-    await page.locator('.el-select-dropdown:visible .el-select-dropdown__item', { hasText: spec.gridTypeLabel }).click();
+    // Wait for the scenes tab payload: loading it resets the repartition form
+    // state, so interacting earlier would race with the reset.
+    await expect(detailDrawer.getByTestId(`managed-scene-${spec.expandSceneIds[0]}`)).toBeVisible();
+
+    // Pick the unpartitioned grid type in the repartition toolbar (carbon is locked).
+    const repartitionGrid = detailDrawer.getByTestId('repartition-grid-type');
+    if (spec.gridLocked) {
+      await expect(repartitionGrid).toContainText(spec.gridTypeLabel);
+      await expect(repartitionGrid.locator('input')).toBeDisabled();
+    } else {
+      await repartitionGrid.click();
+      await page.locator('.el-select-dropdown:visible .el-select-dropdown__item', { hasText: spec.gridTypeLabel }).click();
+    }
 
     for (const sceneId of spec.expandSceneIds) {
-      await detailDrawer.getByTestId(`managed-scene-${sceneId}`).locator('.scene-toggle').click();
+      const sceneToggle = detailDrawer.getByTestId(`managed-scene-${sceneId}`).locator('.scene-toggle');
+      await sceneToggle.click();
+      await expect(sceneToggle).toHaveAttribute('aria-expanded', 'true');
     }
     if (spec.partitionedBand) {
       await expect(detailDrawer.getByTestId(`managed-band-${spec.partitionedBand}`).locator('.el-checkbox')).toBeDisabled();
     }
     for (const bandUnitId of spec.selectBandUnitIds) {
-      await detailDrawer.getByTestId(`managed-band-${bandUnitId}`).locator('.el-checkbox').click();
+      const bandCheckbox = detailDrawer.getByTestId(`managed-band-${bandUnitId}`).locator('.el-checkbox');
+      await bandCheckbox.click();
+      await expect(bandCheckbox).toBeChecked();
     }
 
     const reloadRequest = page.waitForRequest((request) => (
@@ -211,7 +253,9 @@ test('dataset-side grid re-partition covers all data types and submits through t
     expect(reloadSelection.scenes.map((scene) => scene.scene_id)).toEqual(spec.sceneIds);
     expect(reloadBody.source_batch_ids).toContain(spec.batch);
 
-    const reloadResponseBody = await (await reloadResponse).json();
+    const resolvedReloadResponse = await reloadResponse;
+    expect(resolvedReloadResponse.status()).toBe(201);
+    const reloadResponseBody = await resolvedReloadResponse.json();
     const reloadBatchId = reloadResponseBody.load_batch_id;
     expect(reloadBatchId).toMatch(/^dataset-reload-/);
     const formalSelection = reloadResponseBody.selection.datasets[0];
@@ -227,11 +271,13 @@ test('dataset-side grid re-partition covers all data types and submits through t
     await expect(partitionDrawer.getByTestId(`dataset-grid-${spec.dataset}`).locator('input')).toBeDisabled();
     await partitionDrawer.locator('.el-drawer__close-btn').click();
 
-    const runRequest = page.waitForRequest((request) => (
-      request.url().includes('/v1/partition/runs') && request.method() === 'POST'
+    const runResponsePromise = page.waitForResponse((response) => (
+      response.url().includes('/v1/partition/runs') && response.request().method() === 'POST'
     ));
     await page.getByRole('button', { name: '提交剖分' }).click();
-    const runBody = (await runRequest).postDataJSON();
+    const runResponse = await runResponsePromise;
+    expect(runResponse.status()).toBe(202);
+    const runBody = runResponse.request().postDataJSON();
     assertRunPayload(runBody, {
       batchId: reloadBatchId,
       gridType: spec.gridType,
@@ -240,7 +286,11 @@ test('dataset-side grid re-partition covers all data types and submits through t
       selectionId: `${reloadBatchId}:${spec.dataset}`,
       sourceBatchId: reloadBatchId,
     });
-    await expect(page.locator('.el-message__content', { hasText: '剖分任务已提交。' }).last()).toBeVisible();
+    const runResponseBody = await runResponse.json();
+    expect(runResponseBody.partition_run_id).toBe(runBody.partition_run_id);
+    await expect(page.locator('.el-message__content', {
+      hasText: `剖分任务已提交，剖分批次：${runResponseBody.partition_run_id}`,
+    }).last()).toBeVisible();
   }
 
   expect(api.state.tasks.map((task) => task.data_type)).toEqual(['optical', 'radar', 'product', 'carbon']);

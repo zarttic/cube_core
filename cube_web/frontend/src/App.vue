@@ -3,34 +3,38 @@ import { onMounted, ref } from 'vue';
 import { ElMessage } from 'element-plus';
 
 import { onAuthFailure } from '@/api/authEvents';
-import { authRequired, loadAuthRuntimeConfig } from '@/config';
+import { loadAuthRuntimeConfig } from '@/config';
 import AppLayout from '@/layouts/AppLayout.vue';
 import router, { resolveApplicationAuthReady, safeLocalTarget } from '@/router';
 import { useSubUserStore } from '@/stores/subUser';
 
 const authReady = ref(false);
 const authError = ref('');
+const retryTarget = ref('');
 const userStore = useSubUserStore();
 
 function targetFromState(stateValue) {
   if (!stateValue) return '';
   try {
-    return safeLocalTarget(JSON.parse(decodeURIComponent(window.atob(stateValue))).target);
+    const decoded = JSON.parse(decodeURIComponent(window.atob(stateValue)));
+    return safeLocalTarget(decoded?.target);
   } catch {
     return '';
   }
 }
 
 async function initializeApplicationAuth() {
-  await loadAuthRuntimeConfig();
-  const params = new URLSearchParams(window.location.search);
-  const isCallback = window.location.pathname === '/callback' && Boolean(params.get('code'));
   let callbackTarget = '';
   try {
+    await loadAuthRuntimeConfig();
+    const params = new URLSearchParams(window.location.search);
+    const isCallback = window.location.pathname === '/callback' && Boolean(params.get('code'));
     if (isCallback) {
       const state = params.get('state') || '';
+      const requestedTarget = targetFromState(state) || safeLocalTarget(params.get('target'));
+      if (requestedTarget) retryTarget.value = requestedTarget;
       await userStore.exchangeCode(params.get('code'), state);
-      callbackTarget = targetFromState(state) || safeLocalTarget(params.get('target')) || '/partition';
+      callbackTarget = requestedTarget || '/partition';
     } else if (localStorage.getItem('access_token')) {
       try {
         await userStore.fetchUserInfo();
@@ -39,26 +43,28 @@ async function initializeApplicationAuth() {
         userStore.persistUserInfo({});
       }
     }
-    if (authRequired() && !userStore.isAuthenticated.value) {
-      userStore.redirectToAuth(router.currentRoute.value.fullPath);
-      return;
-    }
-    authReady.value = true;
   } catch (error) {
     userStore.persistToken('');
     userStore.persistUserInfo({});
     authError.value = '登录回调处理失败，请重新登录。';
-    authReady.value = true;
     console.error('Authentication callback failed', error);
-  } finally {
-    resolveApplicationAuthReady();
   }
-  if (callbackTarget) await router.replace(callbackTarget);
+  // 必须先放行路由守卫，由守卫按 to.fullPath 统一执行一次未登录跳转。
+  resolveApplicationAuthReady();
+  if (callbackTarget) {
+    try {
+      await router.isReady();
+      await router.replace(callbackTarget);
+    } catch (error) {
+      console.error('Authentication callback redirect failed', error);
+    }
+  }
+  authReady.value = true;
 }
 
 function retryLogin() {
   authError.value = '';
-  userStore.redirectToAuth('/');
+  userStore.redirectToAuth(retryTarget.value || '/');
 }
 
 onMounted(() => {

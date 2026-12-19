@@ -28,8 +28,9 @@ const props = defineProps({
   exporting: Boolean,
   rerunning: Boolean,
   exportFilename: { type: String, default: '' },
+  error: { type: String, default: '' },
 });
-const emit = defineEmits(['close', 'tab-change', 'load-errors', 'error-page-change', 'error-page-size-change', 'export', 'rerun']);
+const emit = defineEmits(['close', 'retry-detail', 'tab-change', 'load-errors', 'error-page-change', 'error-page-size-change', 'export', 'rerun']);
 const title = computed(() => props.detail?.dataset_code ? `${props.detail.dataset_code} 质量详情` : '质量详情');
 const errorRuleOptions = computed(() => [...new Set(props.errors.map((item) => item.rule_code).filter(Boolean))]);
 const treeProps = { children: 'children', label: 'label' };
@@ -109,6 +110,10 @@ function rerun() {
 <template>
   <DetailDrawer :visible="visible" :test-id="testId" :title="title" :loading="loading" @update:visible="(value) => !value && emit('close')" @closed="emit('close')">
     <div class="drawer-close-row"><el-button data-testid="quality-detail-close" link type="primary" @click="emit('close')">关闭</el-button></div>
+    <section v-if="error" class="detail-error" role="alert" data-testid="quality-detail-error">
+      <p>{{ error }}</p>
+      <el-button size="small" data-testid="quality-detail-retry" @click="emit('retry-detail')">重试</el-button>
+    </section>
     <template v-if="detail">
       <el-descriptions :column="1" border class="run-overview">
         <el-descriptions-item label="数据集名称">{{ detail.dataset_title || detail.dataset_code || '-' }}</el-descriptions-item>
@@ -145,8 +150,8 @@ function rerun() {
             <p v-for="item in results.filter((result) => result.execution_error)" :key="`${item.rule_code}:${item.execution_error}`">{{ qualityRuleLabel(item.rule_code) }}：{{ qualityExecutionErrorLabel(item.execution_error) }}</p>
             <p v-for="item in errors" :key="item.quality_error_id"><span>{{ qualityErrorLabel(item.error_code) }}</span>：{{ qualityExecutionErrorLabel(item.message) }}</p>
           </section>
-          <el-empty v-if="!errors.length" description="当前筛选条件下没有问题记录" />
-          <el-tree v-else class="quality-location-tree" :data="locationTree" :props="treeProps" node-key="key" default-expand-all :expand-on-click-node="false">
+          <el-empty v-if="!errors.length && !error" description="当前筛选条件下没有问题记录" />
+          <el-tree v-else-if="errors.length" class="quality-location-tree" :data="locationTree" :props="treeProps" node-key="key" default-expand-all :expand-on-click-node="false">
             <template #default="{ data }">
               <div class="quality-tree-node" :class="`quality-tree-${data.kind}`">
                 <template v-if="data.kind === 'error'">
@@ -194,13 +199,15 @@ function rerun() {
         </el-tab-pane>
       </el-tabs>
     </template>
-    <el-empty v-else description="选择一条质量记录查看详情" />
+    <el-empty v-else-if="!loading && !error" description="选择一条质量记录查看详情" />
   </DetailDrawer>
 </template>
 
 <style scoped>
 .run-overview { margin-bottom: 14px; }
 .drawer-close-row { display: flex; justify-content: flex-end; margin-bottom: 8px; }
+.detail-error { display: flex; align-items: center; justify-content: space-between; gap: 10px; margin-bottom: 12px; border: 1px solid #f3c4be; border-left: 3px solid #c24d45; background: #fef3f2; padding: 10px 12px; color: #8a2c24; }
+.detail-error p { margin: 0; line-height: 1.6; overflow-wrap: anywhere; }
 .drawer-actions { display: flex; flex-wrap: wrap; gap: 8px; margin: 12px 0; }
 .export-name { margin: 0 0 12px; color: #667085; font-size: 13px; overflow-wrap: anywhere; }
 .error-filters { display: flex; flex-wrap: wrap; gap: 4px 10px; }

@@ -51,6 +51,9 @@ const mapGridLegendsByModule = ref({});
 const carbonFootprintsByModule = ref({});
 let gridPreviewGeneration = 0;
 let carbonFootprintGeneration = 0;
+// 碳卫星的格网预览和足迹预览分别响应；用递增票据保证重叠请求只让最新发起的结果落到足迹图层。
+let footprintTicket = 0;
+let appliedFootprintTicket = 0;
 const gridPreviewScope = createRequestScope();
 const carbonFootprintScope = createRequestScope();
 const gridPreviewColors = Object.freeze({ geohash: '#2f73d9', mgrs: '#16836f', isea4h: '#d97706' });
@@ -309,6 +312,38 @@ function selectModule(moduleName) {
   }
 }
 
+function nextFootprintTicket() {
+  footprintTicket += 1;
+  return footprintTicket;
+}
+
+function invalidateFootprintTicket() {
+  footprintTicket += 1;
+  appliedFootprintTicket = footprintTicket;
+}
+
+function footprintCountsFor(items) {
+  const byScene = sceneSelectionKeys();
+  const footprintCounts = {};
+  items.forEach((item) => {
+    const key = byScene.get(String(item?.scene_id || '').trim());
+    if (key) footprintCounts[key] = (footprintCounts[key] || 0) + 1;
+  });
+  if (!Object.keys(footprintCounts).length) {
+    const keys = [...uniqueDatasetSelectionKeys().values()];
+    if (keys.length === 1) footprintCounts[keys[0]] = items.length;
+  }
+  return footprintCounts;
+}
+
+function applyCarbonFootprints(items, ticket) {
+  if (ticket <= appliedFootprintTicket) return false;
+  appliedFootprintTicket = ticket;
+  carbonFootprintsByModule.value = { ...carbonFootprintsByModule.value, carbon: items };
+  footprintCountsByDataset.value = footprintCountsFor(items);
+  return true;
+}
+
 async function loadCarbonFootprints() {
   const sceneIds = selectedCarbonSceneIds();
   if (!sceneIds.length || !selectedSourceBatchIds.value.length) {
@@ -317,6 +352,7 @@ async function loadCarbonFootprints() {
   }
   const request = carbonFootprintScope.begin();
   const generation = ++carbonFootprintGeneration;
+  const ticket = nextFootprintTicket();
   carbonFootprintLoading.value = true;
   try {
     const response = await requestJson('/v1/partition/carbon/footprints', {
@@ -326,23 +362,13 @@ async function loadCarbonFootprints() {
     if (generation !== carbonFootprintGeneration
       || !carbonFootprintScope.isCurrent(request.token)
       || activeModule.value !== 'carbon') return;
-    carbonFootprintsByModule.value = { ...carbonFootprintsByModule.value, carbon: response.items || [] };
+    const items = Array.isArray(response.items) ? response.items : [];
+    if (!applyCarbonFootprints(items, ticket)) return;
     mapPreviewVisible.value = true;
-    const byScene = sceneSelectionKeys();
-    const footprintCounts = {};
-    (response.items || []).forEach((item) => {
-      const key = byScene.get(String(item.scene_id || '').trim());
-      if (key) footprintCounts[key] = (footprintCounts[key] || 0) + 1;
-    });
-    if (!Object.keys(footprintCounts).length) {
-      const keys = [...uniqueDatasetSelectionKeys().values()];
-      if (keys.length === 1) footprintCounts[keys[0]] = (response.items || []).length;
-    }
-    footprintCountsByDataset.value = mergeCounts(footprintCountsByDataset.value, footprintCounts);
     const unavailableCount = Array.isArray(response.unavailable_sources) ? response.unavailable_sources.length : 0;
     const suffix = response.truncated ? '，已按上限截断' : '';
     if (unavailableCount || response.truncated) {
-      ElMessage.warning(`已加载 ${response.items?.length || 0} 个碳卫星足迹${suffix}；${unavailableCount} 个源文件不可访问。`);
+      ElMessage.warning(`已加载 ${items.length} 个碳卫星足迹${suffix}；${unavailableCount} 个源文件不可访问。`);
     }
   } catch (error) {
     if (generation === carbonFootprintGeneration
@@ -359,7 +385,9 @@ function resetCarbonFootprints() {
   carbonFootprintScope.cancel();
   carbonFootprintGeneration += 1;
   carbonFootprintLoading.value = false;
+  invalidateFootprintTicket();
   carbonFootprintsByModule.value = { ...carbonFootprintsByModule.value, carbon: [] };
+  footprintCountsByDataset.value = {};
 }
 
 function cancelPreviewRequests() {
@@ -547,12 +575,10 @@ async function loadCarbonGridPreview() {
     grid_type: formModel.value.gridType,
     requested_grid_level: Number(formModel.value.requestedGridLevel),
   };
-  carbonFootprintScope.cancel();
   const generation = ++gridPreviewGeneration;
-  carbonFootprintGeneration += 1;
+  const ticket = nextFootprintTicket();
   const request = gridPreviewScope.begin();
   gridPreviewLoading.value = true;
-  carbonFootprintLoading.value = true;
   try {
     const response = await requestJson('/v1/partition/carbon/grid-preview', {
       source_batch_ids: selectedSourceBatchIds.value,
@@ -563,7 +589,6 @@ async function loadCarbonGridPreview() {
     if (generation !== gridPreviewGeneration
       || !gridPreviewScope.isCurrent(request.token)
       || activeModule.value !== 'carbon') return;
-    carbonFootprintsByModule.value = { ...carbonFootprintsByModule.value, carbon: response.items || [] };
     mapPreviewVisible.value = true;
     const rendered = renderGridCells((response.cells || []).map((cell) => ({
       ...cell,
@@ -573,20 +598,14 @@ async function loadCarbonGridPreview() {
       limited: Boolean(response.cell_limit_reached),
       total: rendered.total,
     });
-    // 计数同样落到数据集行（碳卫星一个数据集含多个景，按景归属到对应行）。
+    // 格网单元按数据集分别统计：每个数据集只渲染它自己那些景的格网。
     const byScene = sceneSelectionKeys();
     const cellCounts = {};
-    const footprintCounts = {};
-    (response.items || []).forEach((item) => {
-      const key = byScene.get(String(item.scene_id || '').trim());
-      if (key) footprintCounts[key] = (footprintCounts[key] || 0) + 1;
-    });
     const sceneIdsByKey = new Map();
     sceneIds.forEach((sceneId) => {
       const key = byScene.get(String(sceneId).trim());
       if (key) sceneIdsByKey.set(key, [...(sceneIdsByKey.get(key) || []), sceneId]);
     });
-    // 格网单元按数据集分别统计：每个数据集只渲染它自己那些景的格网。
     sceneIdsByKey.forEach((ids, key) => {
       const owned = new Set(ids);
       const cells = (response.cells || []).filter((cell) => !cell.scene_id || owned.has(String(cell.scene_id)));
@@ -596,10 +615,11 @@ async function loadCarbonGridPreview() {
       cellCounts[[...sceneIdsByKey.keys()][0]] = rendered.total;
     }
     cellCountsByDataset.value = mergeCounts(cellCountsByDataset.value, cellCounts);
-    footprintCountsByDataset.value = mergeCounts(footprintCountsByDataset.value, footprintCounts);
+    const footprintItems = Array.isArray(response.items) ? response.items : [];
+    const footprintsApplied = applyCarbonFootprints(footprintItems, ticket);
     const unavailableCount = Array.isArray(response.unavailable_sources) ? response.unavailable_sources.length : 0;
-    if (unavailableCount) {
-      ElMessage.warning(`已加载 ${rendered.geometries.length} 个格网单元和 ${response.items?.length || 0} 个足迹；${unavailableCount} 个源文件不可访问。`);
+    if (footprintsApplied && unavailableCount) {
+      ElMessage.warning(`已加载 ${rendered.geometries.length} 个格网单元和 ${footprintItems.length} 个足迹；${unavailableCount} 个源文件不可访问。`);
     }
   } catch (error) {
     if (generation === gridPreviewGeneration
@@ -608,7 +628,6 @@ async function loadCarbonGridPreview() {
   } finally {
     if (generation === gridPreviewGeneration && gridPreviewScope.isCurrent(request.token)) {
       gridPreviewLoading.value = false;
-      carbonFootprintLoading.value = false;
     }
   }
 }
@@ -708,8 +727,8 @@ function resetGridPreview() {
   gridPreviewLoading.value = false;
   setModuleGridPreview(activeModule.value, []);
   gridPreviewNotice.value = '';
+  // 只清除格网预览；碳卫星足迹由「清除足迹」或切换/重置选择单独清掉。
   cellCountsByDataset.value = {};
-  footprintCountsByDataset.value = {};
 }
 
 function refreshGridPreviewForSelection() {

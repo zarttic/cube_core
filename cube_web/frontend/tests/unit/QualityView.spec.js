@@ -2,14 +2,16 @@ import { flushPromises, mount } from '@vue/test-utils';
 import { createPinia, setActivePinia } from 'pinia';
 import { beforeEach, describe, expect, it, vi } from 'vitest';
 
-vi.mock('@/api/client', () => ({ requestGet: vi.fn(), requestPost: vi.fn() }));
+vi.mock('@/api/client', () => ({ requestGet: vi.fn(), requestPost: vi.fn(), download: vi.fn() }));
 
-import { requestGet, requestPost } from '@/api/client';
+import { download, requestGet, requestPost } from '@/api/client';
+import { useQualityStore } from '@/stores/quality';
 import QualityView from '@/views/QualityView.vue';
 
 const stubs = {
   AppTable: { template: '<div><slot /></div>' },
   PartitionQualityDrawer: { template: '<div />' },
+  QualityDetailDrawer: { template: '<div />' },
   StatusTag: { template: '<span />' },
   'el-alert': { template: '<div />' },
   'el-button': { template: '<button><slot /></button>' },
@@ -19,7 +21,7 @@ const stubs = {
   'el-form': { template: '<form><slot /></form>' },
   'el-form-item': { template: '<div><slot /></div>' },
   'el-input': { props: ['modelValue'], template: '<input :value="modelValue" />' },
-  'el-option': { template: '<option><slot /></option>' },
+  'el-option': { props: ['label', 'value'], template: '<option :value="value">{{ label }}<slot /></option>' },
   'el-select': { template: '<select><slot /></select>' },
   'el-pagination': { template: '<div />' },
   'el-table-column': {
@@ -191,6 +193,149 @@ describe('QualityView partition batch list', () => {
     expect(wrapper.vm.detail.datasets[0].quality_runs[0].execution_error).toBeNull();
     expect(wrapper.vm.detail.datasets[0].quality_runs[0].execution_error).not.toBe('old failure');
     wrapper.vm.closeDetail();
+  });
+
+  it('shows every supported partition status filter and sends the selected status', async () => {
+    const wrapper = mount(QualityView, { global: { stubs } });
+    await flushPromises();
+
+    const options = wrapper.findAll('select')[1].findAll('option').map((option) => option.attributes('value'));
+    expect(options).toEqual([
+      'pending', 'queued', 'running', 'completed', 'partial_failure', 'failed', 'cancelled',
+    ]);
+    wrapper.vm.filters.status = 'queued';
+    await wrapper.vm.applyFilters();
+    expect(requestGet).toHaveBeenLastCalledWith('/v1/partition/runs?status=queued&page=1&page_size=20');
+
+    wrapper.vm.filters.status = 'partial_failure';
+    await wrapper.vm.applyFilters();
+    expect(requestGet).toHaveBeenLastCalledWith('/v1/partition/runs?status=partial_failure&page=1&page_size=20');
+  });
+
+  it('shows the first detail load failure in the drawer and recovers on retry', async () => {
+    let detailAttempts = 0;
+    requestGet.mockImplementation((url) => {
+      if (url.startsWith('/v1/partition/runs?')) {
+        return Promise.resolve({ items: [], total: 0, page: 1, page_size: 20 });
+      }
+      detailAttempts += 1;
+      if (detailAttempts === 1) {
+        return Promise.reject(Object.assign(new Error('服务器内部错误'), {
+          status: 500, code: 'internal_error', requestId: 'detail-500',
+        }));
+      }
+      return Promise.resolve({ partition_run_id: 'partition-run-1', status: 'completed', summary: { band_count: 1 }, datasets: [] });
+    });
+    const wrapper = mount(QualityView, { global: { stubs } });
+    await flushPromises();
+
+    await wrapper.vm.openBatch({ partition_run_id: 'partition-run-1' });
+
+    expect(wrapper.vm.detailVisible).toBe(true);
+    expect(wrapper.vm.detail).toBeNull();
+    expect(wrapper.vm.detailError).toContain('服务器内部错误');
+    expect(wrapper.vm.detailError).toContain('detail-500');
+    expect(wrapper.vm.error).toBe('');
+
+    await wrapper.vm.retryBatchDetail();
+    await flushPromises();
+
+    expect(wrapper.vm.detail.partition_run_id).toBe('partition-run-1');
+    expect(wrapper.vm.detailError).toBe('');
+  });
+
+  it('keeps loaded detail and lets a failed status refresh recover on retry', async () => {
+    vi.useFakeTimers();
+    try {
+      let detailAttempts = 0;
+      requestGet.mockImplementation((url) => {
+        if (url.startsWith('/v1/partition/runs?')) {
+          return Promise.resolve({ items: [], total: 0, page: 1, page_size: 20 });
+        }
+        detailAttempts += 1;
+        if (detailAttempts === 1) {
+          return Promise.resolve({
+            partition_run_id: 'partition-run-1', status: 'running', summary: { band_count: 2 }, datasets: [],
+          });
+        }
+        if (detailAttempts === 2) {
+          return Promise.reject(Object.assign(new Error('网关超时'), { status: 504, requestId: 'poll-504' }));
+        }
+        return Promise.resolve({
+          partition_run_id: 'partition-run-1', status: 'completed', summary: { band_count: 2 }, datasets: [],
+        });
+      });
+      const wrapper = mount(QualityView, { global: { stubs } });
+      await flushPromises();
+
+      await wrapper.vm.openBatch({ partition_run_id: 'partition-run-1' });
+      await flushPromises();
+      expect(wrapper.vm.detail.status).toBe('running');
+
+      await vi.advanceTimersByTimeAsync(1000);
+      await flushPromises();
+
+      expect(wrapper.vm.detail.status).toBe('running');
+      expect(wrapper.vm.detailError).toContain('网关超时');
+      expect(wrapper.vm.detailError).toContain('上次加载的内容');
+
+      await wrapper.vm.retryBatchDetail();
+      await flushPromises();
+      expect(wrapper.vm.detail.status).toBe('completed');
+      expect(wrapper.vm.detailError).toBe('');
+      wrapper.vm.closeDetail();
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
+  it('opens quality issue details with real error filters and filtered export', async () => {
+    download.mockReset().mockResolvedValue({ blob: new Blob(['csv']), filename: 'quality-errors.csv' });
+    const wrapper = mount(QualityView, { global: { stubs } });
+    const store = useQualityStore();
+    await flushPromises();
+    requestGet.mockImplementation((url) => {
+      if (url.includes('/errors/export')) return Promise.resolve({});
+      if (url.includes('/errors?')) {
+        return Promise.resolve({
+          items: [{
+            quality_error_id: 'error-1', error_code: 'source_object_unreadable', rule_code: 'asset_readability',
+            message: 'source object cannot be opened', field: 'source_uri',
+          }],
+          total: 1, page: 1, page_size: 20,
+        });
+      }
+      if (url.includes('/results?')) return Promise.resolve({ items: [], total: 0, page: 1, page_size: 20 });
+      if (url === '/v1/quality/records/quality-run-1') {
+        return Promise.resolve({
+          quality_run_id: 'quality-run-1', dataset_id: 'dataset-1', dataset_code: 'OPTICAL-1',
+          output_version: 'output-1', status: 'fail',
+        });
+      }
+      return Promise.resolve({ items: [], total: 0, page: 1, page_size: 20 });
+    });
+
+    await wrapper.vm.openQualityDetail({
+      quality_run_id: 'quality-run-1', dataset_id: 'dataset-1', dataset_code: 'OPTICAL-1', output_version: 'output-1',
+    });
+    await flushPromises();
+
+    expect(store.detailVisible).toBe(true);
+    expect(store.detail.quality_run_id).toBe('quality-run-1');
+    expect(store.errors).toHaveLength(1);
+    store.errorFilters.ruleCode = 'asset_readability';
+    store.errorFilters.errorCode = 'source_object_unreadable';
+    store.errorFilters.field = 'source_uri';
+    store.errorPage = 3;
+    await wrapper.vm.applyQualityErrorFilters();
+    expect(requestGet.mock.calls.at(-1)?.[0]).toBe(
+      '/v1/quality/records/quality-run-1/errors?rule_code=asset_readability&error_code=source_object_unreadable&field=source_uri&page=1&page_size=20',
+    );
+
+    await wrapper.vm.exportQualityErrorList({ format: 'csv', filtered: true });
+    expect(download).toHaveBeenLastCalledWith(
+      '/v1/quality/records/quality-run-1/errors/export?format=csv&rule_code=asset_readability&error_code=source_object_unreadable&field=source_uri',
+    );
   });
 
   it('force stops the selected partition run through the run-level endpoint', async () => {

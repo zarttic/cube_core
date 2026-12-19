@@ -14,6 +14,7 @@ from cube_web.services.dataset_management import (
     DETAILS,
     DatasetManagementConflict,
     DatasetManagementService,
+    DatasetMetadataConflict,
     ManagedDatasetNotFound,
     ManagedDatasetQuery,
     ManagedSceneNotFound,
@@ -35,10 +36,11 @@ class MetadataPatch(StrictPayload):
     dataset_title: str | None = Field(default=None, min_length=1, max_length=500)
     description: str | None = Field(default=None, max_length=5000)
     keywords: list[str] | None = None
+    expected_updated_at: datetime | None = None
 
     @model_validator(mode="after")
     def require_change(self) -> "MetadataPatch":
-        if not self.model_fields_set:
+        if not (self.model_fields_set & {"dataset_title", "description", "keywords"}):
             raise ValueError("at least one metadata field is required")
         return self
 
@@ -152,7 +154,11 @@ def create_datasets_router(service: DatasetManagementService | None = None, task
     @router.patch("/{dataset_id}")
     def update_dataset(dataset_id: str, payload: MetadataPatch, request: Request) -> dict:
         actor = require_admin(current_actor(request))
-        return _call(lambda: service.update_metadata(dataset_id, payload.model_dump(exclude_unset=True), actor=actor.username))
+        changes = payload.model_dump(exclude_unset=True)
+        expected_updated_at = changes.pop("expected_updated_at", None)
+        return _call(lambda: service.update_metadata(
+            dataset_id, changes, actor=actor.username, expected_updated_at=expected_updated_at,
+        ))
 
     @router.patch("/{dataset_id}/assets/{source_asset_id}")
     def update_dataset_asset(dataset_id: str, source_asset_id: str, payload: AssetUpdateRequest, request: Request) -> dict:
@@ -243,6 +249,8 @@ def _call(callback):
         return callback()
     except ManagedDatasetNotFound as exc:
         raise HTTPException(status_code=404, detail={"code": "dataset_not_found", "message": str(exc)}) from exc
+    except DatasetMetadataConflict as exc:
+        raise HTTPException(status_code=409, detail={"code": "dataset_metadata_conflict", "message": str(exc)}) from exc
     except ManagedSceneNotFound as exc:
         raise HTTPException(status_code=404, detail={"code": "scene_not_found", "message": str(exc)}) from exc
     except (DatasetNotFound, OutputVersionNotFound, QualityRunNotFound, PublicationNotFound) as exc:

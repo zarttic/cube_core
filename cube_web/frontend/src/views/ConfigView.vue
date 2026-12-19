@@ -1,6 +1,7 @@
 <script setup>
-import { computed, onMounted, ref } from 'vue';
+import { computed, onBeforeUnmount, onMounted, ref } from 'vue';
 import { ElMessage, ElMessageBox } from 'element-plus';
+import { onBeforeRouteLeave } from 'vue-router';
 import { ArrowUndoOutline, Checkmark, RefreshOutline, ServerOutline, StatsChartOutline } from '@vicons/ionicons5';
 
 import { apiPrefixes, requestJson } from '@/api/client';
@@ -14,10 +15,12 @@ const resetting = ref(false);
 const updatedAt = ref('');
 const runtime = ref({});
 const config = ref(emptyConfig());
+const savedSnapshot = ref(serializeConfig(config.value));
 
 const optical = computed(() => config.value.partition.optical);
 const ingest = computed(() => config.value.ingest.optical);
 const quality = computed(() => config.value.quality.optical);
+const dirty = computed(() => serializeConfig(config.value) !== savedSnapshot.value);
 function formatGridType(gridType) {
   return gridDefinition(gridType)?.label || gridType || '-';
 }
@@ -28,7 +31,6 @@ function emptyConfig() {
       optical: {
         grid_type: 'geohash',
         grid_level: 5,
-        target_crs: 'EPSG:4326',
         cover_mode: 'intersect',
         time_granularity: 'day',
         max_cells_per_asset: 0,
@@ -64,11 +66,19 @@ function emptyConfig() {
   };
 }
 
+function serializeConfig(value) {
+  return JSON.stringify(value);
+}
+
 function mergeConfig(nextConfig) {
   const defaults = emptyConfig();
+  const partitionOptical = { ...defaults.partition.optical, ...(nextConfig?.partition?.optical || {}), ...fixedPartitionOptions };
+  // Grid cell boundaries are generated in EPSG:4326. Output rasters may preserve source CRS,
+  // so partition.optical.target_crs is not a supported setting and must not be posted back.
+  delete partitionOptical.target_crs;
   config.value = {
     partition: {
-      optical: { ...defaults.partition.optical, ...(nextConfig?.partition?.optical || {}), ...fixedPartitionOptions },
+      optical: partitionOptical,
     },
     ingest: {
       optical: { ...defaults.ingest.optical, ...(nextConfig?.ingest?.optical || {}) },
@@ -83,6 +93,7 @@ function applyResponse(response) {
   mergeConfig(response.config || response.defaults || emptyConfig());
   runtime.value = response.runtime || {};
   updatedAt.value = response.updated_at || '';
+  savedSnapshot.value = serializeConfig(config.value);
 }
 
 async function loadConfig() {
@@ -110,9 +121,27 @@ async function saveConfig() {
   }
 }
 
+async function reloadConfig() {
+  if (dirty.value) {
+    try {
+      await ElMessageBox.confirm('有未保存的修改，重新加载后修改会丢失。', '重新加载', {
+        confirmButtonText: '重新加载',
+        cancelButtonText: '留在此页',
+        type: 'warning',
+      });
+    } catch {
+      return;
+    }
+  }
+  await loadConfig();
+}
+
 async function resetConfig() {
+  const message = dirty.value
+    ? '当前修改和已保存的参数都会被覆盖。确认恢复系统默认配置？'
+    : '确认恢复系统默认配置？当前保存的参数会被覆盖。';
   try {
-    await ElMessageBox.confirm('确认恢复系统默认配置？当前保存的参数会被覆盖。', '恢复默认', {
+    await ElMessageBox.confirm(message, '恢复默认', {
       confirmButtonText: '恢复默认',
       cancelButtonText: '取消',
       type: 'warning',
@@ -136,7 +165,34 @@ function formatUpdatedAt(value) {
   return formatShanghaiTime(value, '尚未保存');
 }
 
-onMounted(loadConfig);
+function handleBeforeUnload(event) {
+  if (!dirty.value) return;
+  event.preventDefault();
+  event.returnValue = '';
+}
+
+onBeforeRouteLeave(async () => {
+  if (!dirty.value) return true;
+  try {
+    await ElMessageBox.confirm('有未保存的修改，离开后修改会丢失。', '未保存的修改', {
+      confirmButtonText: '离开',
+      cancelButtonText: '留在此页',
+      type: 'warning',
+    });
+    return true;
+  } catch {
+    return false;
+  }
+});
+
+onMounted(() => {
+  window.addEventListener('beforeunload', handleBeforeUnload);
+  loadConfig();
+});
+
+onBeforeUnmount(() => {
+  window.removeEventListener('beforeunload', handleBeforeUnload);
+});
 </script>
 
 <template>
@@ -148,7 +204,7 @@ onMounted(loadConfig);
         <p>集中管理光学剖分、自动质检与演示入库的默认参数。</p>
       </div>
       <div class="config-actions">
-        <el-button :icon="RefreshOutline" :loading="loading" @click="loadConfig">重新加载</el-button>
+        <el-button :icon="RefreshOutline" :loading="loading" @click="reloadConfig">重新加载</el-button>
         <el-button :icon="ArrowUndoOutline" :loading="resetting" @click="resetConfig">恢复默认</el-button>
         <el-button type="primary" :icon="Checkmark" :loading="saving" @click="saveConfig">保存配置</el-button>
       </div>
@@ -168,11 +224,8 @@ onMounted(loadConfig);
                 <el-form-item label="格网层级">
                   <el-input-number v-model="optical.grid_level" :min="optical.grid_type === 'geohash' || optical.grid_type === 'isea4h' ? 1 : 0" :max="optical.grid_type === 'mgrs' ? 5 : optical.grid_type === 'isea4h' ? 6 : 12" />
                 </el-form-item>
-                <el-form-item label="目标 CRS">
-                  <el-select v-model="optical.target_crs" filterable allow-create>
-                    <el-option label="EPSG:4326" value="EPSG:4326" />
-                    <el-option label="EPSG:3857" value="EPSG:3857" />
-                  </el-select>
+                <el-form-item label="格网边界坐标系">
+                  <span class="config-readonly-value">EPSG:4326</span>
                 </el-form-item>
               </div>
 

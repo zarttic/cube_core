@@ -1,6 +1,6 @@
 import { createPinia, setActivePinia } from 'pinia';
 import { afterEach, describe, expect, it, vi } from 'vitest';
-import { mount } from '@vue/test-utils';
+import { flushPromises, mount } from '@vue/test-utils';
 
 const deferred = [];
 vi.mock('@/api/client', () => ({
@@ -448,5 +448,186 @@ describe('DatasetDetailDrawer', () => {
     wrappers.push(wrapper);
 
     expect(wrapper.get('[data-testid="delete-dataset"]').text()).toContain('删除数据集');
+  });
+});
+
+describe('dataset metadata editing', () => {
+  it('shows the request ID when the dataset list fails with a 500', async () => {
+    setActivePinia(createPinia());
+    const store = useDatasetsStore();
+    const error = Object.assign(new Error('服务器内部错误，请稍后重试'), {
+      status: 500, requestId: 'req-list-500',
+    });
+    requestGet.mockRejectedValueOnce(error);
+
+    await expect(store.loadList()).rejects.toBe(error);
+
+    expect(store.error).toBe('服务器内部错误，请稍后重试（请求 ID：req-list-500）');
+  });
+
+  it('sends the loaded timestamp and refreshes the overview after a metadata save', async () => {
+    setActivePinia(createPinia());
+    const store = useDatasetsStore();
+    store.selectedDatasetId = 'dataset-a';
+    store.detailVisible = true;
+    store.detail.overview = {
+      dataset_id: 'dataset-a', dataset_title: '旧标题', updated_at: '2026-07-15T00:00:00.000000+00:00',
+    };
+    requestJson.mockResolvedValueOnce({
+      dataset_id: 'dataset-a', dataset_title: '新标题', updated_at: '2026-12-19T00:00:00.123456+00:00',
+    });
+    requestGet.mockResolvedValueOnce({ items: [], total: 0, page: 1, page_size: 20 });
+
+    const response = await store.updateMetadata({
+      dataset_title: '新标题',
+      expected_updated_at: '2026-07-15T00:00:00.000000+00:00',
+    });
+
+    expect(requestJson).toHaveBeenCalledWith('/v1/datasets/dataset-a', {
+      dataset_title: '新标题',
+      expected_updated_at: '2026-07-15T00:00:00.000000+00:00',
+    }, { method: 'PATCH' });
+    expect(response.dataset_title).toBe('新标题');
+    expect(store.detail.overview.dataset_title).toBe('新标题');
+    expect(store.detail.overview.updated_at).toBe('2026-12-19T00:00:00.123456+00:00');
+  });
+
+  it('keeps the loaded overview untouched when another tab changed the metadata', async () => {
+    setActivePinia(createPinia());
+    const store = useDatasetsStore();
+    store.selectedDatasetId = 'dataset-a';
+    store.detailVisible = true;
+    store.detail.overview = {
+      dataset_id: 'dataset-a', dataset_title: '标签一保存的标题',
+      updated_at: '2026-12-19T00:00:00.123456+00:00',
+    };
+    const conflict = Object.assign(new Error('数据集元数据已被其他页面修改，请载入最新内容后再保存'), {
+      status: 409, code: 'dataset_metadata_conflict',
+    });
+    requestJson.mockRejectedValueOnce(conflict);
+
+    await expect(store.updateMetadata({
+      dataset_title: '标签二的草稿',
+      expected_updated_at: '2026-07-15T00:00:00.000000+00:00',
+    })).rejects.toBe(conflict);
+
+    expect(store.detail.overview.dataset_title).toBe('标签一保存的标题');
+    expect(store.error).toBe('');
+  });
+
+  const metadataStubs = {
+    DetailDrawer: { template: '<div><slot /></div>' },
+    AppTable: { template: '<div><slot /></div>' },
+    StatusTag: { template: '<span />' },
+    'el-tabs': { template: '<div><slot /></div>' },
+    'el-tab-pane': { template: '<section><slot name="label" /><slot /></section>' },
+    'el-table-column': { template: '<div />' },
+    'el-tooltip': { template: '<span><slot /></span>' },
+    'el-button': {
+      props: ['disabled', 'loading'],
+      template: '<button :disabled="disabled">{{ loading ? "保存中" : "" }}<slot /></button>',
+    },
+    'el-form': { template: '<form><slot /></form>' },
+    'el-form-item': { template: '<div><slot /></div>' },
+    'el-input': {
+      props: ['modelValue'],
+      emits: ['update:modelValue'],
+      template: '<input :value="modelValue" @input="$emit(\'update:modelValue\', $event.target.value)" />',
+    },
+    'el-alert': { props: ['title'], template: '<div role="alert">{{ title }}</div>' },
+    'el-dialog': { template: '<div><slot /></div>' },
+    'el-descriptions': { template: '<div><slot /></div>' },
+    'el-descriptions-item': { template: '<div><slot /></div>' },
+    'el-empty': { template: '<div />' },
+    'el-checkbox': { template: '<span />' },
+    'el-checkbox-group': { template: '<span><slot /></span>' },
+    'el-pagination': { template: '<div />' },
+    'el-tag': { template: '<span />' },
+  };
+
+  function mountMetadataDrawer(props = {}) {
+    const wrapper = mount(DatasetDetailDrawer, {
+      props: {
+        visible: true,
+        datasetId: 'dataset-a',
+        detail: {
+          overview: {
+            dataset_id: 'dataset-a', dataset_code: 'DS-A', dataset_title: '旧标题',
+            description: '旧描述', keywords: ['云'],
+            updated_at: '2026-12-19T00:00:00.100000+00:00',
+          },
+        },
+        ...props,
+      },
+      global: { stubs: metadataStubs },
+    });
+    wrappers.push(wrapper);
+    return wrapper;
+  }
+
+  function buttonByText(wrapper, text) {
+    const button = wrapper.findAll('button').find((item) => item.text().includes(text));
+    expect(button, `button ${text}`).toBeTruthy();
+    return button;
+  }
+
+  it('shows an inline error with request ID on save failure, keeps the draft, and closes after retry', async () => {
+    const saveMetadata = vi.fn()
+      .mockRejectedValueOnce(Object.assign(new Error('服务器内部错误，请稍后重试'), {
+        status: 500, requestId: 'req-meta-500',
+      }))
+      .mockResolvedValueOnce({ dataset_id: 'dataset-a', dataset_title: '我的草稿' });
+    const wrapper = mountMetadataDrawer({ saveMetadata });
+
+    await buttonByText(wrapper, '编辑元数据').trigger('click');
+    const titleInput = wrapper.get('.metadata-form input');
+    await titleInput.setValue('我的草稿');
+    await buttonByText(wrapper, '保存').trigger('click');
+    await flushPromises();
+
+    expect(saveMetadata).toHaveBeenCalledWith(expect.objectContaining({
+      dataset_title: '我的草稿',
+      expected_updated_at: '2026-12-19T00:00:00.100000+00:00',
+    }));
+    expect(wrapper.get('[data-testid="metadata-error"]').text()).toContain('请求 ID：req-meta-500');
+    expect(wrapper.find('.metadata-form').exists()).toBe(true);
+    expect(wrapper.get('.metadata-form input').element.value).toBe('我的草稿');
+
+    await buttonByText(wrapper, '保存').trigger('click');
+    await flushPromises();
+
+    expect(saveMetadata).toHaveBeenCalledTimes(2);
+    expect(wrapper.find('.metadata-form').exists()).toBe(false);
+  });
+
+  it('keeps the draft on conflict and offers loading the latest content', async () => {
+    const saveMetadata = vi.fn().mockRejectedValueOnce(Object.assign(
+      new Error('数据集元数据已被其他页面修改，请载入最新内容后再保存'),
+      { status: 409, code: 'dataset_metadata_conflict' },
+    ));
+    const reloadDetail = vi.fn().mockResolvedValue(undefined);
+    const wrapper = mountMetadataDrawer({ saveMetadata, reloadDetail });
+
+    await buttonByText(wrapper, '编辑元数据').trigger('click');
+    await wrapper.get('.metadata-form input').setValue('标签二草稿');
+    await buttonByText(wrapper, '保存').trigger('click');
+    await flushPromises();
+
+    expect(wrapper.get('[data-testid="metadata-error"]').text())
+      .toContain('数据集元数据已被其他页面修改，请载入最新内容后再保存');
+    expect(wrapper.get('.metadata-form input').element.value).toBe('标签二草稿');
+    await wrapper.get('[data-testid="metadata-reload"]').trigger('click');
+    await flushPromises();
+    expect(reloadDetail).toHaveBeenCalledTimes(1);
+    expect(wrapper.find('.metadata-form').exists()).toBe(false);
+  });
+
+  it('hides dataset write actions when the operator lacks operate permission', () => {
+    const wrapper = mountMetadataDrawer({ writeEnabled: false });
+
+    expect(wrapper.text()).not.toContain('编辑元数据');
+    expect(wrapper.find('[data-testid="delete-dataset"]').exists()).toBe(false);
+    expect(wrapper.find('.dataset-access-control').exists()).toBe(false);
+    expect(wrapper.text()).toContain('旧标题');
   });
 });

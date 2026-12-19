@@ -77,6 +77,14 @@ export function notifyApiError(error, { silent = false, expectedStatuses = [], d
   ElMessage.error(text);
 }
 
+export function formatApiErrorText(error, fallback = '请求失败') {
+  const status = Number.isFinite(error?.status) ? error.status : undefined;
+  const requestId = String(error?.requestId || '').trim();
+  const message = String(error?.message || '').trim() || fallback;
+  const needsRequestId = status >= 500 && requestId && !message.includes(requestId);
+  return needsRequestId ? `${message}（请求 ID：${requestId}）` : message;
+}
+
 function reportGlobal(scope, message, error) {
   const entry = buildEntry(error, scope);
   entry.message = String(message || entry.message);

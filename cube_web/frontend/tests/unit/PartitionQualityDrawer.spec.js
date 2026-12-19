@@ -329,6 +329,103 @@ describe('PartitionQualityDrawer', () => {
     expect(wrapper.get('[data-testid="quality-export-content-quality-run-pass"]').text()).toContain('导出质检结果');
   });
 
+  it('shows a detail load error with a retry action and keeps existing detail visible on refresh failure', async () => {
+    const stubs = {
+      DetailDrawer: { template: '<div><slot /></div>' },
+      StatusTag: { props: ['value'], template: '<span>{{ value }}</span>' },
+      'el-button': { inheritAttrs: false, emits: ['click'], template: '<button v-bind="$attrs" @click="$emit(\'click\')"><slot /></button>' },
+      'el-tree': { template: '<div />' },
+    };
+    const failed = mount(PartitionQualityDrawer, {
+      props: { visible: true, error: '服务器内部错误，请根据请求 ID 联系管理员（请求 ID：detail-500）', detail: null },
+      global: { stubs },
+    });
+    expect(failed.get('[data-testid="partition-detail-error"]').text()).toContain('detail-500');
+    await failed.get('[data-testid="partition-detail-retry"]').trigger('click');
+    expect(failed.emitted('retry-detail')).toHaveLength(1);
+
+    const partial = mount(PartitionQualityDrawer, {
+      props: {
+        visible: true,
+        error: '请求超时；当前显示的是上次加载的内容',
+        detail: { partition_run_id: 'partition-run-partial', status: 'completed', summary: { band_count: 1 }, datasets: [] },
+      },
+      global: { stubs },
+    });
+    expect(partial.get('[data-testid="partition-detail-error"]').text()).toContain('上次加载的内容');
+    expect(partial.text()).toContain('关联数据集');
+    expect(partial.text()).toContain('完成剖分');
+  });
+
+  it('requires confirmation before force-cancelling the active partition run', async () => {
+    const wrapper = mount(PartitionQualityDrawer, {
+      props: {
+        visible: true,
+        detail: { partition_run_id: 'partition-run-active', status: 'running', summary: { band_count: 2 }, datasets: [] },
+      },
+      global: {
+        stubs: {
+          DetailDrawer: { template: '<div><slot /></div>' },
+          StatusTag: { props: ['value'], template: '<span>{{ value }}</span>' },
+          'el-button': { inheritAttrs: false, emits: ['click'], template: '<button v-bind="$attrs" @click="$emit(\'click\')"><slot /></button>' },
+          'el-tree': { template: '<div />' },
+          'el-dialog': {
+            props: ['modelValue', 'title'],
+            emits: ['update:modelValue'],
+            template: '<div v-if="modelValue" class="dialog-stub"><h3>{{ title }}</h3><slot /><slot name="footer" /></div>',
+          },
+        },
+      },
+    });
+
+    await wrapper.get('[data-testid="force-cancel-partition"]').trigger('click');
+    expect(wrapper.emitted('cancel-partition')).toBeUndefined();
+    expect(wrapper.text()).toContain('强制终止剖分？');
+    expect(wrapper.text()).toContain('执行中的任务可能稍后才停止');
+    expect(wrapper.text()).toContain('取消提交后不能撤销');
+
+    await wrapper.findAll('button').find((button) => button.text() === '暂不终止').trigger('click');
+    expect(wrapper.emitted('cancel-partition')).toBeUndefined();
+
+    await wrapper.get('[data-testid="force-cancel-partition"]').trigger('click');
+    await wrapper.get('[data-testid="force-cancel-confirm-button"]').trigger('click');
+    expect(wrapper.emitted('cancel-partition')).toHaveLength(1);
+  });
+
+  it('opens the selected quality run issue details from its result card', async () => {
+    const wrapper = mount(PartitionQualityDrawer, {
+      props: {
+        visible: true,
+        detail: {
+          partition_run_id: 'partition-run-issues',
+          summary: { band_count: 1, quality_failed_count: 1 },
+          datasets: [{
+            dataset_id: 'dataset-issue', dataset_code: 'OPTICAL-ISSUE', scenes: [],
+            quality_runs: [{
+              quality_run_id: 'quality-run-issue', output_version: 'output-issue', status: 'fail',
+              results_complete: true, items: [],
+            }],
+          }],
+        },
+      },
+      global: {
+        stubs: {
+          DetailDrawer: { template: '<div><slot /></div>' },
+          StatusTag: { props: ['value'], template: '<span>{{ value }}</span>' },
+          'el-button': { inheritAttrs: false, emits: ['click'], template: '<button v-bind="$attrs" @click="$emit(\'click\')"><slot /></button>' },
+          'el-tree': { template: '<div />' },
+        },
+      },
+    });
+
+    await wrapper.get('[data-testid="quality-view-issues-quality-run-issue"]').trigger('click');
+    expect(wrapper.emitted('open-quality-detail')[0][0]).toMatchObject({
+      quality_run_id: 'quality-run-issue',
+      dataset_id: 'dataset-issue',
+      output_version: 'output-issue',
+    });
+  });
+
   it('keeps the existing repartition action available after cancellation', () => {
     const wrapper = mount(PartitionQualityDrawer, {
       props: {
