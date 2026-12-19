@@ -8,7 +8,7 @@ from cube_split.jobs.dispatch_limits import DISPATCH_SLOT_ENV, DISPATCH_WORKER_R
 from cube_web.services.microbatch_ray_transport import RayMicrobatchTransport, group_ray_fingerprint
 
 _ADDRESS = "https://private-ray.invalid"
-_SESSION = "session_2027_01248"
+_SESSION = "session_2026-12-19_03-01-02_295223_1"
 _INCARNATION = "d" * 64
 _TOKEN = "secret-per-incarnation-" + "1" * 32
 _V = SimpleNamespace(status_code=200, json=lambda: {"session_name": _SESSION, "ray_version": "2.55.1"})
@@ -73,6 +73,40 @@ def test_incarnation_session_and_protected_token_are_not_optional():
             group_ray_fingerprint(address, _SESSION, _INCARNATION)
     with pytest.raises(ValueError):
         RayMicrobatchTransport(_ADDRESS, _SESSION, _INCARNATION, bearer_token="")
+
+
+@pytest.mark.parametrize(
+    "session",
+    [
+        "session_2026-12-19_03-01-02_295223_1",
+        "session_2027_01248",
+        "session_abc-DEF_123",
+    ],
+)
+def test_supported_ray_sessions_are_accepted(session):
+    transport = RayMicrobatchTransport(_ADDRESS, session, _INCARNATION, bearer_token=_TOKEN, http=FakeHttp())
+    assert transport.session_name == session
+    assert len(transport.target_fingerprint) == 64
+
+
+@pytest.mark.parametrize(
+    "session",
+    [
+        "session_",
+        "session_bad.name",
+        "session_bad/slash",
+        "session_bad space",
+        "session_bad:name",
+        "session_bad\nname",
+        "other_2026-12-19_03-01-02_295223_1",
+        "session_2026-12-19_03-01-02_295223_1\n",
+    ],
+)
+def test_unsupported_session_names_are_rejected(session):
+    with pytest.raises(ValueError):
+        group_ray_fingerprint(_ADDRESS, session, _INCARNATION)
+    with pytest.raises(ValueError):
+        RayMicrobatchTransport(_ADDRESS, session, _INCARNATION, bearer_token=_TOKEN, http=FakeHttp())
 
 
 def test_session_change_and_ambiguous_post_never_confirm_or_repeat():

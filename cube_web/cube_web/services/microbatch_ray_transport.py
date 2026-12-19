@@ -13,7 +13,7 @@ from cube_split.jobs.dispatch_limits import DISPATCH_SLOT_ENV, DISPATCH_WORKER_R
 if TYPE_CHECKING:
     from cube_web.services.microbatch_group_store import GroupJobReceipt, GroupLease
 
-_SESSION = re.compile(r"session_[a-zA-Z0-9_]{3,192}")
+_SESSION = re.compile(r"session_[A-Za-z0-9_-]{3,192}")
 _IDENTIFIER = re.compile(r"[a-zA-Z0-9_-]{1,160}")
 _SHA = re.compile(r"[0-9a-f]{64}")
 _CLOSE_VERSION = re.compile(r"2\.55\.\d+")
