@@ -4,6 +4,7 @@ from __future__ import annotations
 
 from pathlib import Path
 
+import cube_split.jobs.ray_entity_dataset_job as runner_module
 import numpy as np
 import pytest
 import rasterio
@@ -13,8 +14,6 @@ from rasterio.io import MemoryFile
 from rasterio.mask import geometry_window
 from rasterio.transform import from_bounds
 from rasterio.windows import Window, intersection
-
-import cube_split.jobs.ray_entity_dataset_job as runner_module
 
 TRANSFORM = from_bounds(0.0, 0.0, 1.2, 0.9, 120, 90)
 GEOMETRY = {

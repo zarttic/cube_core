@@ -110,7 +110,7 @@ def test_iter_chunk_records_rejects_missing_object_and_outside_prefix() -> None:
     with pytest.raises(LogicalChunkValidationError, match="object is missing"):
         verify_chunk_object(client, descriptor, bucket="cube", dataset_id="dataset-a", output_version="v1")
 
-    outside = {**descriptor, "object_uri": f"s3://cube/partition/other/versions/v1/logical-chunks/chunk-a.jsonl.gz"}
+    outside = {**descriptor, "object_uri": "s3://cube/partition/other/versions/v1/logical-chunks/chunk-a.jsonl.gz"}
     with pytest.raises(LogicalChunkValidationError, match="outside the immutable output prefix"):
         verify_chunk_object(client, outside, bucket="cube", dataset_id="dataset-a", output_version="v1")
 

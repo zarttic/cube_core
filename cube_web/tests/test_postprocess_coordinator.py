@@ -9,8 +9,8 @@ from uuid import uuid4
 
 import pytest
 from psycopg.types.json import Jsonb
+from test_partition_dispatch_store import attempts as attempts
 from test_partition_dispatch_store import (
-    attempts as attempts,
     lock_timeout_error_type,
     set_local_lock_timeout,
 )

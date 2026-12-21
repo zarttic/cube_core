@@ -7,7 +7,6 @@ import sys
 from types import SimpleNamespace
 
 import pytest
-
 from urllib3._collections import HTTPHeaderDict
 
 import cube_split.jobs.ray_logical_chunk_job as chunk_job

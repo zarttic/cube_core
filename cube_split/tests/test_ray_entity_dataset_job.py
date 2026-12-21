@@ -584,7 +584,6 @@ def _install_scheduler_ray(monkeypatch, ray_obj: _FakeSchedulerRay) -> None:
 
     def fake_cover(*, asset_bbox, **_kwargs):
         west = asset_bbox[0]
-        prefix = "a" if west < 2.0 else "b"
         if west < 2.0:
             return _scheduler_cells("a", 3, west_start=0.0)
         return _scheduler_cells("b", 3, west_start=2.0)

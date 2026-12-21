@@ -5,8 +5,6 @@ from __future__ import annotations
 import sys
 from types import SimpleNamespace
 
-import pytest
-
 import cube_web.services.partition_dataset_runner as runner_module
 from cube_web.services.partition_dataset_runner import (
     NormalizedPartitionDatasetRunner,
