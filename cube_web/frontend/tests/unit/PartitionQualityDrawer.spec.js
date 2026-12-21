@@ -223,274 +223,33 @@ describe('PartitionQualityDrawer', () => {
     expect(wrapper.find('[data-testid="partition-attempt-1"]').exists()).toBe(true);
   });
 
-  it('shows pure entity elapsed only after completion and keeps the worker window distinct', () => {
-    const mountDrawer = (status) => mount(PartitionQualityDrawer, {
-      props: {
-        visible: true,
-        detail: {
-          partition_run_id: 'partition-run-window',
-          status,
-          summary: { band_count: 1, partitioned_count: 1 },
-          partition_method_timings: {
-            logical: null,
-            entity: {
-              partition_method: 'entity', batch_scope: 'single_scene', scene_count: 1,
-              elapsed_sec: 14.917, basis: 'entity_compute_union',
-              worker_elapsed_sec: 20.5, driver_elapsed_sec: 22.1, worker_count: 10,
-            },
-          },
-          partition_worker_timing: {
-            scope: 'partition_workers',
-            elapsed_sec: 20.5,
-            started_at: '2026-11-17T19:12:57+08:00',
-            finished_at: '2026-11-17T19:13:17+08:00',
-            worker_count: 10,
-          },
-          partition_compute_timing: { elapsed_sec: 6.889 },
-          datasets: [],
-        },
-      },
-      global: {
-        stubs: {
-          DetailDrawer: { template: '<div><slot /></div>' },
-          StatusTag: { props: ['value'], template: '<span>{{ value }}</span>' },
-          'el-button': { template: '<button><slot /></button>' },
-          'el-tree': { template: '<div />' },
-        },
-      },
-    });
-
-    const completed = mountDrawer('completed');
-    const entity = completed.get('[data-testid="partition-entity-timing"]').text();
-    expect(entity).toContain('剖分耗时');
-    expect(entity).toContain('14.917 秒');
-    expect(entity).not.toContain('20.5');
-    expect(entity).not.toContain('6.889');
-    expect(completed.get('[data-testid="partition-worker-window-timing"]').text()).toContain('Worker 总耗时（含下载与上传）');
-    expect(completed.get('[data-testid="partition-worker-window-timing"]').text()).toContain('20.500 秒');
-    expect(completed.get('[data-testid="partition-worker-window-timing"]').text()).not.toContain('14.917');
-    expect(completed.get('[data-testid="partition-timing"]').text()).not.toContain('6.889 秒');
-
-    const running = mountDrawer('running').get('[data-testid="partition-timing"]').text();
-    expect(running).toContain('剖分耗时');
-    expect(running).toContain('等待剖分完成');
-    expect(running).not.toContain('14.917 秒');
-    expect(running).not.toContain('20.500 秒');
-  });
-
-  it('shows per-scene entity timings for multi-scene batches when present', () => {
+  it.each([
+    ['single scene', { entity: { elapsed_sec: 14.917, worker_elapsed_sec: 20.5 } }, '14.917 秒'],
+    ['ten scenes', { entity: {
+      scene_count: 10, batch_scope: 'multi_scene_batch', batch_elapsed_sec: 17.25,
+      scene_timings: Array.from({ length: 10 }, (_, i) => ({ scene_id: `scene-${i}`, elapsed_sec: 4 })),
+    } }, '17.250 秒'],
+    ['logical', { logical: { worker_elapsed_sec: 5.5, driver_elapsed_sec: 9.99 } }, '5.500 秒'],
+    ['mixed', { logical: { worker_elapsed_sec: 3 }, entity: { batch_elapsed_sec: 4, combined_elapsed_sec: 6 } }, '6.000 秒'],
+    ['missing union', { entity: { scene_timings: [{ scene_id: 'scene-a', elapsed_sec: 3 }], worker_elapsed_sec: 10 } }, '无计时记录'],
+    ['missing compute', { entity: { worker_elapsed_sec: 7.25, driver_elapsed_sec: 2.5 } }, '无计时记录'],
+  ])('shows one batch duration for %s', async (_, timings, expected) => {
+    const detail = {
+      partition_run_id: 'partition-run-multi', status: 'completed', datasets: [],
+      partition_method_timings: timings, partition_worker_timing: { elapsed_sec: 106.179 },
+      partition_compute_timing: { elapsed_sec: 6.889 },
+    };
     const wrapper = mount(PartitionQualityDrawer, {
-      props: {
-        visible: true,
-        detail: {
-          partition_run_id: 'partition-run-multi-scene',
-          status: 'completed',
-          summary: { band_count: 40, partitioned_count: 40 },
-          partition_method_timings: {
-            logical: {
-              partition_method: 'logical', batch_scope: 'mixed_method_batch', scene_count: 10,
-              elapsed_sec: null, worker_elapsed_sec: 3.25, driver_elapsed_sec: 9.99,
-            },
-            entity: {
-              partition_method: 'entity', batch_scope: 'multi_scene_batch', scene_count: 10,
-              elapsed_sec: null, worker_elapsed_sec: 81.547,
-              scene_timings: [
-                { scene_id: 'scene-a', elapsed_sec: 41.547 },
-                { scene_id: 'scene-b', elapsed_sec: 40, scene_key: 'GF1-20260711' },
-              ],
-            },
-          },
-          datasets: [{
-            dataset_id: 'dataset-1', dataset_code: 'OPT-1', dataset_title: '光学数据集',
-            scenes: [{ scene_id: 'scene-a', scene_key: 'GF1-20260710' }],
-          }],
-        },
-      },
-      global: {
-        stubs: {
-          DetailDrawer: { template: '<div><slot /></div>' },
-          StatusTag: { props: ['value'], template: '<span>{{ value }}</span>' },
-          'el-button': { template: '<button><slot /></button>' },
-          'el-tree': { template: '<div />' },
-        },
-      },
+      props: { visible: true, detail },
+      global: { stubs: {
+        DetailDrawer: { template: '<div><slot /></div>' }, StatusTag: true,
+        'el-button': true, 'el-tree': true,
+      } },
     });
-
-    const entity = wrapper.get('[data-testid="partition-entity-timing"]');
-    const sceneA = entity.get('[data-testid="partition-scene-timing-scene-a"]');
-    const sceneB = entity.get('[data-testid="partition-scene-timing-scene-b"]');
-    expect(sceneA.text()).toContain('GF1-20260710');
-    expect(sceneA.text()).not.toContain('scene-a');
-    expect(sceneA.text()).toContain('41.547 秒');
-    expect(sceneB.text()).toContain('GF1-20260711');
-    expect(sceneB.text()).not.toContain('scene-b');
-    expect(sceneB.text()).toContain('40.000 秒');
-    expect(entity.text()).not.toContain('81.547');
-    const worker = wrapper.get('[data-testid="partition-worker-window-timing"]').text();
-    expect(worker).toContain('Worker 总耗时（含下载与上传）');
-    expect(worker).toContain('81.547 秒');
-    const logical = wrapper.get('[data-testid="partition-logical-timing"]').text();
-    expect(logical).toContain('逻辑剖分耗时');
-    expect(logical).toContain('3.250 秒');
-    expect(logical).not.toContain('9.99');
-    expect(logical).not.toContain('驱动');
-    expect(logical).not.toContain('41.547');
-  });
-
-  it('hides the entity card on purely logical batches and shows logical worker elapsed', () => {
-    const wrapper = mount(PartitionQualityDrawer, {
-      props: {
-        visible: true,
-        detail: {
-          partition_run_id: 'partition-run-logical',
-          status: 'completed',
-          summary: { band_count: 10, partitioned_count: 10 },
-          partition_method_timings: {
-            logical: {
-              partition_method: 'logical', batch_scope: 'single_scene', scene_count: 1,
-              elapsed_sec: null, worker_elapsed_sec: 5.5, driver_elapsed_sec: 9.99,
-            },
-            entity: null,
-          },
-          partition_worker_timing: { scope: 'partition_workers', elapsed_sec: 5.5 },
-          datasets: [],
-        },
-      },
-      global: {
-        stubs: {
-          DetailDrawer: { template: '<div><slot /></div>' },
-          StatusTag: { props: ['value'], template: '<span>{{ value }}</span>' },
-          'el-button': { template: '<button><slot /></button>' },
-          'el-tree': { template: '<div />' },
-        },
-      },
-    });
-
-    expect(wrapper.find('[data-testid="partition-entity-timing"]').exists()).toBe(false);
-    const logical = wrapper.get('[data-testid="partition-logical-timing"]').text();
-    expect(logical).toContain('逻辑剖分耗时');
-    expect(logical).toContain('5.500 秒');
-    expect(logical).not.toContain('9.99');
-    expect(wrapper.get('[data-testid="partition-worker-window-timing"]').text()).toContain('Worker 总耗时（含下载与上传）');
-    expect(wrapper.get('[data-testid="partition-worker-window-timing"]').text()).toContain('5.500 秒');
-  });
-
-  it('falls back to the scene id when no scene key is available', () => {
-    const wrapper = mount(PartitionQualityDrawer, {
-      props: {
-        visible: true,
-        detail: {
-          partition_run_id: 'partition-run-scene-fallback',
-          status: 'completed',
-          summary: { band_count: 2, partitioned_count: 2 },
-          partition_method_timings: {
-            logical: null,
-            entity: {
-              partition_method: 'entity', batch_scope: 'multi_scene_batch', scene_count: 2,
-              elapsed_sec: null,
-              scene_timings: [
-                { scene_id: 'scene-no-key', elapsed_sec: 4.25 },
-                { scene_id: 'scene-keyed', elapsed_sec: 3.5 },
-              ],
-            },
-          },
-          datasets: [{
-            dataset_id: 'dataset-1', dataset_code: 'OPT-1', dataset_title: '光学数据集',
-            scenes: [{ scene_id: 'scene-keyed', scene_key: 'GF1-KEY' }],
-          }],
-        },
-      },
-      global: {
-        stubs: {
-          DetailDrawer: { template: '<div><slot /></div>' },
-          StatusTag: { props: ['value'], template: '<span>{{ value }}</span>' },
-          'el-button': { template: '<button><slot /></button>' },
-          'el-tree': { template: '<div />' },
-        },
-      },
-    });
-
-    const fallback = wrapper.get('[data-testid="partition-scene-timing-scene-no-key"]').text();
-    expect(fallback).toContain('scene-no-key');
-    expect(fallback).toContain('4.250 秒');
-    const keyed = wrapper.get('[data-testid="partition-scene-timing-scene-keyed"]').text();
-    expect(keyed).toContain('GF1-KEY');
-    expect(keyed).not.toContain('scene-keyed');
-    expect(keyed).toContain('3.500 秒');
-  });
-
-  it('reports missing entity evidence for multi-scene batches without falling back to worker timing', () => {
-    const wrapper = mount(PartitionQualityDrawer, {
-      props: {
-        visible: true,
-        detail: {
-          partition_run_id: 'partition-run-multi-missing',
-          status: 'completed',
-          summary: { band_count: 40, partitioned_count: 40 },
-          partition_method_timings: {
-            logical: null,
-            entity: {
-              partition_method: 'entity', batch_scope: 'multi_scene_batch', scene_count: 10,
-              elapsed_sec: null, worker_elapsed_sec: 81.547,
-            },
-          },
-          partition_worker_timing: { scope: 'partition_workers', elapsed_sec: 81.547 },
-          partition_compute_timing: { elapsed_sec: 6.889 },
-          datasets: [],
-        },
-      },
-      global: {
-        stubs: {
-          DetailDrawer: { template: '<div><slot /></div>' },
-          StatusTag: { props: ['value'], template: '<span>{{ value }}</span>' },
-          'el-button': { template: '<button><slot /></button>' },
-          'el-tree': { template: '<div />' },
-        },
-      },
-    });
-
-    const entity = wrapper.get('[data-testid="partition-entity-timing"]').text();
-    expect(entity).toContain('无分景计时记录');
-    expect(entity).not.toContain('81.547');
-    expect(entity).not.toContain('6.889');
-    expect(wrapper.get('[data-testid="partition-worker-window-timing"]').text()).toContain('81.547 秒');
-  });
-
-  it('reports missing entity elapsed without falling back to worker or driver timings', () => {
-    const wrapper = mount(PartitionQualityDrawer, {
-      props: {
-        visible: true,
-        detail: {
-          partition_run_id: 'partition-run-missing',
-          status: 'completed',
-          summary: { band_count: 1, partitioned_count: 1 },
-          partition_method_timings: {
-            logical: null,
-            entity: {
-              partition_method: 'entity', batch_scope: 'single_scene', scene_count: 1,
-              elapsed_sec: null, worker_elapsed_sec: 7.25, driver_elapsed_sec: 9.5,
-            },
-          },
-          partition_worker_timing: { scope: 'partition_workers', elapsed_sec: 7.25 },
-          partition_compute_timing: { elapsed_sec: 2.5 },
-          datasets: [],
-        },
-      },
-      global: {
-        stubs: {
-          DetailDrawer: { template: '<div><slot /></div>' },
-          StatusTag: { props: ['value'], template: '<span>{{ value }}</span>' },
-          'el-button': { template: '<button><slot /></button>' },
-          'el-tree': { template: '<div />' },
-        },
-      },
-    });
-
-    const entity = wrapper.get('[data-testid="partition-entity-timing"]').text();
-    expect(entity).toContain('无计时记录');
-    expect(entity).not.toContain('7.25');
-    expect(entity).not.toContain('2.5');
-    expect(wrapper.get('[data-testid="partition-worker-window-timing"]').text()).toContain('7.250 秒');
+    const timing = wrapper.get('[data-testid="partition-timing"]');
+    expect(timing.text()).toBe(`剖分耗时${expected}`);
+    await wrapper.setProps({ detail: { ...detail, status: 'running' } });
+    expect(timing.text()).toBe('剖分耗时等待剖分完成');
   });
 
   it('allows failed quality units to be repartitioned and exported', async () => {

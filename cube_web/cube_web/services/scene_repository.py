@@ -3401,6 +3401,7 @@ def _method_timing_entry(
     )
     primary_started: datetime | None = None
     primary_finished: datetime | None = None
+    compute_window = None
     if method == "entity":
         compute_window = entity_compute_window(workers)
         primary_elapsed = None
@@ -3485,6 +3486,9 @@ def _method_timing_entry(
         "in_flight_peak": max(peaks) if peaks else None,
         "in_flight_budget": max(budgets) if budgets else None,
     }
+    if compute_window is not None and task_count == len(workers):
+        # A multi-scene union is a batch metric, never a single-scene SLA sample.
+        timing["batch_elapsed_sec"] = compute_window[2]
     if scene_timings is not None:
         timing["scene_timings"] = scene_timings
     return timing
@@ -3519,6 +3523,15 @@ def _partition_method_timings(attempts: list[dict[str, Any]]) -> dict[str, dict[
         )
         if logical is None and entity is None:
             continue
+        if logical and entity and entity.get("batch_elapsed_sec") is not None:
+            # Merge the logical worker window with raster computation, excluding idle gaps.
+            start = _parse_timing_datetime(logical["worker_started_at"])
+            end = _parse_timing_datetime(logical["worker_finished_at"])
+            if start and end and end > start and logical["worker_count"] == logical["task_count"]:
+                raster = [r for r in records if r.get("scope") == "raster_worker"]
+                combined = entity_compute_window(raster, logical_window=(start, end))
+                if combined:
+                    entity["combined_elapsed_sec"] = combined[2]
         return {"logical": logical, "entity": entity}
     return {"logical": None, "entity": None}
 

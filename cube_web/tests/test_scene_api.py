@@ -1594,10 +1594,22 @@ def test_partition_method_timings_multi_scene_groups_by_driver_unit_index() -> N
     assert entity["batch_scope"] == "multi_scene_batch"
     assert entity["scene_count"] == 2
     assert entity["elapsed_sec"] is None
+    assert entity["batch_elapsed_sec"] == 3.25
     assert entity["scene_timings"] == [
         {"scene_id": "scene-a", "elapsed_sec": 2.0},
         {"scene_id": "scene-b", "elapsed_sec": 1.25},
     ]
+
+    # Overlap across scenes counts once, not once per scene.
+    unit_b1.update(_entity_unit_timing(2, 4, [
+        ["2026-08-25T10:00:02.000000Z", "2026-08-25T10:00:04.000000Z"],
+    ]))
+    assert _partition_method_timings([attempt])["entity"]["batch_elapsed_sec"] == 3.75
+    units.append({"workers": [_method_worker(
+        "logical_worker", "2026-08-25T10:00:03Z", "2026-08-25T10:00:05Z", "logical", "logical-host",
+    )]})
+    # [1, 5] and [5.5, 6.25] remain disjoint.
+    assert _partition_method_timings([attempt])["entity"]["combined_elapsed_sec"] == 4.75
 
 
 def test_partition_method_timings_single_scene_keeps_elapsed_and_adds_scene_timing() -> None:

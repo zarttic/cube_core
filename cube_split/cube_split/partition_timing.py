@@ -188,7 +188,9 @@ def _strict_utc_datetime(value: Any, *, require_microseconds: bool = False) -> d
     return parsed.astimezone(UTC)
 
 
-def entity_compute_window(workers: Any) -> tuple[datetime, datetime, float] | None:
+def entity_compute_window(
+    workers: Any, *, logical_window: tuple[datetime, datetime] | None = None,
+) -> tuple[datetime, datetime, float] | None:
     """Return the merged local-compute window and union seconds for entity workers.
 
     Every supplied worker record must be a complete ``raster_worker`` timing with
@@ -237,6 +239,10 @@ def entity_compute_window(workers: Any) -> tuple[datetime, datetime, float] | No
         total_intervals += len(raw_intervals)
     if not intervals:
         return None
+    # Mixed batches count the logical worker window only where it does not
+    # overlap raster computation. Never substitute it for missing raster data.
+    if logical_window is not None:
+        intervals.append(logical_window)
     intervals.sort()
     window_start, segment_end = intervals[0]
     segment_start = window_start
