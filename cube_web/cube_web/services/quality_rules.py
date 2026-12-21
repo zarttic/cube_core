@@ -1,15 +1,19 @@
 from __future__ import annotations
 
 import re
+from collections import deque
 from collections.abc import Callable, Iterable, Mapping
+from concurrent.futures import Future, ThreadPoolExecutor
 from dataclasses import dataclass
 from datetime import UTC
+from threading import BoundedSemaphore
 from typing import Any, Protocol
 from urllib.parse import urlparse
 
 from pyproj import CRS
 
 from cube_web.services.quality_contracts import QualityResult, RuleSnapshot, TerminalQualityStatus
+from cube_web.services.quality_object_reader import QualityObjectReader
 
 DEFAULT_RULE_SET_VERSION = "2026.09.12-v10"
 
@@ -62,6 +66,13 @@ RULE_DESCRIPTIONS = {
 OPTICAL_AUXILIARY_VARIABLE_BANDS = frozenset({
     "aerosol_qa", "bqa", "cloud_qa", "pixel_qa", "qa_pixel", "qa_radsat", "radsat_qa", "sr_aerosol", "sr_qa_aerosol",
 })
+
+# Embedded quality runs inspect COG sources concurrently, but the worker count
+# is bounded both per run and across every run in this process.
+_ASSET_INSPECT_PER_RUN_WORKERS = 4
+_ASSET_INSPECT_GLOBAL_LIMIT = 8
+_ASSET_INSPECT_WINDOW = _ASSET_INSPECT_PER_RUN_WORKERS * 2
+_ASSET_INSPECT_SLOTS = BoundedSemaphore(_ASSET_INSPECT_GLOBAL_LIMIT)
 
 
 @dataclass(frozen=True)
@@ -337,6 +348,15 @@ def _asset_readability(context: RuleContext) -> Iterable[QualityFinding]:
         "SELECT 1 FROM partition_indexes i WHERE i.dataset_id = a.dataset_id "
         "AND i.output_version = %s AND i.source_asset_id = a.source_asset_id)",
     )
+    if (
+        len(rows) > 1
+        and context.data_type != "carbon"
+        and type(context.object_reader) is QualityObjectReader
+    ):
+        yield from _evaluate_asset_readability_rows_concurrently(
+            rows, data_type=context.data_type, object_reader=context.object_reader,
+        )
+        return
     yield from evaluate_asset_readability_rows(rows, data_type=context.data_type, object_reader=context.object_reader)
 
 
@@ -345,65 +365,121 @@ def evaluate_asset_readability_rows(
 ) -> Iterable[QualityFinding]:
     """Compute source checks from version-scoped rows; no database access."""
     for row in rows:
-        source_asset_id = row["source_asset_id"]
-        source_uri = str(row.get("source_uri") or "")
-        source_format = str(row.get("source_format") or "")
-        object_uri = source_uri if data_type == "carbon" else str(row.get("cog_uri") or source_uri)
-        source_contract_valid = True
-        if data_type == "carbon":
-            allowed = {
-                "netcdf": (".nc", ".nc4"),
-                "hdf5": (".h5", ".hdf", ".hdf5"),
-                "sif": (".sif",),
-            }
-            if (
-                source_format not in allowed
-                or not _is_supported_object_uri(source_uri)
-                or not source_uri.lower().endswith(allowed.get(source_format, ()))
-            ):
-                source_contract_valid = False
-                yield QualityFinding(
-                    "invalid_carbon_source",
-                    "carbon source must be an s3 NetCDF/HDF5/SIF asset matching source_format",
-                    source_asset_id=source_asset_id,
-                    field="source_uri",
-                )
-        elif source_format != "cog" or not _is_supported_object_uri(object_uri):
+        yield from _evaluate_asset_row(
+            row, data_type=data_type, object_reader=object_reader, bounded=False,
+        )
+
+
+def _evaluate_asset_row(
+    row: Mapping[str, Any], *, data_type: str, object_reader: Any, bounded: bool,
+) -> tuple[QualityFinding, ...]:
+    source_asset_id = row["source_asset_id"]
+    source_uri = str(row.get("source_uri") or "")
+    source_format = str(row.get("source_format") or "")
+    object_uri = source_uri if data_type == "carbon" else str(row.get("cog_uri") or source_uri)
+    findings: list[QualityFinding] = []
+    source_contract_valid = True
+    if data_type == "carbon":
+        allowed = {
+            "netcdf": (".nc", ".nc4"),
+            "hdf5": (".h5", ".hdf", ".hdf5"),
+            "sif": (".sif",),
+        }
+        if (
+            source_format not in allowed
+            or not _is_supported_object_uri(source_uri)
+            or not source_uri.lower().endswith(allowed.get(source_format, ()))
+        ):
             source_contract_valid = False
-            yield QualityFinding(
-                "invalid_cog_uri",
-                "source asset must use an s3 COG URI",
+            findings.append(QualityFinding(
+                "invalid_carbon_source",
+                "carbon source must be an s3 NetCDF/HDF5/SIF asset matching source_format",
                 source_asset_id=source_asset_id,
-                field="cog_uri",
-            )
-        checksum = str(row["checksum"] or "")
-        checksum_valid = re.fullmatch(r"[0-9a-f]{64}", checksum) is not None
-        if not checksum_valid:
-            yield QualityFinding(
-                "invalid_checksum",
-                "source asset checksum must be a SHA-256 hex digest",
-                source_asset_id=source_asset_id,
-                field="checksum",
-            )
-        if source_contract_valid and checksum_valid:
-            if object_reader is None:
-                yield QualityFinding(
-                    "object_reader_unavailable",
-                    "quality object reader is unavailable",
-                    source_asset_id=source_asset_id,
-                    field="source_uri",
-                )
-                continue
-            try:
+                field="source_uri",
+            ))
+    elif source_format != "cog" or not _is_supported_object_uri(object_uri):
+        source_contract_valid = False
+        findings.append(QualityFinding(
+            "invalid_cog_uri",
+            "source asset must use an s3 COG URI",
+            source_asset_id=source_asset_id,
+            field="cog_uri",
+        ))
+    checksum = str(row["checksum"] or "")
+    checksum_valid = re.fullmatch(r"[0-9a-f]{64}", checksum) is not None
+    if not checksum_valid:
+        findings.append(QualityFinding(
+            "invalid_checksum",
+            "source asset checksum must be a SHA-256 hex digest",
+            source_asset_id=source_asset_id,
+            field="checksum",
+        ))
+    if not (source_contract_valid and checksum_valid):
+        return tuple(findings)
+    if object_reader is None:
+        findings.append(QualityFinding(
+            "object_reader_unavailable",
+            "quality object reader is unavailable",
+            source_asset_id=source_asset_id,
+            field="source_uri",
+        ))
+        return tuple(findings)
+    try:
+        if bounded:
+            with _ASSET_INSPECT_SLOTS:
                 object_reader.inspect(object_uri, source_format, expected_checksum=checksum)
-            except Exception as exc:
-                yield QualityFinding(
-                    "source_object_unreadable",
-                    "source object does not exist or cannot be opened",
-                    source_asset_id=source_asset_id,
-                    field="source_uri",
-                    context={"reason": type(exc).__name__},
-                )
+        else:
+            object_reader.inspect(object_uri, source_format, expected_checksum=checksum)
+    except Exception as exc:
+        findings.append(QualityFinding(
+            "source_object_unreadable",
+            "source object does not exist or cannot be opened",
+            source_asset_id=source_asset_id,
+            field="source_uri",
+            context={"reason": type(exc).__name__},
+        ))
+    return tuple(findings)
+
+
+def _evaluate_asset_readability_rows_concurrently(
+    rows: Iterable[Mapping[str, Any]], *, data_type: str, object_reader: QualityObjectReader,
+) -> Iterable[QualityFinding]:
+    """Inspect eligible COG rows in a bounded, ordered rolling window."""
+    iterator = iter(rows)
+    pending: deque[Future[tuple[QualityFinding, ...]]] = deque()
+    exhausted = False
+    with ThreadPoolExecutor(
+        max_workers=_ASSET_INSPECT_PER_RUN_WORKERS,
+        thread_name_prefix="cube-web-quality-inspect",
+    ) as pool:
+        try:
+            while True:
+                while not exhausted and len(pending) < _ASSET_INSPECT_WINDOW:
+                    try:
+                        row = next(iterator)
+                    except StopIteration:
+                        exhausted = True
+                        break
+                    pending.append(pool.submit(
+                        _evaluate_asset_row,
+                        row,
+                        data_type=data_type,
+                        object_reader=object_reader,
+                        bounded=True,
+                    ))
+                if not pending:
+                    return
+                future = pending.popleft()
+                try:
+                    findings = future.result()
+                except BaseException:
+                    for remaining in pending:
+                        remaining.cancel()
+                    raise
+                yield from findings
+        finally:
+            for remaining in pending:
+                remaining.cancel()
 
 
 def _is_supported_object_uri(value: str) -> bool:

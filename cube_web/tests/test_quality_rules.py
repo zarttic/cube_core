@@ -1,14 +1,17 @@
+import threading
 from datetime import UTC, datetime
 from types import SimpleNamespace
 from uuid import uuid4
 from zoneinfo import ZoneInfo
 
+from cube_web.services import quality_rules
 from cube_web.services.quality_contracts import QualityResult
-from cube_web.services.quality_object_reader import AssetInspection
+from cube_web.services.quality_object_reader import AssetInspection, QualityObjectReader
 from cube_web.services.quality_rules import (
     RuleContext,
     default_enabled_optional_rules,
     default_rule_registry,
+    evaluate_asset_readability_rows,
     reduce_quality_status,
     snapshot_rules,
 )
@@ -260,6 +263,270 @@ def test_asset_rules_are_scoped_to_the_current_output_version() -> None:
     assert executions[0][1] == ("optical-a", "output-current")
     assert "partition_indexes" in executions[0][0]
     assert "i.output_version = %s" in executions[0][0]
+
+
+_ASSET_COLUMNS = ("source_asset_id", "cog_uri", "source_uri", "source_format", "checksum")
+
+
+def _asset_rows(count: int) -> list[tuple[object, ...]]:
+    return [
+        (
+            f"asset-{index}",
+            f"s3://cube/cube/source/optical/{index}.tif",
+            f"s3://cube/cube/source/optical/{index}.tif",
+            "cog",
+            "a" * 64,
+        )
+        for index in range(count)
+    ]
+
+
+def _asset_context(
+    rows: list[tuple[object, ...]], *, object_reader: object, data_type: str = "optical",
+) -> RuleContext:
+    return RuleContext(
+        dataset_id="optical-a",
+        output_version="v1",
+        data_type=data_type,
+        product_type=None,
+        repository=_RowsRepository(_ASSET_COLUMNS, rows),
+        object_reader=object_reader,
+    )
+
+
+def test_asset_readability_concurrently_preserves_findings_and_order(monkeypatch) -> None:
+    checksum = "a" * 64
+    rows = [
+        ("asset-a", "s3://cube/a.tif", "s3://cube/a.tif", "cog", checksum),
+        ("asset-b", "s3://cube/b.tif", "s3://cube/b.tif", "cog", "invalid"),
+        ("asset-c", "s3://cube/c.tif", "s3://cube/c.tif", "cog", checksum),
+        ("asset-d", "https://cube/d.tif", "https://cube/d.tif", "cog", checksum),
+        ("asset-e", "s3://cube/e.tif", "s3://cube/e.tif", "cog", checksum),
+    ]
+    lock = threading.Lock()
+    both_started = threading.Event()
+    started = 0
+    calls: list[tuple[str, str, str | None]] = []
+
+    def fake_inspect(
+        self, uri, source_format, *, sample_pixels=False, sample_band_index=1, expected_checksum=None,
+    ):
+        nonlocal started
+        with lock:
+            calls.append((uri, source_format, expected_checksum))
+            if uri in {"s3://cube/a.tif", "s3://cube/c.tif"}:
+                started += 1
+                if started == 2:
+                    both_started.set()
+        if uri in {"s3://cube/a.tif", "s3://cube/c.tif"}:
+            assert both_started.wait(timeout=5)
+        if uri == "s3://cube/c.tif":
+            raise OSError("secret-bearing storage failure")
+        return AssetInspection()
+
+    monkeypatch.setattr(QualityObjectReader, "inspect", fake_inspect)
+    rule = default_rule_registry().get("asset_readability")
+    assert rule is not None
+    reader = QualityObjectReader()
+
+    findings = list(rule.evaluate(_asset_context(rows, object_reader=reader)))
+
+    assert [(finding.source_asset_id, finding.error_code) for finding in findings] == [
+        ("asset-b", "invalid_checksum"),
+        ("asset-c", "source_object_unreadable"),
+        ("asset-d", "invalid_cog_uri"),
+    ]
+    assert findings[1].context == {"reason": "OSError"}
+    assert "secret" not in findings[1].message
+    assert sorted(calls) == sorted([
+        ("s3://cube/a.tif", "cog", checksum),
+        ("s3://cube/c.tif", "cog", checksum),
+        ("s3://cube/e.tif", "cog", checksum),
+    ])
+    row_dicts = [dict(zip(_ASSET_COLUMNS, row)) for row in rows]
+    assert findings == list(evaluate_asset_readability_rows(row_dicts, data_type="optical", object_reader=reader))
+
+
+def test_asset_readability_concurrency_opts_out_for_custom_readers_and_carbon(monkeypatch) -> None:
+    checksum = "a" * 64
+    main_thread = threading.get_ident()
+    calls: list[tuple[int, str]] = []
+
+    def fake_inspect(
+        self, uri, source_format, *, sample_pixels=False, sample_band_index=1, expected_checksum=None,
+    ):
+        calls.append((threading.get_ident(), uri))
+        return AssetInspection()
+
+    monkeypatch.setattr(QualityObjectReader, "inspect", fake_inspect)
+    rule = default_rule_registry().get("asset_readability")
+    assert rule is not None
+
+    class CustomReader(QualityObjectReader):
+        pass
+
+    assert list(rule.evaluate(_asset_context(_asset_rows(3), object_reader=CustomReader()))) == []
+    assert len(calls) == 3
+    assert {thread for thread, _ in calls} == {main_thread}
+
+    calls.clear()
+    carbon_rows = [
+        (f"carbon-{index}", None, f"s3://cube/carbon/{index}.nc4", "netcdf", checksum)
+        for index in range(3)
+    ]
+    carbon_reader = QualityObjectReader()
+    assert list(rule.evaluate(_asset_context(carbon_rows, object_reader=carbon_reader, data_type="carbon"))) == []
+    assert len(calls) == 3
+    assert {thread for thread, _ in calls} == {main_thread}
+
+    calls.clear()
+    single_reader = QualityObjectReader()
+    assert list(rule.evaluate(_asset_context(_asset_rows(1), object_reader=single_reader))) == []
+    assert len(calls) == 1
+    assert {thread for thread, _ in calls} == {main_thread}
+
+    calls.clear()
+    direct_rows = [dict(zip(_ASSET_COLUMNS, row)) for row in _asset_rows(2)]
+    assert list(evaluate_asset_readability_rows(direct_rows, data_type="optical", object_reader=QualityObjectReader())) == []
+    assert len(calls) == 2
+    assert {thread for thread, _ in calls} == {main_thread}
+
+
+def test_asset_readability_bounds_workers_per_run_and_releases_pool(monkeypatch) -> None:
+    expected_workers = min(
+        quality_rules._ASSET_INSPECT_PER_RUN_WORKERS,
+        quality_rules._ASSET_INSPECT_GLOBAL_LIMIT,
+    )
+    rows = _asset_rows(expected_workers * 3)
+    lock = threading.Lock()
+    ready = threading.Event()
+    release = threading.Event()
+    active = 0
+    max_active = 0
+    started = 0
+
+    def fake_inspect(
+        self, uri, source_format, *, sample_pixels=False, sample_band_index=1, expected_checksum=None,
+    ):
+        nonlocal active, max_active, started
+        with lock:
+            active += 1
+            started += 1
+            max_active = max(max_active, active)
+            if started >= expected_workers:
+                ready.set()
+        try:
+            assert release.wait(timeout=5)
+        finally:
+            with lock:
+                active -= 1
+        return AssetInspection()
+
+    monkeypatch.setattr(QualityObjectReader, "inspect", fake_inspect)
+    rule = default_rule_registry().get("asset_readability")
+    assert rule is not None
+    releaser = threading.Thread(target=lambda: (ready.wait(timeout=5), release.set()), daemon=True)
+    releaser.start()
+
+    findings = list(rule.evaluate(_asset_context(rows, object_reader=QualityObjectReader())))
+    releaser.join(timeout=5)
+
+    assert findings == []
+    assert started == len(rows)
+    assert max_active == expected_workers
+    assert not [thread for thread in threading.enumerate() if thread.name.startswith("cube-web-quality-inspect")]
+
+
+def test_asset_readability_enforces_global_limit_across_simultaneous_runs(monkeypatch) -> None:
+    limit = 2
+    monkeypatch.setattr(quality_rules, "_ASSET_INSPECT_SLOTS", threading.BoundedSemaphore(limit))
+    rows = _asset_rows(4)
+    lock = threading.Lock()
+    ready = threading.Event()
+    release = threading.Event()
+    active = 0
+    max_active = 0
+    started = 0
+
+    def fake_inspect(
+        self, uri, source_format, *, sample_pixels=False, sample_band_index=1, expected_checksum=None,
+    ):
+        nonlocal active, max_active, started
+        with lock:
+            active += 1
+            started += 1
+            max_active = max(max_active, active)
+            if started >= limit:
+                ready.set()
+        try:
+            assert release.wait(timeout=5)
+        finally:
+            with lock:
+                active -= 1
+        return AssetInspection()
+
+    monkeypatch.setattr(QualityObjectReader, "inspect", fake_inspect)
+    rule = default_rule_registry().get("asset_readability")
+    assert rule is not None
+    results: list[list[object]] = []
+    errors: list[BaseException] = []
+
+    def consume() -> None:
+        try:
+            results.append(list(rule.evaluate(_asset_context(rows, object_reader=QualityObjectReader()))))
+        except BaseException as exc:
+            errors.append(exc)
+
+    consumers = [threading.Thread(target=consume) for _ in range(2)]
+    for consumer in consumers:
+        consumer.start()
+    releaser = threading.Thread(target=lambda: (ready.wait(timeout=5), release.set()), daemon=True)
+    releaser.start()
+    for consumer in consumers:
+        consumer.join(timeout=10)
+    releaser.join(timeout=5)
+
+    assert not errors
+    assert results == [[], []]
+    assert started == len(rows) * 2
+    assert max_active == limit
+    assert not [thread for thread in threading.enumerate() if thread.name.startswith("cube-web-quality-inspect")]
+
+
+def test_asset_readability_submits_a_limited_rolling_window(monkeypatch) -> None:
+    monkeypatch.setattr(quality_rules, "_ASSET_INSPECT_WINDOW", 3)
+    pulled: list[int] = []
+
+    def rows():
+        for index in range(10):
+            pulled.append(index)
+            values = (f"asset-{index}", f"https://cube/{index}.tif", f"https://cube/{index}.tif", "cog", "a" * 64)
+            yield dict(zip(_ASSET_COLUMNS, values))
+
+    findings = quality_rules._evaluate_asset_readability_rows_concurrently(
+        rows(), data_type="optical", object_reader=QualityObjectReader(),
+    )
+    first = next(findings)
+    assert first.error_code == "invalid_cog_uri"
+    assert pulled == [0, 1, 2]
+    rest = list(findings)
+    assert len(rest) == 9
+    assert pulled == list(range(10))
+
+
+def test_asset_readability_closes_pool_when_generator_is_closed_early(monkeypatch) -> None:
+    monkeypatch.setattr(QualityObjectReader, "inspect", lambda self, *args, **kwargs: AssetInspection())
+    rows = [
+        ("asset-invalid", "https://cube/invalid.tif", "https://cube/invalid.tif", "cog", "a" * 64),
+        *_asset_rows(8),
+    ]
+    rule = default_rule_registry().get("asset_readability")
+    assert rule is not None
+    findings = rule.evaluate(_asset_context(rows, object_reader=QualityObjectReader()))
+    first = next(findings)
+    assert first.error_code == "invalid_cog_uri"
+    findings.close()
+    assert not [thread for thread in threading.enumerate() if thread.name.startswith("cube-web-quality-inspect")]
 
 
 def test_asset_crs_rejects_non_parseable_coordinate_system() -> None:

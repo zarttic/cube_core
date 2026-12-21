@@ -1,12 +1,19 @@
 from __future__ import annotations
 
 import hashlib
+import threading
 from dataclasses import dataclass
 from pathlib import Path
+from typing import Hashable
 
 import numpy as np
 import rasterio
 from cube_split.jobs.ray_partition_core import resolve_asset_source_path
+
+# (resolved path, device, inode, size, mtime_ns, ctime_ns)
+_FileIdentity = tuple[str, int, int, int, int, int]
+_RasterKey = tuple[_FileIdentity, bool, int]
+_ChecksumKey = tuple[_FileIdentity, str]
 
 
 @dataclass(frozen=True)
@@ -17,15 +24,38 @@ class AssetInspection:
     nonzero_pixels: int | None = None
 
 
+def _file_identity(path: Path) -> _FileIdentity:
+    stat = path.stat()
+    return (
+        str(path.resolve()),
+        stat.st_dev,
+        stat.st_ino,
+        stat.st_size,
+        stat.st_mtime_ns,
+        stat.st_ctime_ns,
+    )
+
+
 class QualityObjectReader:
-    """Resolve source objects with the shared worker cache and inspect them locally."""
+    """Resolve source objects with the shared worker cache and inspect them locally.
+
+    Inspection metadata is reused only for the exact file identity (resolved
+    path plus stat signature), checksum and sampling options that produced it.
+    Caches live on the reader instance and are synchronized for concurrent
+    calls; nothing is persisted across runs. If a file changes while it is
+    being checked, the check fails closed instead of returning metadata for a
+    different file state.
+    """
 
     def __init__(
         self, *, source_cache_dir: str = "/tmp/cube_split_source_cache/quality",
         source_options: dict | None = None,
     ) -> None:
         self._resolve_options = {**(source_options or {}), "source_cache_dir": source_cache_dir}
-        self._verified_checksums: set[tuple[str, int, int, int, int, str]] = set()
+        self._lock = threading.Lock()
+        self._key_locks: dict[Hashable, threading.Lock] = {}
+        self._verified_checksums: dict[_ChecksumKey, str] = {}
+        self._raster_metadata: dict[_RasterKey, AssetInspection] = {}
 
     def inspect(
         self,
@@ -39,34 +69,83 @@ class QualityObjectReader:
         local_path = Path(resolve_asset_source_path(uri, self._resolve_options))
         if not local_path.is_file():
             raise FileNotFoundError(local_path)
+        identity = _file_identity(local_path)
         if expected_checksum is not None:
-            self._verify_checksum(local_path, expected_checksum)
+            self._verify_checksum(local_path, expected_checksum, identity=identity)
         if source_format == "cog":
-            return self._inspect_raster(
+            return self._inspect_cog(
                 local_path,
+                identity=identity,
                 sample_pixels=sample_pixels,
                 sample_band_index=sample_band_index,
             )
         if source_format in {"netcdf", "hdf5", "sif"}:
             self._inspect_scientific_container(local_path, source_format)
+            self._ensure_unchanged(local_path, identity)
             return AssetInspection()
         raise ValueError(f"unsupported source format: {source_format}")
 
-    def _verify_checksum(self, path: Path, expected_checksum: str) -> None:
-        stat = path.stat()
-        cache_key = (
-            str(path.resolve()),
-            stat.st_size,
-            stat.st_mtime_ns,
-            stat.st_ino,
-            stat.st_ctime_ns,
-            expected_checksum,
-        )
-        if cache_key in self._verified_checksums:
-            return
-        if self._sha256_file(path) != expected_checksum:
-            raise ValueError("source object checksum mismatch")
-        self._verified_checksums.add(cache_key)
+    def _inspect_cog(
+        self,
+        path: Path,
+        *,
+        identity: _FileIdentity,
+        sample_pixels: bool,
+        sample_band_index: int,
+    ) -> AssetInspection:
+        key: _RasterKey = (identity, bool(sample_pixels), int(sample_band_index))
+        with self._key_lock(("raster", key)):
+            cached = self._cached_raster(key)
+            if cached is not None:
+                self._ensure_unchanged(path, identity)
+                return cached
+            self._ensure_unchanged(path, identity)
+            inspection = self._inspect_raster(
+                path,
+                sample_pixels=sample_pixels,
+                sample_band_index=sample_band_index,
+            )
+            self._ensure_unchanged(path, identity)
+            with self._lock:
+                self._raster_metadata[key] = inspection
+            return inspection
+
+    def _key_lock(self, key: Hashable) -> threading.Lock:
+        with self._lock:
+            lock = self._key_locks.get(key)
+            if lock is None:
+                lock = threading.Lock()
+                self._key_locks[key] = lock
+            return lock
+
+    def _cached_raster(self, key: _RasterKey) -> AssetInspection | None:
+        with self._lock:
+            return self._raster_metadata.get(key)
+
+    def _verify_checksum(
+        self, path: Path, expected_checksum: str, *, identity: _FileIdentity | None = None,
+    ) -> None:
+        if identity is None:
+            identity = _file_identity(path)
+        cache_key: _ChecksumKey = (identity, expected_checksum)
+        with self._key_lock(("checksum", cache_key)):
+            with self._lock:
+                digest = self._verified_checksums.get(cache_key)
+            if digest is not None:
+                self._ensure_unchanged(path, identity)
+                return
+            self._ensure_unchanged(path, identity)
+            digest = self._sha256_file(path)
+            self._ensure_unchanged(path, identity)
+            if digest != expected_checksum:
+                raise ValueError("source object checksum mismatch")
+            with self._lock:
+                self._verified_checksums[cache_key] = digest
+
+    @staticmethod
+    def _ensure_unchanged(path: Path, identity: _FileIdentity) -> None:
+        if _file_identity(path) != identity:
+            raise RuntimeError("source object changed during inspection")
 
     @staticmethod
     def _sha256_file(path: Path) -> str:

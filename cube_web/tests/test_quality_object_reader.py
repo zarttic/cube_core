@@ -1,5 +1,7 @@
 import hashlib
 import os
+import threading
+from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 
 import numpy as np
@@ -8,6 +10,7 @@ import rasterio
 from netCDF4 import Dataset
 from rasterio.transform import from_origin
 
+from cube_web.jobs.postprocess_source_identity import DirectSourceReader
 from cube_web.services.quality_object_reader import AssetInspection, QualityObjectReader
 
 
@@ -175,3 +178,261 @@ def test_hdf5_runtime_error_falls_back_to_gdal_subdatasets(tmp_path: Path, monke
     result = QualityObjectReader().inspect(str(source), "hdf5")
 
     assert result == AssetInspection()
+
+
+def _write_multiband_raster(path: Path, bands: list[np.ndarray]) -> None:
+    with rasterio.open(
+        path,
+        "w",
+        driver="GTiff",
+        width=bands[0].shape[1],
+        height=bands[0].shape[0],
+        count=len(bands),
+        dtype=bands[0].dtype,
+        crs="EPSG:4326",
+        transform=from_origin(116, 40, 0.01, 0.01),
+    ) as dataset:
+        for index, values in enumerate(bands, start=1):
+            dataset.write(values, index)
+
+
+def test_reader_reuses_cog_metadata_for_same_identity_and_sample_options(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    source = tmp_path / "multiband.tif"
+    _write_multiband_raster(
+        source,
+        [np.zeros((16, 16), dtype=np.uint16), np.full((16, 16), 10, dtype=np.uint16)],
+    )
+    reader = QualityObjectReader()
+    calls = 0
+    original = QualityObjectReader._inspect_raster
+
+    def counted(path, *, sample_pixels, sample_band_index=1):
+        nonlocal calls
+        calls += 1
+        return original(path, sample_pixels=sample_pixels, sample_band_index=sample_band_index)
+
+    monkeypatch.setattr(reader, "_inspect_raster", counted)
+
+    first = reader.inspect(str(source), "cog", sample_pixels=True, sample_band_index=2)
+    second = reader.inspect(str(source), "cog", sample_pixels=True, sample_band_index=2)
+    other_band = reader.inspect(str(source), "cog", sample_pixels=True, sample_band_index=1)
+    without_samples = reader.inspect(str(source), "cog", sample_pixels=False)
+
+    assert first == second
+    assert first.nonzero_pixels == first.valid_pixels == 16 * 16
+    assert other_band.nonzero_pixels == 0
+    assert without_samples == AssetInspection(crs="EPSG:4326")
+    assert calls == 3
+
+
+def test_reader_invalidates_cog_metadata_after_atomic_replacement_with_preserved_mtime(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    source = tmp_path / "source.tif"
+    _write_raster(source, np.zeros((16, 16), dtype=np.uint16))
+    original_stat = source.stat()
+    reader = QualityObjectReader()
+    calls = 0
+    original = QualityObjectReader._inspect_raster
+
+    def counted(path, *, sample_pixels, sample_band_index=1):
+        nonlocal calls
+        calls += 1
+        return original(path, sample_pixels=sample_pixels, sample_band_index=sample_band_index)
+
+    monkeypatch.setattr(reader, "_inspect_raster", counted)
+
+    before = reader.inspect(str(source), "cog", sample_pixels=True)
+    replacement = tmp_path / "replacement.tif"
+    _write_raster(replacement, np.ones((16, 16), dtype=np.uint16))
+    os.utime(replacement, ns=(original_stat.st_atime_ns, original_stat.st_mtime_ns))
+    os.replace(replacement, source)
+    after = reader.inspect(str(source), "cog", sample_pixels=True)
+
+    assert before.nonzero_pixels == 0
+    assert after.nonzero_pixels == after.valid_pixels == 16 * 16
+    assert calls == 2
+
+
+def test_reader_fails_closed_when_file_changes_during_checksum_check(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    source = tmp_path / "source.bin"
+    source.write_bytes(b"original")
+    checksum = hashlib.sha256(b"original").hexdigest()
+    reader = QualityObjectReader()
+    original = QualityObjectReader._sha256_file
+    mutated = False
+
+    def mutating_sha256(path: Path) -> str:
+        nonlocal mutated
+        digest = original(path)
+        if not mutated:
+            mutated = True
+            path.write_bytes(b"changed")
+        return digest
+
+    monkeypatch.setattr(reader, "_sha256_file", mutating_sha256)
+
+    with pytest.raises(RuntimeError, match="changed during inspection"):
+        reader._verify_checksum(source, checksum)
+    assert reader._verified_checksums == {}
+
+    new_checksum = hashlib.sha256(b"changed").hexdigest()
+    reader._verify_checksum(source, new_checksum)
+    assert reader._verified_checksums
+
+
+def test_reader_fails_closed_when_file_changes_during_raster_inspection(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    source = tmp_path / "source.tif"
+    _write_raster(source, np.zeros((16, 16), dtype=np.uint16))
+    reader = QualityObjectReader()
+    original = QualityObjectReader._inspect_raster
+
+    def mutating_inspect(path, *, sample_pixels, sample_band_index=1):
+        inspection = original(path, sample_pixels=sample_pixels, sample_band_index=sample_band_index)
+        _write_raster(path, np.ones((16, 16), dtype=np.uint16))
+        return inspection
+
+    monkeypatch.setattr(reader, "_inspect_raster", mutating_inspect)
+    with pytest.raises(RuntimeError, match="changed during inspection"):
+        reader.inspect(str(source), "cog", sample_pixels=True)
+    assert reader._raster_metadata == {}
+
+    monkeypatch.setattr(reader, "_inspect_raster", original)
+    result = reader.inspect(str(source), "cog", sample_pixels=True)
+    assert result.nonzero_pixels == result.valid_pixels == 16 * 16
+
+
+def test_concurrent_inspect_reuses_metadata_and_hashes_once(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    source = tmp_path / "source.tif"
+    _write_raster(source, np.full((16, 16), 7, dtype=np.uint16))
+    checksum = hashlib.sha256(source.read_bytes()).hexdigest()
+    reader = QualityObjectReader()
+    hash_calls = 0
+    raster_calls = 0
+    original_hash = QualityObjectReader._sha256_file
+    original_raster = QualityObjectReader._inspect_raster
+
+    def counted_hash(path: Path) -> str:
+        nonlocal hash_calls
+        hash_calls += 1
+        return original_hash(path)
+
+    def counted_raster(path, *, sample_pixels, sample_band_index=1):
+        nonlocal raster_calls
+        raster_calls += 1
+        return original_raster(path, sample_pixels=sample_pixels, sample_band_index=sample_band_index)
+
+    monkeypatch.setattr(reader, "_sha256_file", counted_hash)
+    monkeypatch.setattr(reader, "_inspect_raster", counted_raster)
+
+    workers = 6
+    barrier = threading.Barrier(workers)
+
+    def run() -> AssetInspection:
+        barrier.wait()
+        return reader.inspect(
+            str(source),
+            "cog",
+            sample_pixels=True,
+            sample_band_index=1,
+            expected_checksum=checksum,
+        )
+
+    with ThreadPoolExecutor(max_workers=workers) as executor:
+        results = list(executor.map(lambda _: run(), range(workers)))
+
+    assert results == [AssetInspection(
+        crs="EPSG:4326",
+        sample_pixels=16 * 16,
+        valid_pixels=16 * 16,
+        nonzero_pixels=16 * 16,
+    )] * workers
+    assert hash_calls == 1
+    assert raster_calls == 1
+
+
+def test_new_reader_instance_does_not_reuse_another_readers_cache(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    source = tmp_path / "source.tif"
+    _write_raster(source, np.ones((16, 16), dtype=np.uint16))
+    checksum = hashlib.sha256(source.read_bytes()).hexdigest()
+    hash_calls = 0
+    raster_calls = 0
+    original_hash = QualityObjectReader._sha256_file
+    original_raster = QualityObjectReader._inspect_raster
+
+    def counted_hash(path: Path) -> str:
+        nonlocal hash_calls
+        hash_calls += 1
+        return original_hash(path)
+
+    def counted_raster(path, *, sample_pixels, sample_band_index=1):
+        nonlocal raster_calls
+        raster_calls += 1
+        return original_raster(path, sample_pixels=sample_pixels, sample_band_index=sample_band_index)
+
+    monkeypatch.setattr(QualityObjectReader, "_sha256_file", staticmethod(counted_hash))
+    monkeypatch.setattr(QualityObjectReader, "_inspect_raster", staticmethod(counted_raster))
+
+    first = QualityObjectReader().inspect(str(source), "cog", sample_pixels=True, expected_checksum=checksum)
+    second = QualityObjectReader().inspect(str(source), "cog", sample_pixels=True, expected_checksum=checksum)
+
+    assert first == second
+    assert hash_calls == 2
+    assert raster_calls == 2
+
+
+def test_direct_source_reader_inherits_inspection_without_stale_cache(tmp_path: Path) -> None:
+    source = tmp_path / "source.tif"
+    _write_raster(source, np.zeros((16, 16), dtype=np.uint16))
+    empty_bytes = source.read_bytes()
+    _write_raster(source, np.ones((16, 16), dtype=np.uint16))
+    filled_bytes = source.read_bytes()
+
+    class Identity:
+        bucket = "source"
+
+        def object_key(self, uri: str) -> str:
+            return uri.removeprefix("s3://source/")
+
+    class Response:
+        def __init__(self, payload: bytes) -> None:
+            self._payload = payload
+
+        def stream(self, _size: int):
+            yield self._payload
+
+        def close(self) -> None:
+            return None
+
+        def release_conn(self) -> None:
+            return None
+
+    class Client:
+        payload = empty_bytes
+
+        def get_object(self, bucket: str, key: str):
+            assert bucket == "source"
+            assert key == "isolated/object.tif"
+            return Response(self.payload)
+
+    client = Client()
+    reader = DirectSourceReader(Identity(), client)
+    uri = "s3://source/isolated/object.tif"
+
+    before = reader.inspect(uri, "cog", sample_pixels=True)
+    client.payload = filled_bytes
+    after = reader.inspect(uri, "cog", sample_pixels=True)
+
+    assert before.nonzero_pixels == 0
+    assert after.nonzero_pixels == after.valid_pixels == 16 * 16
+    assert reader.transport_failed is False
