@@ -154,10 +154,11 @@ def create_sdk_router(sdk: CubeEncoderSDK) -> APIRouter:
 
     @router.post("/code/st/batch", response_model=STCodeBatchGenerateResponse)
     def batch_generate_st(req: STCodeBatchGenerateRequest) -> STCodeBatchGenerateResponse:
-        st_codes = sdk.batch_generate_st_codes(
+        st_codes = sdk.generate_st_codes(
             grid_type=req.grid_type,
             grid_level=req.requested_grid_level,
-            items=[{"space_code": item.space_code, "timestamp": item.timestamp} for item in req.items],
+            space_codes=[item.space_code for item in req.items],
+            timestamps=[item.timestamp for item in req.items],
             time_granularity=req.time_granularity,
         )
         return STCodeBatchGenerateResponse(st_codes=st_codes, statistics={"count": len(st_codes)})

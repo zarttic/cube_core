@@ -308,10 +308,9 @@ class SceneDomainService:
             raise ValueError(f"carbon scenes are not eligible in source_batch_ids: {missing}")
 
         sample_limit = _carbon_preview_sample_limit(request.limit)
-        items: list[dict[str, Any]] = []
         unavailable_sources: list[dict[str, str]] = []
-        truncated = False
         seen_sources: set[tuple[str, str]] = set()
+        candidates: list[dict[str, str]] = []
         for source in sources:
             scene_id = str(source["scene_id"])
             source_batch_id = str(source["load_batch_id"])
@@ -327,43 +326,99 @@ class SceneDomainService:
             if source_key in seen_sources:
                 continue
             seen_sources.add(source_key)
-            remaining = sample_limit - len(items)
-            # Ask for one extra observation while samples remain so truncation
-            # can be reported truthfully instead of guessing from a full buffer.
-            # Once the sample limit is full, one observation is enough to know
-            # whether any later source still has data to contribute.
-            read_limit = remaining + 1 if remaining > 0 else 1
+            candidates.append({
+                "scene_id": scene_id,
+                "source_batch_id": source_batch_id,
+                "source_uri": source_uri,
+                "product_type": source_key[1],
+            })
+
+        loaded_items: dict[int, list[dict[str, Any]]] = {}
+        loaded_limits: dict[int, int] = {}
+        failed_sources: set[int] = set()
+        allocations: dict[int, int] = {}
+
+        def load_source(index: int, read_limit: int) -> list[dict[str, Any]] | None:
+            if index in failed_sources:
+                return None
+            if index in loaded_items and loaded_limits.get(index, 0) >= read_limit:
+                return loaded_items[index]
+            candidate = candidates[index]
             try:
                 local_path = Path(resolve_asset_source_path(
-                    source_uri,
+                    candidate["source_uri"],
                     {"source_cache_dir": "/tmp/cube_split_source_cache/preview"},
                 ))
                 observations = load_observations_from_file(
                     local_path,
                     max_observations=read_limit,
-                    product_type=source_key[1],
+                    product_type=candidate["product_type"],
+                    source_uri=candidate["source_uri"],
                 )
                 source_items = [
-                    _carbon_footprint_item(scene_id, source_batch_id, observation)
+                    _carbon_footprint_item(candidate["scene_id"], candidate["source_batch_id"], observation)
                     for observation in observations
                 ]
             except Exception as exc:
+                failed_sources.add(index)
+                loaded_items.pop(index, None)
+                loaded_limits.pop(index, None)
                 unavailable_sources.append({
-                    "scene_id": scene_id,
-                    "source_batch_id": source_batch_id,
+                    "scene_id": candidate["scene_id"],
+                    "source_batch_id": candidate["source_batch_id"],
                     "reason": _carbon_preview_source_error_reason(exc),
                 })
-                continue
-            if remaining <= 0:
-                if source_items:
-                    truncated = True
-                    break
-                continue
-            if len(source_items) > remaining:
-                items.extend(source_items[:remaining])
-                truncated = True
+                return None
+            loaded_items[index] = source_items
+            loaded_limits[index] = read_limit
+            return source_items
+
+        # Water-fill the global sample budget across all candidate sources.
+        # Every source is read up to (tentative share + 1): the extra sample is
+        # the probe that keeps truncation truthful without loading whole files.
+        # A source that cannot fill its tentative share releases the unused
+        # part of the budget to the remaining sources.
+        active = list(range(len(candidates)))
+        remaining_budget = sample_limit
+        while active and remaining_budget > 0:
+            base, extra = divmod(remaining_budget, len(active))
+            proposed = {
+                index: base + (1 if position < extra else 0)
+                for position, index in enumerate(active)
+            }
+            exhausted: list[tuple[int, list[dict[str, Any]]]] = []
+            for index in active:
+                source_items = load_source(index, proposed[index] + 1)
+                if source_items is None:
+                    exhausted.append((index, []))
+                elif len(source_items) < proposed[index] + 1:
+                    exhausted.append((index, source_items))
+            if not exhausted:
+                for index in active:
+                    allocations[index] = proposed[index]
+                active = []
                 break
-            items.extend(source_items)
+            for index, source_items in exhausted:
+                allocations[index] = len(source_items)
+                remaining_budget -= len(source_items)
+                active.remove(index)
+
+        # When exhausted sources consume the remaining budget exactly, the
+        # untouched sources still get one probe sample so truncation stays
+        # truthful (data) instead of being guessed from an empty share.
+        for index in active:
+            allocations.setdefault(index, 0)
+            load_source(index, 1)
+
+        truncated = any(
+            len(loaded_items.get(index, [])) > allocations.get(index, 0)
+            for index in range(len(candidates))
+        )
+        items: list[dict[str, Any]] = []
+        for index in range(len(candidates)):
+            item_count = allocations.get(index, 0)
+            if item_count:
+                items.extend(loaded_items.get(index, [])[:item_count])
         return {
             "items": items,
             "truncated": truncated,

@@ -13,6 +13,7 @@ from cube_split.jobs.ray_partition_core import (
     _DOWNLOAD_INTERVAL_OBSERVER_OPTION,
     resolve_asset_source_path,
 )
+from cube_split.netcdf_lock import NETCDF_READ_LOCK
 
 # (resolved path, device, inode, size, mtime_ns, ctime_ns)
 _FileIdentity = tuple[str, int, int, int, int, int]
@@ -267,23 +268,26 @@ class QualityObjectReader:
 
     @staticmethod
     def _inspect_scientific_container(path: Path, source_format: str) -> None:
-        from netCDF4 import Dataset
+        # NetCDF4 and GDAL's HDF5 support share non-thread-safe HDF5 C state;
+        # keep open/read/close and the GDAL fallback under one process-wide lock.
+        with NETCDF_READ_LOCK:
+            from netCDF4 import Dataset
 
-        try:
-            with Dataset(path, mode="r") as dataset:
-                # Enumerating root metadata forces the container header to be
-                # parsed without loading large observation arrays.
-                tuple(dataset.dimensions)
-                tuple(dataset.variables)
-                return
-        except (OSError, RuntimeError):
-            if source_format not in {"hdf5", "sif"}:
-                raise
-        # Some valid HDF5 products do not use the NetCDF data model but are
-        # still exposed by GDAL through raster bands or subdatasets.
-        with rasterio.open(path) as dataset:
-            if dataset.count <= 0 and not dataset.subdatasets:
-                raise ValueError("HDF5 container has no readable datasets")
+            try:
+                with Dataset(path, mode="r") as dataset:
+                    # Enumerating root metadata forces the container header to be
+                    # parsed without loading large observation arrays.
+                    tuple(dataset.dimensions)
+                    tuple(dataset.variables)
+                    return
+            except (OSError, RuntimeError):
+                if source_format not in {"hdf5", "sif"}:
+                    raise
+            # Some valid HDF5 products do not use the NetCDF data model but are
+            # still exposed by GDAL through raster bands or subdatasets.
+            with rasterio.open(path) as dataset:
+                if dataset.count <= 0 and not dataset.subdatasets:
+                    raise ValueError("HDF5 container has no readable datasets")
 
 
 def quality_object_reader() -> QualityObjectReader:

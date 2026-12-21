@@ -9,7 +9,6 @@ import os
 import re
 import shutil
 import subprocess
-import threading
 from concurrent.futures import ProcessPoolExecutor, ThreadPoolExecutor
 from dataclasses import dataclass, field, replace
 from datetime import datetime, timedelta, timezone
@@ -24,6 +23,7 @@ from grid_core.sdk import CubeEncoderSDK
 from cube_split import runtime_config
 from cube_split.jobs.cancellation import PartitionCancelledError, cancel_ray_refs
 from cube_split.logging_config import apply_ray_logging_defaults, ray_logging_level
+from cube_split.netcdf_lock import NETCDF_READ_LOCK
 from cube_split.partition.base import PartitionResult
 from cube_split.partition.carbon_products import (
     get_carbon_product_adapter,
@@ -38,7 +38,6 @@ _AUTO_PARTITION_CHUNK_SIZE = 0
 _MIN_AUTO_PARTITION_CHUNK_SIZE = 1_000
 _MAX_AUTO_PARTITION_CHUNK_SIZE = 5_000
 _AUTO_CHUNKS_PER_WORKER = 8
-_NETCDF_READ_LOCK = threading.RLock()
 _SIF_DEFAULT_UNIT = "mw/m^2/sr/nm"
 _SIF_VARIABLE_RE = re.compile(r"^SIF_(\d+)nm$", re.IGNORECASE)
 _OCO2_SIF_MEASUREMENT_RE = re.compile(r"^(?:(?:Daily_)?SIF_\d+nm)$", re.IGNORECASE)
@@ -1409,7 +1408,7 @@ def _load_sif_observation_slice(
 ) -> list[CarbonSatelliteObservation]:
     if start_index < 0 or stop_index < start_index:
         raise ValueError("invalid SIF observation slice range")
-    with _NETCDF_READ_LOCK:
+    with NETCDF_READ_LOCK:
         return _load_sif_observation_slice_locked(
             path,
             start_index,
@@ -2031,7 +2030,7 @@ def _load_sif_observations_from_file(
     max_observations: int | None = None,
     source_uri: str | None = None,
 ) -> list[CarbonSatelliteObservation]:
-    with _NETCDF_READ_LOCK:
+    with NETCDF_READ_LOCK:
         Dataset = _netcdf4_dataset_class()
         if Dataset is None:
             raise RuntimeError("Reading SIF NetCDF4 files requires Python netCDF4")
@@ -2084,7 +2083,7 @@ def _load_oco2_lite_with_netcdf4(
     if Dataset is None:
         return None
     source_ref = source_uri or str(path)
-    with _NETCDF_READ_LOCK:
+    with NETCDF_READ_LOCK:
         with Dataset(path, "r") as ds:
             count = _dataset_observation_count(ds)
             limit = count if max_observations is None else min(max_observations, count)
@@ -2109,7 +2108,7 @@ def _oco2_lite_observation_count(path: Path) -> int | None:
     Dataset = _netcdf4_dataset_class()
     if Dataset is None:
         return None
-    with _NETCDF_READ_LOCK:
+    with NETCDF_READ_LOCK:
         with Dataset(path, "r") as ds:
             if _is_tropomi_sif_dataset(ds):
                 return _tropomi_pixel_count(ds)
@@ -2125,7 +2124,7 @@ def _load_oco2_lite_observation_slice(
 ) -> list[CarbonSatelliteObservation]:
     if start_index < 0 or stop_index < start_index:
         raise ValueError("invalid OCO-2 observation slice range")
-    with _NETCDF_READ_LOCK:
+    with NETCDF_READ_LOCK:
         return _load_oco2_lite_observation_slice_locked(
             path,
             start_index,

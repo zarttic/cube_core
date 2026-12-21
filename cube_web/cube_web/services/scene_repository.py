@@ -2250,7 +2250,6 @@ class OpenGaussSceneRepository:
                     SELECT pr.partition_run_id
                     FROM partition_runs pr
                     WHERE {binding}
-                    FOR UPDATE
                     """,
                     lookup_params,
                 )
@@ -2259,6 +2258,48 @@ class OpenGaussSceneRepository:
                     connection.commit()
                     return
                 partition_run_id = str(row[0])
+                cursor.execute(
+                    "SELECT DISTINCT dataset_id FROM partition_run_scenes WHERE partition_run_id=%s",
+                    (partition_run_id,),
+                )
+                dataset_ids = {str(item[0]) for item in cursor.fetchall() if item and item[0]}
+                dataset_ids.update(
+                    str(item.get("dataset_id"))
+                    for item in outcomes.values()
+                    if item.get("dataset_id")
+                )
+                dataset_states: dict[str, dict[str, Any]] = {}
+                if dataset_ids:
+                    # Lock each managed dataset before the partition run and before
+                    # reading its current output/quality state.  Quality completion
+                    # updates the same partition_datasets row inside its transaction,
+                    # so serializing here lets either order project the exact same
+                    # output version without losing a terminal quality result.
+                    cursor.execute(
+                        """
+                        SELECT dataset_id, current_output_version, quality_status, current_quality_run_id
+                        FROM partition_datasets
+                        WHERE dataset_id = ANY(%s::text[])
+                        ORDER BY dataset_id
+                        FOR UPDATE
+                        """,
+                        (sorted(dataset_ids),),
+                    )
+                    for state in _all(cursor):
+                        dataset_states[str(state["dataset_id"])] = state
+                cursor.execute(
+                    f"""
+                    SELECT pr.partition_run_id
+                    FROM partition_runs pr
+                    WHERE {binding}
+                    FOR UPDATE
+                    """,
+                    lookup_params,
+                )
+                row = cursor.fetchone()
+                if row is None or str(row[0]) != partition_run_id:
+                    connection.commit()
+                    return None
                 cursor.execute(
                     """
                     SELECT 1 FROM partition_job_attempts attempt
@@ -2359,13 +2400,15 @@ class OpenGaussSceneRepository:
                                 ),
                             )
                         if str(outcome.get("status") or "") == "completed" and outcome.get("output_version"):
-                            cursor.execute(
-                                """
-                                UPDATE datasets SET current_output_version = %s, updated_at = now()
-                                WHERE dataset_id = %s
-                                """,
-                                (outcome["output_version"], dataset_id),
-                            )
+                            state = dataset_states.get(dataset_id)
+                            if state is None or state.get("current_output_version") == outcome["output_version"]:
+                                cursor.execute(
+                                    """
+                                    UPDATE datasets SET current_output_version = %s, updated_at = now()
+                                    WHERE dataset_id = %s
+                                    """,
+                                    (outcome["output_version"], dataset_id),
+                                )
                 else:
                     cursor.execute(
                         """
@@ -2388,10 +2431,53 @@ class OpenGaussSceneRepository:
                     UPDATE partition_data_unit_grid_status target
                     SET partition_status=source.status,
                         output_version=source.output_version,
-                        error_message=source.error_message,
+                        quality_status=CASE
+                            WHEN source.status='completed'
+                             AND source.output_version IS NOT NULL
+                             AND current_state.current_output_version=source.output_version
+                            THEN CASE
+                                WHEN current_state.current_quality_run_id IS NOT NULL
+                                 AND current_state.quality_status IN ('pass','warn','fail','error','cancelled')
+                                THEN current_state.quality_status
+                                ELSE 'pending'
+                            END
+                            WHEN source.status='completed'
+                             AND source.output_version IS NOT NULL
+                             AND target.output_version=source.output_version
+                             AND target.quality_status IN ('pass','warn','fail','error','cancelled')
+                            THEN target.quality_status
+                            ELSE 'pending'
+                        END,
+                        error_message=CASE
+                            WHEN source.status='completed'
+                             AND source.output_version IS NOT NULL
+                             AND current_state.current_output_version=source.output_version
+                             AND current_state.current_quality_run_id IS NOT NULL
+                             AND current_state.quality_status IN ('fail','error','cancelled')
+                            THEN 'quality validation failed'
+                            WHEN source.status='completed'
+                             AND source.output_version IS NOT NULL
+                             AND current_state.current_output_version=source.output_version
+                             AND current_state.current_quality_run_id IS NOT NULL
+                             AND current_state.quality_status IN ('pass','warn')
+                            THEN NULL
+                            WHEN source.status='completed'
+                             AND source.output_version IS NOT NULL
+                             AND target.output_version=source.output_version
+                             AND target.quality_status IN ('pass','warn')
+                            THEN NULL
+                            WHEN source.status='completed'
+                             AND source.output_version IS NOT NULL
+                             AND target.output_version=source.output_version
+                             AND target.quality_status IN ('fail','error','cancelled')
+                            THEN COALESCE(target.error_message, 'quality validation failed')
+                            ELSE source.error_message
+                        END,
                         attempt_no=source.attempt_count,
                         updated_at=now()
                     FROM partition_run_scenes source
+                    LEFT JOIN partition_datasets current_state
+                      ON current_state.dataset_id=source.dataset_id
                     WHERE target.partition_run_id=source.partition_run_id
                       AND target.scene_id=source.scene_id
                       AND target.grid_type=source.grid_config ->> 'grid_type'

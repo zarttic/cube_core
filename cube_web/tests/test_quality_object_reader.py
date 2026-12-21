@@ -14,6 +14,7 @@ from rasterio.transform import from_origin
 
 import cube_web.services.quality_object_reader as quality_object_reader_module
 from cube_split.jobs import ray_partition_core
+from cube_split.partition import carbon
 from cube_web.jobs.postprocess_source_identity import DirectSourceReader
 from cube_web.services.quality_object_reader import AssetInspection, QualityObjectReader
 
@@ -182,6 +183,172 @@ def test_hdf5_runtime_error_falls_back_to_gdal_subdatasets(tmp_path: Path, monke
     result = QualityObjectReader().inspect(str(source), "hdf5")
 
     assert result == AssetInspection()
+
+
+def test_reader_serializes_netcdf_container_reads_across_threads(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    source = tmp_path / "source.nc"
+    with Dataset(source, mode="w") as dataset:
+        dataset.createDimension("observation", 1)
+        dataset.createVariable("xco2", "f4", ("observation",))[:] = [411.0]
+
+    real_dataset = Dataset
+    state = {"active": 0, "max_active": 0}
+    guard = threading.Lock()
+
+    class CountingDataset:
+        def __init__(self, path, mode="r"):
+            with guard:
+                state["active"] += 1
+                state["max_active"] = max(state["max_active"], state["active"])
+            time.sleep(0.03)
+            self._dataset = real_dataset(path, mode)
+
+        def __enter__(self):
+            return self._dataset
+
+        def __exit__(self, *_args):
+            self._dataset.close()
+            with guard:
+                state["active"] -= 1
+            return False
+
+    monkeypatch.setattr("netCDF4.Dataset", CountingDataset)
+    reader = QualityObjectReader()
+
+    with ThreadPoolExecutor(max_workers=4) as pool:
+        results = list(pool.map(lambda _index: reader.inspect(str(source), "netcdf"), range(4)))
+
+    assert results == [AssetInspection()] * 4
+    assert state["max_active"] == 1
+
+
+def test_reader_serializes_hdf_fallback_with_netcdf_reads(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    netcdf_source = tmp_path / "source.nc"
+    with Dataset(netcdf_source, mode="w") as dataset:
+        dataset.createDimension("observation", 1)
+        dataset.createVariable("xco2", "f4", ("observation",))[:] = [411.0]
+    hdf_source = tmp_path / "generic.h5"
+    hdf_source.write_bytes(b"generic-hdf5-placeholder")
+
+    real_dataset = Dataset
+    state = {"active": 0, "max_active": 0}
+    guard = threading.Lock()
+
+    def enter_section() -> None:
+        with guard:
+            state["active"] += 1
+            state["max_active"] = max(state["max_active"], state["active"])
+
+    def leave_section() -> None:
+        with guard:
+            state["active"] -= 1
+
+    class CountingDataset:
+        def __init__(self, path, mode="r"):
+            if Path(path).suffix == ".h5":
+                raise RuntimeError("not a NetCDF-convention HDF5 file")
+            enter_section()
+            time.sleep(0.05)
+            self._dataset = real_dataset(path, mode)
+
+        def __enter__(self):
+            return self._dataset
+
+        def __exit__(self, *_args):
+            self._dataset.close()
+            leave_section()
+            return False
+
+    class GenericHdf:
+        count = 0
+        subdatasets = ("HDF5:generic.h5://dataset",)
+
+        def __enter__(self):
+            return self
+
+        def __exit__(self, *_args):
+            leave_section()
+            return None
+
+    def open_hdf(*_args, **_kwargs):
+        enter_section()
+        time.sleep(0.05)
+        return GenericHdf()
+
+    monkeypatch.setattr("netCDF4.Dataset", CountingDataset)
+    monkeypatch.setattr("cube_web.services.quality_object_reader.rasterio.open", open_hdf)
+    reader = QualityObjectReader()
+    barrier = threading.Barrier(2)
+
+    def inspect(path: Path, source_format: str) -> AssetInspection:
+        barrier.wait(timeout=5)
+        return reader.inspect(str(path), source_format)
+
+    with ThreadPoolExecutor(max_workers=2) as pool:
+        futures = [
+            pool.submit(inspect, netcdf_source, "netcdf"),
+            pool.submit(inspect, hdf_source, "hdf5"),
+        ]
+        results = [future.result(timeout=10) for future in futures]
+
+    assert results == [AssetInspection(), AssetInspection()]
+    assert state["max_active"] == 1
+
+
+def test_quality_reader_and_carbon_loader_share_netcdf_lock(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    source = tmp_path / "source.nc"
+    with Dataset(source, mode="w") as dataset:
+        dataset.createDimension("observation", 1)
+        dataset.createVariable("latitude", "f4", ("observation",))[:] = [40.0]
+
+    real_dataset = Dataset
+    state = {"active": 0, "max_active": 0}
+    guard = threading.Lock()
+
+    class CountingDataset:
+        def __init__(self, path, mode="r"):
+            with guard:
+                state["active"] += 1
+                state["max_active"] = max(state["max_active"], state["active"])
+            time.sleep(0.05)
+            self._dataset = real_dataset(path, mode)
+
+        def __enter__(self):
+            return self._dataset
+
+        def __exit__(self, *_args):
+            self._dataset.close()
+            with guard:
+                state["active"] -= 1
+            return False
+
+    monkeypatch.setattr("netCDF4.Dataset", CountingDataset)
+    reader = QualityObjectReader()
+    barrier = threading.Barrier(2)
+
+    def inspect_quality() -> AssetInspection:
+        barrier.wait(timeout=5)
+        return reader.inspect(str(source), "netcdf")
+
+    def count_carbon_observations() -> int | None:
+        barrier.wait(timeout=5)
+        return carbon._oco2_lite_observation_count(source)
+
+    with ThreadPoolExecutor(max_workers=2) as pool:
+        quality_future = pool.submit(inspect_quality)
+        carbon_future = pool.submit(count_carbon_observations)
+        quality_result = quality_future.result(timeout=10)
+        carbon_result = carbon_future.result(timeout=10)
+
+    assert quality_result == AssetInspection()
+    assert carbon_result == 1
+    assert state["max_active"] == 1
 
 
 def _write_multiband_raster(path: Path, bands: list[np.ndarray]) -> None:

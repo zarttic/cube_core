@@ -37,7 +37,6 @@ def capture(monkeypatch):
     values = {}
     monkeypatch.setattr(managed, "ensure_tables_postgres", lambda _conn: None)
     monkeypatch.setattr(managed, "ensure_product_tables_postgres", lambda _conn: None)
-    monkeypatch.setattr(managed, "ensure_carbon_tables_postgres", lambda _conn: None)
     monkeypatch.setattr(managed, "_ensure_entity_tables_postgres", lambda _conn: None)
     monkeypatch.setattr(managed, "upsert_raw_assets_postgres", lambda _conn, rows: values.setdefault("raw", rows))
     monkeypatch.setattr(managed, "upsert_cube_facts_postgres", lambda _conn, rows: values.setdefault("cube", rows))
@@ -192,6 +191,7 @@ def test_managed_entity_failure_rolls_back_all_target_rows(monkeypatch):
     snapshot = _snapshot("radar", "entity", geometry)
     monkeypatch.setattr(managed, "_load_snapshot", lambda *_args, **_kwargs: snapshot)
     monkeypatch.setattr(managed, "_verify_minio_objects", lambda _snapshot: None)
+    monkeypatch.setattr(managed, "_ensure_managed_schema", lambda _conn, _kind: None)
     monkeypatch.setattr(managed, "ensure_tables_postgres", lambda _conn: None)
     monkeypatch.setattr(managed, "upsert_raw_assets_postgres", lambda target, _rows: target.pending.append("raw"))
     monkeypatch.setattr(managed, "upsert_cube_facts_postgres", lambda target, _rows: target.pending.append("cube"))
@@ -357,7 +357,11 @@ def test_carbon_requires_and_writes_lossless_observation_attributes(capture):
         "quality_flag": "0", "center_lon": 116.1, "center_lat": 39.9, "footprint_geojson": {"type": "Point", "coordinates": [116.1, 39.9]},
         "source_index": 7, "metadata_json": {"orbit": "a"},
     }
-    result = managed._ingest_carbon(_Conn(), _snapshot("carbon", attributes=attrs), "output-v3", "job-c")
+    snapshot = _snapshot("carbon", attributes=attrs)
+    snapshot["indexes"][0]["time_bucket"] = "20260102-000000007"
+    result = managed._ingest_carbon(_Conn(), snapshot, "output-v3", "job-c")
+    assert capture["carbon"][0].time_bucket == "20260102"
+    assert capture["carbon"][0].source_index == 7
     assert result.row_counts["rs_carbon_observation_fact"] == 1
     assert capture["carbon"][0].observation_id == "obs-1"
     with pytest.raises(RuntimeError, match="lacks observation attributes"):
@@ -630,7 +634,7 @@ def test_prepared_raster_needs_domain_guard_and_commit_remains_local(monkeypatch
     snapshot = _entity_snapshot()
     monkeypatch.setattr(managed, "_load_snapshot", lambda *_a, **_kw: snapshot)
     monkeypatch.setattr(managed, "_verify_minio_objects", lambda _data: conn.events.append("objects"))
-    monkeypatch.setattr(managed, "ensure_tables_postgres", lambda _conn: conn.events.append("schema"))
+    monkeypatch.setattr(managed, "_ensure_managed_schema", lambda _conn, _kind: conn.events.append("schema"))
     monkeypatch.setattr(managed, "_upsert_job_status_postgres",
                         lambda _conn, _job, state, *_a, **_kw: conn.events.append(state))
     monkeypatch.setattr(managed, "upsert_raw_assets_postgres", lambda _conn, _rows: conn.events.append("raw"))

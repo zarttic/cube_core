@@ -92,8 +92,7 @@ def ingest_managed_output(
         "managed_output": True,
     }
 
-    # All ensure functions are additive and retain existing RS tables/data.
-    ensure_tables_postgres(conn)
+    _ensure_managed_schema(conn, data_type)
     try:
         if prepared is not None:
             assert verify_prepared_output is not None
@@ -138,7 +137,6 @@ def ingest_managed_output(
         # guard. A stale remote coordinator must not overwrite a newer job.
         if prepared is not None:
             raise
-        ensure_tables_postgres(conn)
         _upsert_job_status_postgres(
             conn,
             ingest_job_id,
@@ -150,6 +148,18 @@ def ingest_managed_output(
         )
         conn.commit()
         raise
+
+
+def _ensure_managed_schema(conn: Any, data_type: str) -> None:
+    # Concurrent CREATE IF NOT EXISTS can race in pg_type. This existing table
+    # provides a per-schema mutex compatible with normal reads and writes.
+    # Each initializer commits, so reacquire before creating the carbon tables.
+    lock = "LOCK TABLE partition_output_versions IN SHARE UPDATE EXCLUSIVE MODE"
+    conn.execute(lock)
+    ensure_tables_postgres(conn)
+    if data_type == "carbon":
+        conn.execute(lock)
+        ensure_carbon_tables_postgres(conn)
 
 
 def _load_snapshot(
@@ -399,20 +409,24 @@ def _ingest_carbon(conn: Any, snapshot: dict[str, Any], version: str, job_id: st
         product_type = normalize_carbon_product_type(
             str(attrs.get("product_type") or snapshot["dataset"].get("product_type") or "xco2")
         )
+        source_index = None if attrs.get("source_index") is None else int(attrs["source_index"])
+        # The index suffix distinguishes soundings in one cell. Facts use observation_id for that.
+        time_bucket = str(row["time_bucket"])
+        if source_index is not None:
+            time_bucket = time_bucket.removesuffix(f"-{source_index:09d}")
         fact = CarbonObservationFact(
             str(attrs["satellite"]), product_type,
-            str(attrs["observation_id"]), str(row["acquisition_time"]), str(row["time_bucket"]), str(row["grid_type"]),
+            str(attrs["observation_id"]), str(row["acquisition_time"]), time_bucket, str(row["grid_type"]),
             int(row["grid_level"]), str(row["space_code"]), str(row["st_code"]), float(attrs["xco2"]),
             None if attrs.get("quality_flag") is None else str(attrs["quality_flag"]), float(attrs["center_lon"]), float(attrs["center_lat"]),
             raw_footprint if isinstance(raw_footprint, str) and raw_footprint.strip() else json.dumps(raw_footprint, ensure_ascii=False),
             str(row["value_ref_uri"]),
-            None if attrs.get("source_index") is None else int(attrs["source_index"]),
+            source_index,
             raw_metadata if isinstance(raw_metadata, str) and raw_metadata.strip() else json.dumps(raw_metadata, ensure_ascii=False),
             version, job_id, band_code,
         )
         facts[(fact.satellite, fact.observation_id, fact.product_type, band_code or "")] = fact
     expanded_facts = expand_carbon_facts(list(facts.values()))
-    ensure_carbon_tables_postgres(conn)
     upsert_carbon_facts_postgres(conn, expanded_facts)
     return ManagedIngestResult(("rs_carbon_observation_fact",), {"rs_carbon_observation_fact": len(expanded_facts)})
 

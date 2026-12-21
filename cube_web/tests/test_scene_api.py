@@ -485,7 +485,8 @@ def test_carbon_footprint_preview_honors_sample_limit_and_reports_truncation(api
     observations = [_carbon_observation(index) for index in range(3)]
     load_limits: list[int | None] = []
 
-    def fake_load(_path, max_observations=None, product_type="xco2"):
+    def fake_load(_path, max_observations=None, product_type="xco2", *, source_uri):
+        assert source_uri == "s3://cube/source/load-001/scene-carbon.nc"
         load_limits.append(max_observations)
         return observations[:max_observations] if max_observations is not None else observations
 
@@ -530,15 +531,14 @@ def test_carbon_preview_default_sample_limit_is_bounded(api, monkeypatch, tmp_pa
     assert response.json()["truncated"] is True
 
 
-def test_carbon_preview_stops_reading_sources_after_sample_limit(api, monkeypatch, tmp_path) -> None:
-    client, repository, _ = api
-    for name in ("a.nc", "b.nc", "c.nc"):
+def _patch_carbon_multi_source_preview(
+    monkeypatch,
+    tmp_path,
+    repository,
+    observations: dict[str, list[CarbonSatelliteObservation]],
+) -> tuple[list[tuple[str, int | None]], list[str]]:
+    for name in observations:
         (tmp_path / name).write_bytes(b"fixture")
-    observations = {
-        "a.nc": [_carbon_observation(index) for index in range(2)],
-        "b.nc": [_carbon_observation(2)],
-        "c.nc": [_carbon_observation(3)],
-    }
     resolved: list[str] = []
     loaded: list[tuple[str, int | None]] = []
 
@@ -552,21 +552,176 @@ def test_carbon_preview_stops_reading_sources_after_sample_limit(api, monkeypatc
         return rows[:max_observations] if max_observations is not None else rows
 
     repository.list_carbon_preview_sources = lambda *_args, **_kwargs: [
-        {"load_batch_id": "load-001", "scene_id": "scene-carbon", "source_uri": f"s3://cube/source/{name}", "product_type": "tansat"}
-        for name in ("a.nc", "b.nc", "c.nc")
+        {
+            "load_batch_id": "load-001",
+            "scene_id": f"scene-{name.removesuffix('.nc')}",
+            "source_uri": f"s3://cube/source/{name}",
+            "product_type": "tansat",
+        }
+        for name in observations
     ]
     monkeypatch.setattr("cube_web.services.scene_service.resolve_asset_source_path", resolve)
     monkeypatch.setattr("cube_web.services.scene_service.load_observations_from_file", fake_load)
+    return loaded, resolved
+
+
+def test_carbon_preview_allocates_sample_budget_fairly_across_sources(api, monkeypatch, tmp_path) -> None:
+    client, repository, _ = api
+    observations = {
+        "a.nc": [_carbon_observation(index) for index in range(2)],
+        "b.nc": [_carbon_observation(2)],
+        "c.nc": [_carbon_observation(3)],
+    }
+    loaded, resolved = _patch_carbon_multi_source_preview(monkeypatch, tmp_path, repository, observations)
 
     response = client.post("/v1/partition/carbon/footprints", json={
-        "source_batch_ids": ["load-001"], "scene_ids": ["scene-carbon"], "limit": 2,
+        "source_batch_ids": ["load-001"],
+        "scene_ids": ["scene-a", "scene-b", "scene-c"],
+        "limit": 2,
     })
 
     assert response.status_code == 200
-    assert [item["observation_id"] for item in response.json()["items"]] == ["obs-0", "obs-1"]
+    assert [item["observation_id"] for item in response.json()["items"]] == ["obs-0", "obs-2"]
     assert response.json()["truncated"] is True
-    assert loaded == [("a.nc", 3), ("b.nc", 1)]
-    assert resolved == ["s3://cube/source/a.nc", "s3://cube/source/b.nc"]
+    # Every source is probed at (tentative share + 1); the exhausted source
+    # never lets an earlier source consume the whole budget.
+    assert loaded == [("a.nc", 2), ("b.nc", 2), ("c.nc", 1)]
+    assert resolved == ["s3://cube/source/a.nc", "s3://cube/source/b.nc", "s3://cube/source/c.nc"]
+
+
+def test_carbon_preview_splits_budget_evenly_when_all_sources_have_data(api, monkeypatch, tmp_path) -> None:
+    client, repository, _ = api
+    observations = {
+        name: [_carbon_observation(offset + index) for index in range(10)]
+        for name, offset in (("a.nc", 0), ("b.nc", 10), ("c.nc", 20))
+    }
+    loaded, _ = _patch_carbon_multi_source_preview(monkeypatch, tmp_path, repository, observations)
+
+    response = client.post("/v1/partition/carbon/footprints", json={
+        "source_batch_ids": ["load-001"],
+        "scene_ids": ["scene-a", "scene-b", "scene-c"],
+        "limit": 12,
+    })
+
+    assert response.status_code == 200
+    body = response.json()
+    assert [item["scene_id"] for item in body["items"]] == (
+        ["scene-a"] * 4 + ["scene-b"] * 4 + ["scene-c"] * 4
+    )
+    assert [item["observation_id"] for item in body["items"]] == (
+        [f"obs-{index}" for index in range(4)]
+        + [f"obs-{index}" for index in range(10, 14)]
+        + [f"obs-{index}" for index in range(20, 24)]
+    )
+    assert body["truncated"] is True
+    assert loaded == [("a.nc", 5), ("b.nc", 5), ("c.nc", 5)]
+
+
+def test_carbon_preview_redistributes_unused_budget_to_remaining_sources(api, monkeypatch, tmp_path) -> None:
+    client, repository, _ = api
+    observations = {
+        "a.nc": [_carbon_observation(index) for index in range(3)],
+        "b.nc": [],
+        "c.nc": [_carbon_observation(10 + index) for index in range(20)],
+    }
+    loaded, _ = _patch_carbon_multi_source_preview(monkeypatch, tmp_path, repository, observations)
+
+    response = client.post("/v1/partition/carbon/footprints", json={
+        "source_batch_ids": ["load-001"],
+        "scene_ids": ["scene-a", "scene-b", "scene-c"],
+        "limit": 12,
+    })
+
+    assert response.status_code == 200
+    body = response.json()
+    assert [item["scene_id"] for item in body["items"]] == ["scene-a"] * 3 + ["scene-c"] * 9
+    assert [item["observation_id"] for item in body["items"]] == (
+        ["obs-0", "obs-1", "obs-2"] + [f"obs-{index}" for index in range(10, 19)]
+    )
+    assert body["truncated"] is True
+    # a.nc is exhausted at 3 and b.nc is empty, so c.nc is re-read only up to
+    # its enlarged share + 1 (9 + 1); no source is read beyond budget + 1.
+    assert loaded == [("a.nc", 5), ("b.nc", 5), ("c.nc", 5), ("c.nc", 10)]
+
+
+def test_carbon_preview_all_sources_short_fills_everything_without_truncation(api, monkeypatch, tmp_path) -> None:
+    client, repository, _ = api
+    observations = {
+        "a.nc": [_carbon_observation(index) for index in range(1)],
+        "b.nc": [_carbon_observation(10 + index) for index in range(2)],
+        "c.nc": [_carbon_observation(20 + index) for index in range(3)],
+    }
+    loaded, _ = _patch_carbon_multi_source_preview(monkeypatch, tmp_path, repository, observations)
+
+    response = client.post("/v1/partition/carbon/footprints", json={
+        "source_batch_ids": ["load-001"],
+        "scene_ids": ["scene-a", "scene-b", "scene-c"],
+        "limit": 12,
+    })
+
+    assert response.status_code == 200
+    body = response.json()
+    assert [item["scene_id"] for item in body["items"]] == ["scene-a"] + ["scene-b"] * 2 + ["scene-c"] * 3
+    assert body["truncated"] is False
+    assert loaded == [("a.nc", 5), ("b.nc", 5), ("c.nc", 5)]
+
+
+def test_carbon_preview_zero_share_sources_are_probed_for_truncation(api, monkeypatch, tmp_path) -> None:
+    client, repository, _ = api
+    observations = {
+        "a.nc": [_carbon_observation(index) for index in range(10)],
+        "b.nc": [_carbon_observation(10 + index) for index in range(10)],
+        "c.nc": [_carbon_observation(20 + index) for index in range(10)],
+    }
+    loaded, _ = _patch_carbon_multi_source_preview(monkeypatch, tmp_path, repository, observations)
+
+    response = client.post("/v1/partition/carbon/footprints", json={
+        "source_batch_ids": ["load-001"],
+        "scene_ids": ["scene-a", "scene-b", "scene-c"],
+        "limit": 2,
+    })
+
+    assert response.status_code == 200
+    body = response.json()
+    assert [item["scene_id"] for item in body["items"]] == ["scene-a", "scene-b"]
+    assert body["truncated"] is True
+    assert loaded == [("a.nc", 2), ("b.nc", 2), ("c.nc", 1)]
+
+
+def test_carbon_preview_redistributes_budget_past_unavailable_source(api, monkeypatch, tmp_path) -> None:
+    client, repository, _ = api
+    observations = {
+        "a.nc": [_carbon_observation(index) for index in range(10)],
+        "b.nc": [_carbon_observation(10 + index) for index in range(20)],
+        "c.nc": [_carbon_observation(30 + index) for index in range(20)],
+    }
+    loaded, _ = _patch_carbon_multi_source_preview(monkeypatch, tmp_path, repository, observations)
+
+    missing_name = "a.nc"
+
+    def resolve(source_uri, *_args, **_kwargs):
+        if source_uri.endswith(f"/{missing_name}"):
+            raise FileNotFoundError("source object is missing")
+        return str(tmp_path / source_uri.rsplit("/", 1)[-1])
+
+    monkeypatch.setattr("cube_web.services.scene_service.resolve_asset_source_path", resolve)
+
+    response = client.post("/v1/partition/carbon/footprints", json={
+        "source_batch_ids": ["load-001"],
+        "scene_ids": ["scene-a", "scene-b", "scene-c"],
+        "limit": 8,
+    })
+
+    assert response.status_code == 200
+    body = response.json()
+    assert [item["scene_id"] for item in body["items"]] == ["scene-b"] * 4 + ["scene-c"] * 4
+    assert body["truncated"] is True
+    assert body["unavailable_sources"] == [{
+        "scene_id": "scene-a",
+        "source_batch_id": "load-001",
+        "reason": "source_not_found",
+    }]
+    assert loaded == [("b.nc", 4), ("c.nc", 3), ("b.nc", 5), ("c.nc", 5)]
 
 
 def test_carbon_grid_preview_cell_limit_is_exact_and_not_silent(api, monkeypatch, tmp_path) -> None:
@@ -2232,6 +2387,7 @@ def test_partition_projection_advances_dataset_current_output() -> None:
 
     class Cursor:
         rowcount = 1
+        description = ()
 
         def __enter__(self):
             return self
@@ -2244,6 +2400,9 @@ def test_partition_projection_advances_dataset_current_output() -> None:
 
         def fetchone(self):
             return ("partition-run-001",)
+
+        def fetchall(self):
+            return []
 
     class Connection:
         def __enter__(self):
@@ -2283,6 +2442,7 @@ def test_partition_projection_skips_duplicate_terminal_callback() -> None:
 
     class Cursor:
         rowcount = 0
+        description = ()
 
         def __enter__(self):
             return self
@@ -2295,6 +2455,9 @@ def test_partition_projection_skips_duplicate_terminal_callback() -> None:
 
         def fetchone(self):
             return ("partition-run-001",)
+
+        def fetchall(self):
+            return []
 
     class Connection:
         def __enter__(self):
@@ -2394,6 +2557,7 @@ def test_partition_projection_does_not_regress_terminal_run() -> None:
 
     class Cursor:
         rowcount = 1
+        description = ()
 
         def __enter__(self):
             return self
@@ -2408,6 +2572,9 @@ def test_partition_projection_does_not_regress_terminal_run() -> None:
 
         def fetchone(self):
             return ("partition-run-001",)
+
+        def fetchall(self):
+            return []
 
     class Connection:
         def __enter__(self):
