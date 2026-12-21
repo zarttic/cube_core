@@ -252,9 +252,12 @@ class InMemoryPartitionJobStore(PartitionJobStore):
         batch["ingest_status"] = ingest_status
         batch["ingest_job_id"] = job_id
         batch["ingest_error"] = error
-        if ingested:
-            batch["ingested_at"] = now
-        elif ingest_status != "ingested":
+        if ingest_status == "ingested":
+            # Manual ingest completion is reported repeatedly by retries and
+            # status reconciliation; keep the original completion timestamp.
+            if ingested or not batch.get("ingested_at"):
+                batch["ingested_at"] = batch.get("ingested_at") or now
+        else:
             batch["ingested_at"] = None
         batch["updated_at"] = now
         return copy.deepcopy(batch)
@@ -953,6 +956,12 @@ class PostgresPartitionJobStore(PartitionJobStore):
                         SET ingest_status = CASE
                           WHEN data_type = ANY(%s::text[]) AND status = 'succeeded' THEN
                             CASE
+                              -- Carbon ingestion is a separate manual job. A
+                              -- succeeded partition batch is only ready for it;
+                              -- ingest_enabled describes the partition job's own
+                              -- capability and must not claim completed ingest.
+                              WHEN data_type = 'carbon' THEN
+                                CASE WHEN ingested_at IS NOT NULL THEN 'ingested' ELSE 'ready' END
                               WHEN COALESCE(LOWER(normalized_payload->>'ingest_enabled'), '') IN ('false', '0', 'no') THEN 'ready'
                               WHEN data_type = 'radar'
                                AND COALESCE(NULLIF(LOWER(normalized_payload->>'metadata_backend'), ''), 'none') IN ('none', 'local')
@@ -1144,21 +1153,23 @@ class PostgresPartitionJobStore(PartitionJobStore):
         ingested: bool = False,
     ) -> dict[str, Any] | None:
         self.ensure_schema()
-        ingested_at_sql = "now()" if ingested else "NULL"
         with self._connect() as conn:
             with conn.cursor() as cur:
                 cur.execute(
-                    f"""
+                    """
                     UPDATE partition_batches
                     SET ingest_status = %s,
                         ingest_job_id = %s,
                         ingest_error = %s,
-                        ingested_at = {ingested_at_sql},
+                        ingested_at = CASE
+                          WHEN %s = 'ingested' THEN COALESCE(ingested_at, now())
+                          ELSE NULL
+                        END,
                         updated_at = now()
                     WHERE batch_id = %s
                     RETURNING *
                     """,
-                    (ingest_status, job_id, error, batch_id),
+                    (ingest_status, job_id, error, ingest_status, batch_id),
                 )
                 row = cur.fetchone()
                 batch = None if row is None else _row_to_dict(cur, row)
@@ -2325,6 +2336,11 @@ def _ingest_status_for_batch(*, data_type: Any, batch_status: Any, result: dict[
     explicit_status = _explicit_ingest_status(result)
     if explicit_status:
         return explicit_status
+    if str(data_type or "").strip().lower() == "carbon":
+        # Carbon outputs are ingested by a separate manual job.  The partition
+        # result can only make them ready; "ingested" must come from the
+        # completed manual job (an explicit status or update_ingest_status).
+        return "ready"
     return "ingested" if _result_implies_ingested(result) else "ready"
 
 

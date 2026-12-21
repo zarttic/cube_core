@@ -8,6 +8,7 @@ from typing import Any
 import pytest
 from cube_split.partition.carbon import CarbonSatelliteObservation
 from fastapi import FastAPI, Request
+from grid_core.sdk import CubeEncoderSDK
 from fastapi.testclient import TestClient
 from pydantic import ValidationError
 
@@ -466,6 +467,336 @@ def test_carbon_grid_preview_covers_observation_footprints(api, monkeypatch, tmp
     assert body["cells"]
     assert body["cells"][0]["grid_type"] == "isea4h"
     assert body["cell_limit_reached"] is False
+
+
+def _carbon_observation(index: int, *, footprint: list[list[float]] | None = None) -> CarbonSatelliteObservation:
+    return CarbonSatelliteObservation(
+        satellite="TanSat", observation_id=f"obs-{index}", acq_time="2026-07-01T00:00:00Z",
+        lon=100.5 + index, lat=20.5, xco2=420.0 + index,
+        footprint=footprint or [[100.0 + index, 20.0], [100.5 + index, 20.0], [100.25 + index, 20.5]],
+        source_index=index,
+    )
+
+
+def test_carbon_footprint_preview_honors_sample_limit_and_reports_truncation(api, monkeypatch, tmp_path) -> None:
+    client, _, _ = api
+    source_path = tmp_path / "tansat.nc"
+    source_path.write_bytes(b"fixture")
+    observations = [_carbon_observation(index) for index in range(3)]
+    load_limits: list[int | None] = []
+
+    def fake_load(_path, max_observations=None, product_type="xco2"):
+        load_limits.append(max_observations)
+        return observations[:max_observations] if max_observations is not None else observations
+
+    monkeypatch.setattr("cube_web.services.scene_service.resolve_asset_source_path", lambda *_args, **_kwargs: str(source_path))
+    monkeypatch.setattr("cube_web.services.scene_service.load_observations_from_file", fake_load)
+
+    truncated = client.post("/v1/partition/carbon/footprints", json={
+        "source_batch_ids": ["load-001"], "scene_ids": ["scene-carbon"], "limit": 2,
+    })
+    exact = client.post("/v1/partition/carbon/footprints", json={
+        "source_batch_ids": ["load-001"], "scene_ids": ["scene-carbon"], "limit": 3,
+    })
+
+    assert truncated.status_code == 200
+    assert [item["observation_id"] for item in truncated.json()["items"]] == ["obs-0", "obs-1"]
+    assert truncated.json()["truncated"] is True
+    assert exact.status_code == 200
+    assert [item["observation_id"] for item in exact.json()["items"]] == ["obs-0", "obs-1", "obs-2"]
+    assert exact.json()["truncated"] is False
+    # One extra sample is requested only to distinguish an exact boundary.
+    assert load_limits == [3, 4]
+
+
+def test_carbon_preview_default_sample_limit_is_bounded(api, monkeypatch, tmp_path) -> None:
+    client, _, _ = api
+    source_path = tmp_path / "tansat.nc"
+    source_path.write_bytes(b"fixture")
+    observations = [_carbon_observation(index) for index in range(3)]
+    monkeypatch.setenv("CUBE_WEB_PREVIEW_MAX_SAMPLES", "2")
+    monkeypatch.setattr("cube_web.services.scene_service.resolve_asset_source_path", lambda *_args, **_kwargs: str(source_path))
+    monkeypatch.setattr(
+        "cube_web.services.scene_service.load_observations_from_file",
+        lambda _path, max_observations=None, **_kwargs: observations[:max_observations],
+    )
+
+    response = client.post("/v1/partition/carbon/footprints", json={
+        "source_batch_ids": ["load-001"], "scene_ids": ["scene-carbon"],
+    })
+
+    assert response.status_code == 200
+    assert [item["observation_id"] for item in response.json()["items"]] == ["obs-0", "obs-1"]
+    assert response.json()["truncated"] is True
+
+
+def test_carbon_preview_stops_reading_sources_after_sample_limit(api, monkeypatch, tmp_path) -> None:
+    client, repository, _ = api
+    for name in ("a.nc", "b.nc", "c.nc"):
+        (tmp_path / name).write_bytes(b"fixture")
+    observations = {
+        "a.nc": [_carbon_observation(index) for index in range(2)],
+        "b.nc": [_carbon_observation(2)],
+        "c.nc": [_carbon_observation(3)],
+    }
+    resolved: list[str] = []
+    loaded: list[tuple[str, int | None]] = []
+
+    def resolve(source_uri, *_args, **_kwargs):
+        resolved.append(source_uri)
+        return str(tmp_path / source_uri.rsplit("/", 1)[-1])
+
+    def fake_load(path, max_observations=None, **_kwargs):
+        loaded.append((path.name, max_observations))
+        rows = observations[path.name]
+        return rows[:max_observations] if max_observations is not None else rows
+
+    repository.list_carbon_preview_sources = lambda *_args, **_kwargs: [
+        {"load_batch_id": "load-001", "scene_id": "scene-carbon", "source_uri": f"s3://cube/source/{name}", "product_type": "tansat"}
+        for name in ("a.nc", "b.nc", "c.nc")
+    ]
+    monkeypatch.setattr("cube_web.services.scene_service.resolve_asset_source_path", resolve)
+    monkeypatch.setattr("cube_web.services.scene_service.load_observations_from_file", fake_load)
+
+    response = client.post("/v1/partition/carbon/footprints", json={
+        "source_batch_ids": ["load-001"], "scene_ids": ["scene-carbon"], "limit": 2,
+    })
+
+    assert response.status_code == 200
+    assert [item["observation_id"] for item in response.json()["items"]] == ["obs-0", "obs-1"]
+    assert response.json()["truncated"] is True
+    assert loaded == [("a.nc", 3), ("b.nc", 1)]
+    assert resolved == ["s3://cube/source/a.nc", "s3://cube/source/b.nc"]
+
+
+def test_carbon_grid_preview_cell_limit_is_exact_and_not_silent(api, monkeypatch, tmp_path) -> None:
+    client, _, _ = api
+    source_path = tmp_path / "tansat.nc"
+    source_path.write_bytes(b"fixture")
+    footprint = [[100.0, 20.0], [101.0, 20.0], [101.0, 21.0], [100.0, 21.0]]
+    geometry = {"type": "Polygon", "coordinates": [footprint + [footprint[0]]]}
+    direct_cells = CubeEncoderSDK().cover(
+        grid_type="isea4h", requested_grid_level=6, cover_mode="intersect",
+        boundary_type="polygon", geometry=geometry, bbox=None, crs="EPSG:4326",
+    )
+    monkeypatch.setattr("cube_web.services.scene_service.resolve_asset_source_path", lambda *_args, **_kwargs: str(source_path))
+    monkeypatch.setattr(
+        "cube_web.services.scene_service.load_observations_from_file",
+        lambda *_args, **_kwargs: [_carbon_observation(0, footprint=footprint)],
+    )
+
+    capped = client.post("/v1/partition/carbon/grid-preview", json={
+        "source_batch_ids": ["load-001"], "scene_ids": ["scene-carbon"],
+        "grid_type": "isea4h", "requested_grid_level": 6, "max_cells": 2,
+    })
+    exact = client.post("/v1/partition/carbon/grid-preview", json={
+        "source_batch_ids": ["load-001"], "scene_ids": ["scene-carbon"],
+        "grid_type": "isea4h", "requested_grid_level": 6, "max_cells": len(direct_cells),
+    })
+
+    assert len(direct_cells) == 4
+    assert len(capped.json()["cells"]) == 2
+    assert capped.json()["cell_limit_reached"] is True
+    assert len(exact.json()["cells"]) == len(direct_cells)
+    assert exact.json()["cell_limit_reached"] is False
+    assert {cell["space_code"] for cell in exact.json()["cells"]} == {cell.space_code for cell in direct_cells}
+
+
+def test_carbon_grid_preview_exact_boundary_does_not_flag_untruncated_duplicates(api, monkeypatch, tmp_path) -> None:
+    client, _, _ = api
+    source_path = tmp_path / "tansat.nc"
+    source_path.write_bytes(b"fixture")
+    observations = [
+        CarbonSatelliteObservation(
+            satellite="TanSat", observation_id=f"point-{index}", acq_time="2026-07-01T00:00:00Z",
+            lon=100.5 + 0.05 * index, lat=20.5, xco2=420.0, source_index=index,
+        )
+        for index in range(2)
+    ]
+    monkeypatch.setattr("cube_web.services.scene_service.resolve_asset_source_path", lambda *_args, **_kwargs: str(source_path))
+    monkeypatch.setattr("cube_web.services.scene_service.load_observations_from_file", lambda *_args, **_kwargs: observations)
+
+    response = client.post("/v1/partition/carbon/grid-preview", json={
+        "source_batch_ids": ["load-001"], "scene_ids": ["scene-carbon"],
+        "grid_type": "isea4h", "requested_grid_level": 6, "max_cells": 1,
+    })
+
+    assert response.status_code == 200
+    assert len(response.json()["cells"]) == 1
+    assert response.json()["cell_limit_reached"] is False
+
+
+def test_carbon_grid_preview_caches_repeated_shapes(api, monkeypatch, tmp_path) -> None:
+    client, _, _ = api
+    source_path = tmp_path / "tansat.nc"
+    source_path.write_bytes(b"fixture")
+    footprint = [[99.0, 19.0], [102.0, 19.0], [102.0, 22.0], [99.0, 22.0]]
+    observations = [_carbon_observation(0, footprint=footprint), _carbon_observation(1, footprint=footprint)]
+    cover_calls: list[dict] = []
+    original_cover = CubeEncoderSDK.cover
+
+    def counting_cover(self, **kwargs):
+        cover_calls.append(kwargs)
+        return original_cover(self, **kwargs)
+
+    monkeypatch.setattr("cube_web.services.scene_service.resolve_asset_source_path", lambda *_args, **_kwargs: str(source_path))
+    monkeypatch.setattr("cube_web.services.scene_service.load_observations_from_file", lambda *_args, **_kwargs: observations)
+    monkeypatch.setattr(CubeEncoderSDK, "cover", counting_cover)
+
+    response = client.post("/v1/partition/carbon/grid-preview", json={
+        "source_batch_ids": ["load-001"], "scene_ids": ["scene-carbon"],
+        "grid_type": "isea4h", "requested_grid_level": 6,
+    })
+
+    assert response.status_code == 200
+    assert len(response.json()["items"]) == 2
+    assert len(response.json()["cells"]) == 16
+    assert len(cover_calls) == 1
+
+
+@pytest.mark.parametrize(
+    ("grid_type", "grid_level", "footprint"),
+    [
+        ("geohash", 5, [[100.4, 20.4], [100.41, 20.4], [100.41, 20.41], [100.4, 20.41]]),
+        ("isea4h", 6, [[100.4, 20.4], [100.6, 20.4], [100.6, 20.6], [100.4, 20.6]]),
+        ("mgrs", 3, [[100.4, 20.4], [100.401, 20.4], [100.401, 20.401], [100.4, 20.401]]),
+    ],
+)
+def test_carbon_grid_preview_matches_direct_cover_for_all_grid_types(
+    api, monkeypatch, tmp_path, grid_type, grid_level, footprint,
+) -> None:
+    client, _, _ = api
+    source_path = tmp_path / "tansat.nc"
+    source_path.write_bytes(b"fixture")
+    geometry = {"type": "Polygon", "coordinates": [footprint + [footprint[0]]]}
+    expected = CubeEncoderSDK().cover(
+        grid_type=grid_type, requested_grid_level=grid_level, cover_mode="intersect",
+        boundary_type="polygon", geometry=geometry, bbox=None, crs="EPSG:4326",
+    )
+    monkeypatch.setattr("cube_web.services.scene_service.resolve_asset_source_path", lambda *_args, **_kwargs: str(source_path))
+    monkeypatch.setattr(
+        "cube_web.services.scene_service.load_observations_from_file",
+        lambda *_args, **_kwargs: [_carbon_observation(0, footprint=footprint)],
+    )
+
+    response = client.post("/v1/partition/carbon/grid-preview", json={
+        "source_batch_ids": ["load-001"], "scene_ids": ["scene-carbon"],
+        "grid_type": grid_type, "requested_grid_level": grid_level,
+    })
+
+    assert response.status_code == 200
+    assert {cell["space_code"] for cell in response.json()["cells"]} == {cell.space_code for cell in expected}
+    assert response.json()["cell_limit_reached"] is False
+
+
+def test_carbon_grid_preview_tiled_large_footprint_stays_exact(api, monkeypatch, tmp_path) -> None:
+    client, _, _ = api
+    source_path = tmp_path / "tansat.nc"
+    source_path.write_bytes(b"fixture")
+    footprint = [[100.0, 20.0], [101.0, 20.0], [101.0, 21.0], [100.0, 21.0]]
+    geometry = {"type": "Polygon", "coordinates": [footprint + [footprint[0]]]}
+    expected = CubeEncoderSDK().cover(
+        grid_type="geohash", requested_grid_level=5, cover_mode="intersect",
+        boundary_type="polygon", geometry=geometry, bbox=None, crs="EPSG:4326",
+    )
+    assert len(expected) > 512
+    monkeypatch.setattr("cube_web.services.scene_service.resolve_asset_source_path", lambda *_args, **_kwargs: str(source_path))
+    monkeypatch.setattr(
+        "cube_web.services.scene_service.load_observations_from_file",
+        lambda *_args, **_kwargs: [_carbon_observation(0, footprint=footprint)],
+    )
+
+    response = client.post("/v1/partition/carbon/grid-preview", json={
+        "source_batch_ids": ["load-001"], "scene_ids": ["scene-carbon"],
+        "grid_type": "geohash", "requested_grid_level": 5,
+    })
+
+    assert response.status_code == 200
+    assert len(response.json()["cells"]) == len(expected)
+    assert {cell["space_code"] for cell in response.json()["cells"]} == {cell.space_code for cell in expected}
+    assert response.json()["cell_limit_reached"] is False
+
+
+def test_carbon_grid_preview_near_peak_limit_is_bounded_and_explicit_across_requests(
+    api, monkeypatch, tmp_path,
+) -> None:
+    client, _, _ = api
+    source_path = tmp_path / "tansat.nc"
+    source_path.write_bytes(b"fixture")
+    monkeypatch.delenv("CUBE_WEB_PREVIEW_MAX_CELLS", raising=False)
+    footprint = [[0.0, 0.0], [40.0, 0.0], [40.0, 40.0], [0.0, 40.0]]
+    observations = [_carbon_observation(index, footprint=footprint) for index in range(2)]
+    monkeypatch.setattr("cube_web.services.scene_service.resolve_asset_source_path", lambda *_args, **_kwargs: str(source_path))
+    monkeypatch.setattr(
+        "cube_web.services.scene_service.load_observations_from_file",
+        lambda _path, max_observations=None, **_kwargs: (
+            observations[:max_observations] if max_observations is not None else observations
+        ),
+    )
+
+    import time
+    import tracemalloc
+
+    peaks: list[int] = []
+    bodies: list[dict] = []
+    for _ in range(2):
+        tracemalloc.start()
+        started = time.perf_counter()
+        response = client.post("/v1/partition/carbon/grid-preview", json={
+            "source_batch_ids": ["load-001"], "scene_ids": ["scene-carbon"],
+            "grid_type": "geohash", "requested_grid_level": 4, "limit": 1,
+        })
+        elapsed = time.perf_counter() - started
+        _, peak = tracemalloc.get_traced_memory()
+        tracemalloc.stop()
+        assert response.status_code == 200
+        assert elapsed < 30.0
+        body = response.json()
+        peaks.append(peak)
+        bodies.append(body)
+        assert len(body["items"]) == 1
+        assert body["truncated"] is True  # sample limit is explicit
+        assert len(body["cells"]) == 10_000
+        assert body["cell_limit_reached"] is True  # cell limit is explicit
+
+    assert {cell["space_code"] for cell in bodies[0]["cells"]} == {
+        cell["space_code"] for cell in bodies[1]["cells"]
+    }
+    assert peaks[1] <= peaks[0] * 1.5 + 8 * 1024 * 1024
+    assert max(peaks) < 128 * 1024 * 1024
+
+
+def test_carbon_grid_preview_interior_fast_path_matches_cover(api, monkeypatch, tmp_path) -> None:
+    client, _, _ = api
+    source_path = tmp_path / "tansat.nc"
+    source_path.write_bytes(b"fixture")
+    footprint = [[100.4, 20.4], [100.6, 20.4], [100.6, 20.6], [100.4, 20.6]]
+    geometry = {"type": "Polygon", "coordinates": [footprint + [footprint[0]]]}
+    expected_cells = CubeEncoderSDK().cover(
+        grid_type="isea4h", requested_grid_level=6, cover_mode="intersect",
+        boundary_type="polygon", geometry=geometry, bbox=None, crs="EPSG:4326",
+    )
+    assert len(expected_cells) == 1
+    expected = expected_cells[0].model_dump(mode="json")
+    monkeypatch.setattr("cube_web.services.scene_service.resolve_asset_source_path", lambda *_args, **_kwargs: str(source_path))
+    monkeypatch.setattr(
+        "cube_web.services.scene_service.load_observations_from_file",
+        lambda *_args, **_kwargs: [_carbon_observation(0, footprint=footprint)],
+    )
+
+    def fail_cover(*_args, **_kwargs):
+        raise AssertionError("interior footprint should not call cover")
+
+    monkeypatch.setattr(CubeEncoderSDK, "cover", fail_cover)
+
+    response = client.post("/v1/partition/carbon/grid-preview", json={
+        "source_batch_ids": ["load-001"], "scene_ids": ["scene-carbon"],
+        "grid_type": "isea4h", "requested_grid_level": 6,
+    })
+
+    assert response.status_code == 200
+    assert response.json()["cells"] == [expected]
+    assert response.json()["cell_limit_reached"] is False
 
 
 def test_scene_partition_run_uses_distinct_run_and_source_batch_ids(api) -> None:

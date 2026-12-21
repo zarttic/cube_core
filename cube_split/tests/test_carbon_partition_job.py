@@ -209,5 +209,12 @@ def test_run_carbon_partition_writes_both_tansat_sif_measurements(tmp_path: Path
 
     rows = [json.loads(line) for line in (Path(summary["run_dir"]) / "carbon_observation_rows.jsonl").read_text(encoding="utf-8").splitlines()]
     assert summary["rows"] == 2
-    assert {item["observation_id"] for item in rows} == {"20170209-00000000:SIF_758nm", "20170209-00000000:SIF_771nm"}
+    observation_ids = {item["observation_id"] for item in rows}
+    assert len(observation_ids) == 2
+    assert {identifier.rsplit(":", 1)[-1] for identifier in observation_ids} == {"SIF_758nm", "SIF_771nm"}
+    assert all(identifier.startswith("20170209-") for identifier in observation_ids)
     assert {json.loads(item["metadata_json"])["measurement_name"] for item in rows} == {"SIF_758nm", "SIF_771nm"}
+    assert all(
+        json.loads(item["metadata_json"])["measurement_values"] == {"SIF_758nm": 1.25, "SIF_771nm": 0.25}
+        for item in rows
+    )

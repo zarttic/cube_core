@@ -111,6 +111,67 @@ def test_succeed_attempt_from_running_still_refreshes_downstream() -> None:
     assert ingest_calls == ["batch-01"]
 
 
+def _seed_carbon_attempt(store: InMemoryPartitionJobStore, task_id: str = "task-carbon") -> None:
+    payload = {"selected_observations": [{"source_uri": "s3://cube/carbon/source.nc4", "observation_id": "obs-1"}]}
+    store.ensure_runtime_batch(
+        batch_id="batch-carbon",
+        batch_name="batch-carbon",
+        data_type="carbon",
+        payload=payload,
+    )
+    store.create_attempt(
+        task_id=task_id,
+        batch_id="batch-carbon",
+        operation="carbon_run",
+        payload=payload,
+    )
+    assert store.start_attempt(task_id)
+
+
+def test_carbon_partition_success_is_ready_until_manual_ingest_completes() -> None:
+    store = InMemoryPartitionJobStore()
+    _seed_carbon_attempt(store)
+
+    store.succeed_attempt("task-carbon", {"status": "completed", "ingest_enabled": True})
+
+    batch = store.get_batch("batch-carbon")
+    assert batch is not None
+    assert batch["status"] == "succeeded"
+    assert batch["ingest_status"] == "ready"
+    assert batch["ingested_at"] is None
+
+    completed = store.update_ingest_status("batch-carbon", "ingested", job_id="job-1", ingested=True)
+    assert completed is not None
+    assert completed["ingest_status"] == "ingested"
+    assert completed["ingested_at"] is not None
+    ingested_at = completed["ingested_at"]
+
+    repeated = store.update_ingest_status("batch-carbon", "ingested", job_id="job-1", ingested=True)
+    assert repeated is not None
+    assert repeated["ingest_status"] == "ingested"
+    assert repeated["ingested_at"] == ingested_at
+
+    failed = store.update_ingest_status("batch-carbon", "failed", job_id="job-2", error="manual job failed")
+    assert failed is not None
+    assert failed["ingest_status"] == "failed"
+    assert failed["ingested_at"] is None
+
+
+def test_carbon_explicit_completed_manual_status_is_preserved() -> None:
+    store = InMemoryPartitionJobStore()
+    _seed_carbon_attempt(store)
+
+    store.succeed_attempt(
+        "task-carbon",
+        {"status": "completed", "ingest_enabled": True, "ingest_status": "ingested"},
+    )
+
+    batch = store.get_batch("batch-carbon")
+    assert batch is not None
+    assert batch["ingest_status"] == "ingested"
+    assert batch["ingested_at"] is not None
+
+
 def test_mark_result_manual_required_demotes_succeeded_attempt() -> None:
     store = InMemoryPartitionJobStore()
     _seed_running_attempt(store)
@@ -237,6 +298,21 @@ def test_opengauss_mark_result_manual_required_sql_guards_terminal_states() -> N
     update_sql = next(sql for sql, _params in connection.statements if "partition_job_attempts" in sql)
     assert _MANUAL_REQUIRED_GUARD in update_sql
     assert not any("partition_batches" in sql for sql, _params in connection.statements)
+
+
+def test_opengauss_update_ingest_status_is_idempotent() -> None:
+    connection = _RecordingConnection()
+    store = _postgres_store(connection)
+
+    store.update_ingest_status("batch-1", "ingested", job_id="job-1", ingested=True)
+
+    sql, params = next(
+        (sql, params)
+        for sql, params in connection.statements
+        if "SET ingest_status" in sql and "partition_batches" in sql
+    )
+    assert "COALESCE(ingested_at, now())" in sql
+    assert params == ("ingested", "job-1", None, "ingested", "batch-1")
 
 
 def test_opengauss_cancel_check_reads_only_status() -> None:

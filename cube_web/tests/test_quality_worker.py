@@ -1,3 +1,4 @@
+import json
 from threading import Event, Lock, Thread
 from types import SimpleNamespace
 from uuid import uuid4
@@ -488,3 +489,268 @@ def test_readability_uses_remote_result_outside_transaction_and_checks_lease_at_
 
     worker.execute_quality_run(lease, readability_executor=changed_during_remote)
     assert calls == ["lease", "computed", "lease", "quality asset snapshot changed while Worker computation was in flight"]
+
+
+class _CarbonWorkerCursor:
+    def __init__(self, tx: "_CarbonWorkerTx") -> None:
+        self.tx = tx
+        self.rows: list[dict[str, object]] = []
+        self.one: dict[str, object] | None = None
+        self.offset = 0
+
+    def __enter__(self) -> "_CarbonWorkerCursor":
+        return self
+
+    def __exit__(self, *_args: object) -> bool:
+        return False
+
+    def execute(self, sql: str, params: tuple[object, ...] | None = None) -> None:
+        self.tx.executions.append((sql, tuple(params or ())))
+        if "FROM partition_dataset_assets" in sql:
+            self.rows = list(self.tx.readability_rows)
+        elif "FROM partition_indexes" in sql:
+            self.rows = list(self.tx.index_rows)
+        elif "FROM partition_datasets" in sql:
+            self.one = dict(self.tx.dataset)
+
+    def fetchone(self):
+        return self.one
+
+    def fetchmany(self, size: int) -> list[dict[str, object]]:
+        self.tx.fetch_sizes.append(size)
+        batch = self.rows[self.offset : self.offset + size]
+        self.offset += len(batch)
+        return batch
+
+    def fetchall(self) -> list[dict[str, object]]:
+        return list(self.rows)
+
+
+class _CarbonWorkerTx:
+    def __init__(
+        self,
+        index_rows: list[dict[str, object]],
+        *,
+        readability_rows: list[dict[str, object]] | None = None,
+    ) -> None:
+        self.index_rows = index_rows
+        self.readability_rows = readability_rows or []
+        self.dataset = {"data_type": "carbon", "product_type": "sif"}
+        self.executions: list[tuple[str, tuple[object, ...]]] = []
+        self.fetch_sizes: list[int] = []
+
+    def cursor(self, **_kwargs: object) -> _CarbonWorkerCursor:
+        return _CarbonWorkerCursor(self)
+
+
+class _CarbonWorkerStore:
+    def __init__(self, tx: _CarbonWorkerTx) -> None:
+        self.tx = tx
+
+    def transaction(self):
+        tx = self.tx
+
+        class _Transaction:
+            def __enter__(self):
+                return tx
+
+            def __exit__(self, *_args: object) -> bool:
+                return False
+
+        return _Transaction()
+
+
+def _carbon_worker_snapshots(*codes: str) -> tuple[SimpleNamespace, ...]:
+    return tuple(
+        SimpleNamespace(code=code, implementation_version="1.0.0", mandatory=False)
+        for code in codes
+    )
+
+
+def _install_carbon_worker(monkeypatch, *, snapshots, index_rows, readability_rows=None):
+    from cube_web.services import quality_worker as worker
+
+    tx = _CarbonWorkerTx(index_rows, readability_rows=readability_rows)
+    completed: list[object] = []
+    writes: list[tuple[str, tuple[object, ...]]] = []
+    run = SimpleNamespace(dataset_id="dataset-a", output_version="output-v1", rule_snapshot=snapshots)
+    rules = {
+        snapshot.code: SimpleNamespace(
+            implementation_version=snapshot.implementation_version,
+            evaluate=lambda _context: pytest.fail("carbon rules must use the grouped stream"),
+        )
+        for snapshot in snapshots
+    }
+    if "asset_readability" in rules:
+        rules["asset_readability"] = SimpleNamespace(
+            implementation_version="1.0.0",
+            evaluate=lambda _context: pytest.fail("staged readability findings must be reused"),
+        )
+    monkeypatch.setattr(worker, "require_open_gauss_domain_store", lambda: _CarbonWorkerStore(tx))
+    monkeypatch.setattr(worker, "start_quality_run", lambda *_args, **_kwargs: run)
+    monkeypatch.setattr(worker, "default_rule_registry", lambda: SimpleNamespace(get=rules.get))
+    monkeypatch.setattr(worker, "quality_object_reader", lambda: object())
+    monkeypatch.setattr(worker, "heartbeat_quality_run", lambda *_args, **_kwargs: True)
+    monkeypatch.setattr(
+        worker,
+        "_write_findings",
+        lambda _tx, *, lease, rule_code, findings: writes.append((rule_code, tuple(findings))),
+    )
+    monkeypatch.setattr(worker, "finish_quality_result", lambda _tx, *, result: completed.append(result) or result)
+    monkeypatch.setattr(worker, "assert_quality_result_totals", lambda *_args, **_kwargs: None)
+    monkeypatch.setattr(worker, "reduce_quality_status", lambda *_args, **_kwargs: "pass")
+    monkeypatch.setattr(worker, "complete_quality_run_if_current", lambda *_args, **_kwargs: True)
+    monkeypatch.setattr(worker, "auto_ingest_after_quality_enabled", lambda: False)
+    return worker, tx, completed, writes
+
+
+def test_carbon_worker_streams_one_index_query_with_independent_rule_results(monkeypatch) -> None:
+    snapshots = _carbon_worker_snapshots("carbon_schema", "carbon_coordinates", "carbon_sif_range")
+    index_rows = [
+        {
+            "output_id": "index-1",
+            "source_asset_id": "asset-1",
+            "attributes": {
+                "observation_id": "obs-1",
+                "center_lon": 116,
+                "center_lat": 40,
+                "xco2": 1.25,
+                "metadata_json": json.dumps({"measurement_values": {"SIF_758nm": 1.25, "SIF_771nm": 6.0}}),
+            },
+        },
+        {
+            "output_id": "index-2",
+            "source_asset_id": "asset-1",
+            "attributes": {"observation_id": "obs-2", "center_lon": 116, "center_lat": 40, "xco2": 6.0},
+        },
+    ]
+    worker, tx, completed, writes = _install_carbon_worker(monkeypatch, snapshots=snapshots, index_rows=index_rows)
+    lease = QualityLease(uuid4(), "quality-worker", 1)
+
+    worker.execute_quality_run(lease)
+
+    assert len([sql for sql, _params in tx.executions if "FROM partition_indexes" in sql]) == 1
+    assert [code for code, _findings in writes] == ["carbon_schema", "carbon_coordinates", "carbon_sif_range"]
+    assert [len(findings) for _code, findings in writes] == [0, 0, 2]
+    assert sorted(finding.context["measurement_name"] for finding in writes[-1][1]) == ["SIF_771nm", "xco2"]
+    assert [result.rule_code for result in completed] == ["carbon_schema", "carbon_coordinates", "carbon_sif_range"]
+    assert [result.status for result in completed] == ["pass", "pass", "warn"]
+    assert [result.finding_count for result in completed] == [0, 0, 2]
+    assert [result.warning_count for result in completed] == [0, 0, 2]
+    assert [result.error_count for result in completed] == [0, 0, 0]
+
+
+def test_carbon_worker_only_evaluates_selected_optional_rules(monkeypatch) -> None:
+    snapshots = _carbon_worker_snapshots("carbon_schema", "carbon_coordinates")
+    index_rows = [
+        {
+            "output_id": "index-1",
+            "source_asset_id": "asset-1",
+            "attributes": {
+                "observation_id": "obs-1",
+                "center_lon": 181,
+                "center_lat": 0,
+                "xco2": 1.25,
+                "metadata_json": json.dumps({"measurement_values": {"SIF_758nm": 1.25, "SIF_771nm": 6.0}}),
+            },
+        },
+    ]
+    worker, tx, completed, writes = _install_carbon_worker(monkeypatch, snapshots=snapshots, index_rows=index_rows)
+    lease = QualityLease(uuid4(), "quality-worker", 1)
+
+    worker.execute_quality_run(lease)
+
+    assert len([sql for sql, _params in tx.executions if "FROM partition_indexes" in sql]) == 1
+    assert [code for code, _findings in writes] == ["carbon_schema", "carbon_coordinates"]
+    assert [len(findings) for _code, findings in writes] == [0, 1]
+    assert [result.rule_code for result in completed] == ["carbon_schema", "carbon_coordinates"]
+    assert [result.status for result in completed] == ["pass", "warn"]
+    assert writes[1][1][0].error_code == "invalid_coordinates"
+
+
+def test_carbon_worker_reuses_staged_readability_findings(monkeypatch) -> None:
+    from cube_web.services.quality_rules import QualityFinding
+
+    snapshots = (
+        SimpleNamespace(code="asset_readability", implementation_version="1.0.0", mandatory=True),
+        SimpleNamespace(code="carbon_schema", implementation_version="1.0.0", mandatory=False),
+    )
+    index_rows = [
+        {
+            "output_id": "index-1",
+            "source_asset_id": "asset-1",
+            "attributes": {"observation_id": "obs-1", "center_lon": 116, "center_lat": 40, "xco2": 417},
+        },
+    ]
+    readability_rows = [
+        {
+            "dataset_id": "dataset-a",
+            "output_version": "output-v1",
+            "source_asset_id": "asset-1",
+            "cog_uri": None,
+            "source_uri": "s3://cube/cube/source/carbon/oco2.nc4",
+            "source_format": "netcdf",
+            "checksum": "a" * 64,
+        },
+    ]
+    worker, tx, completed, writes = _install_carbon_worker(
+        monkeypatch, snapshots=snapshots, index_rows=index_rows, readability_rows=readability_rows,
+    )
+    configured = [SimpleNamespace(implementation_version="1.0.0", evaluate=lambda _ctx: pytest.fail("unused"))]
+    monkeypatch.setattr(worker, "default_rule_registry", lambda: SimpleNamespace(get=lambda _code: configured[0]))
+    executor_calls: list[object] = []
+    finding = QualityFinding("invalid_carbon_source", "bad source", source_asset_id="asset-1")
+
+    def executor(request, pulse):
+        executor_calls.append(request)
+        assert pulse() is True
+        return (finding,)
+
+    lease = QualityLease(uuid4(), "quality-worker", 1)
+    worker.execute_quality_run(lease, readability_executor=executor)
+
+    assert len(executor_calls) == 1
+    assert [code for code, _findings in writes] == ["asset_readability", "carbon_schema"]
+    assert writes[0][1] == (finding,)
+    carbon_scans = [
+        sql for sql, _params in tx.executions
+        if "attributes FROM partition_indexes" in sql
+    ]
+    assert len(carbon_scans) == 1
+    assert [result.rule_code for result in completed] == ["asset_readability", "carbon_schema"]
+    assert [result.status for result in completed] == ["fail", "pass"]
+
+
+def test_carbon_worker_streams_and_stages_many_findings_with_consistent_counts(monkeypatch) -> None:
+    snapshots = _carbon_worker_snapshots("carbon_sif_range")
+    index_rows = [
+        {
+            "output_id": f"index-{index:05d}",
+            "source_asset_id": "asset-1",
+            "attributes": {
+                "observation_id": f"obs-{index}",
+                "center_lon": 116,
+                "center_lat": 40,
+                "xco2": 1.25,
+                "quality_flag": None,
+                "metadata_json": json.dumps({
+                    "measurement_values": {"SIF_758nm": 1.25, "SIF_771nm": 6.5},
+                }),
+            },
+        }
+        for index in range(1200)
+    ]
+    worker, tx, completed, writes = _install_carbon_worker(monkeypatch, snapshots=snapshots, index_rows=index_rows)
+    lease = QualityLease(uuid4(), "quality-worker", 1)
+
+    worker.execute_quality_run(lease)
+
+    assert len([sql for sql, _params in tx.executions if "attributes FROM partition_indexes" in sql]) == 1
+    assert tx.fetch_sizes and max(tx.fetch_sizes) <= 500
+    assert [len(findings) for _code, findings in writes] == [1000, 200]
+    assert all(finding.context["measurement_name"] == "SIF_771nm" for _code, findings in writes for finding in findings)
+    assert len(completed) == 1
+    assert completed[0].status == "warn"
+    assert completed[0].finding_count == 1200
+    assert completed[0].warning_count == 1200
+    assert completed[0].error_count == 0

@@ -1184,6 +1184,7 @@ def test_carbon_service_loads_source_uri_when_ray_slice_fast_path_is_unavailable
     output_dir = tmp_path / "out"
     input_dir.mkdir()
     loaded_sources: list[str] = []
+    loaded_source_uris: list[str | None] = []
 
     monkeypatch.setattr(
         "cube_split.partition.carbon._plan_oco2_lite_source_slices",
@@ -1191,8 +1192,9 @@ def test_carbon_service_loads_source_uri_when_ray_slice_fast_path_is_unavailable
     )
     monkeypatch.setattr("cube_split.partition.carbon._resolve_oco2_lite_source_path", lambda source_uri: Path("/resolved") / Path(source_uri).name)
 
-    def fake_load_oco2_lite_observations(path: Path, max_observations=None):
+    def fake_load_oco2_lite_observations(path: Path, max_observations=None, source_uri=None):
         loaded_sources.append(str(path))
+        loaded_source_uris.append(source_uri)
         return [
             CarbonSatelliteObservation(
                 satellite="OCO2",
@@ -1240,6 +1242,7 @@ def test_carbon_service_loads_source_uri_when_ray_slice_fast_path_is_unavailable
 
     assert result.total_rows == 1
     assert loaded_sources == ["/resolved/oco2.nc4"]
+    assert loaded_source_uris == ["s3://cube/cube/source/carbon/oco2.nc4"]
 
 
 def test_carbon_netcdf4_loader_only_falls_back_when_module_missing(monkeypatch, tmp_path: Path):
@@ -1351,11 +1354,18 @@ def test_carbon_loader_reads_tansat_sif_l2_netcdf4(tmp_path: Path):
     assert len(observations) == 2
     assert observations[0].source_uri == str(source)
     assert observations[0].satellite == "TanSat"
-    assert observations[0].observation_id == "20170209-00000000"
+    assert observations[0].observation_id.startswith("20170209-")
+    assert observations[0].observation_id.endswith("-00000000")
     assert observations[0].acq_time == "2017-02-09T00:00:00Z"
     assert observations[0].metadata["source_format"] == "netcdf"
     assert observations[0].metadata["schema_kind"] == "tansat_sif_l2"
     assert observations[0].metadata["measurement_values"] == {"SIF_758nm": 1.25, "SIF_771nm": 0.25}
+    assert observations[0].metadata["measurement_units"] == {
+        "SIF_758nm": "mw/m^2/sr/nm",
+        "SIF_771nm": "mw/m^2/sr/nm",
+    }
+    assert observations[0].metadata["acq_time_precision"] == "date"
+    assert observations[0].metadata["acq_time_source"] == "filename_date"
     assert len(observations[0].footprint or []) == 4
 
 

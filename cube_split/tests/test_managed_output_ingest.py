@@ -229,6 +229,128 @@ def test_product_logical_uses_output_version(capture):
     assert capture["product_facts"][0].cube_version == "output-v2"
 
 
+def test_carbon_expands_legacy_generic_sif_row_into_wavelengths(capture):
+    attrs = {
+        "satellite": "TanSat",
+        "product_type": "tansat_sif",
+        "observation_id": "20170209-00000000",
+        "xco2": 1.25,
+        "quality_flag": "0",
+        "center_lon": 116.4,
+        "center_lat": 39.9,
+        "footprint_geojson": {"type": "Point", "coordinates": [116.4, 39.9]},
+        "source_index": 11,
+        "metadata_json": {
+            "source_format": "netcdf",
+            "schema_kind": "tansat_sif_l2",
+            "measurement_values": {"SIF_758nm": 1.25, "SIF_771nm": 0.25},
+            "measurement_units": {"SIF_758nm": "mw/m^2/sr/nm", "SIF_771nm": "mw/m^2/sr/nm"},
+        },
+    }
+    snapshot = _snapshot("carbon", attributes=attrs)
+    snapshot["dataset"]["product_type"] = "sif"
+    expected_source_uri = snapshot["indexes"][0]["value_ref_uri"]
+
+    result = managed._ingest_carbon(_Conn(), snapshot, "output-v4", "job-sif")
+
+    assert result.row_counts == {"rs_carbon_observation_fact": 2}
+    rows = {row.observation_id: row for row in capture["carbon"]}
+    assert set(rows) == {"20170209-00000000:SIF_758nm", "20170209-00000000:SIF_771nm"}
+    for name, expected_value in (("SIF_758nm", 1.25), ("SIF_771nm", 0.25)):
+        row = rows[f"20170209-00000000:{name}"]
+        metadata = json.loads(row.metadata_json)
+        assert row.product_type == "sif"
+        assert row.xco2 == expected_value
+        assert row.quality_flag == "0"
+        assert row.source_uri == expected_source_uri
+        assert row.source_index == 11
+        assert metadata["measurement_name"] == name
+        assert metadata["measurement_value"] == expected_value
+        assert metadata["measurement_unit"] == "mw/m^2/sr/nm"
+        assert metadata["measurement_values"] == {"SIF_758nm": 1.25, "SIF_771nm": 0.25}
+        assert metadata["measurement_units"] == {
+            "SIF_758nm": "mw/m^2/sr/nm",
+            "SIF_771nm": "mw/m^2/sr/nm",
+        }
+
+
+def test_carbon_expands_actual_legacy_band_sif_with_suffix_and_measurement_name(capture):
+    attrs = {
+        "satellite": "TanSat",
+        "product_type": "sif",
+        "observation_id": "20170209-00000000:SIF_758nm",
+        "xco2": 1.25,
+        "quality_flag": "0",
+        "center_lon": 116.4,
+        "center_lat": 39.9,
+        "footprint_geojson": {"type": "Point", "coordinates": [116.4, 39.9]},
+        "source_index": 11,
+        "metadata_json": {
+            "source_format": "netcdf",
+            "schema_kind": "tansat_sif_l2",
+            "measurement_values": {"SIF_758nm": 1.25, "SIF_771nm": 0.25},
+            "measurement_units": {"SIF_758nm": "mw/m^2/sr/nm", "SIF_771nm": "mw/m^2/sr/nm"},
+            "measurement_name": "SIF_758nm",
+            "measurement_value": 1.25,
+            "measurement_unit": "mw/m^2/sr/nm",
+        },
+    }
+    snapshot = _snapshot("carbon", attributes=attrs)
+    snapshot["dataset"]["product_type"] = "sif"
+    snapshot["indexes"][0]["band_code"] = "sif"
+
+    result = managed._ingest_carbon(_Conn(), snapshot, "output-v5", "job-sif-old")
+
+    assert result.row_counts == {"rs_carbon_observation_fact": 2}
+    rows = {row.observation_id: row for row in capture["carbon"]}
+    assert set(rows) == {"20170209-00000000:SIF_758nm", "20170209-00000000:SIF_771nm"}
+    assert "20170209-00000000:SIF_758nm:SIF_771nm" not in rows
+    assert rows["20170209-00000000:SIF_758nm"].xco2 == 1.25
+    assert rows["20170209-00000000:SIF_771nm"].xco2 == 0.25
+    for name, expected_value in (("SIF_758nm", 1.25), ("SIF_771nm", 0.25)):
+        metadata = json.loads(rows[f"20170209-00000000:{name}"].metadata_json)
+        assert metadata["measurement_name"] == name
+        assert metadata["measurement_value"] == expected_value
+        assert metadata["measurement_unit"] == "mw/m^2/sr/nm"
+        assert metadata["measurement_values"] == {"SIF_758nm": 1.25, "SIF_771nm": 0.25}
+        assert metadata["measurement_units"] == {
+            "SIF_758nm": "mw/m^2/sr/nm",
+            "SIF_771nm": "mw/m^2/sr/nm",
+        }
+
+
+def test_carbon_keeps_explicit_managed_sif_band_code_exact(capture):
+    attrs = {
+        "satellite": "TanSat",
+        "product_type": "sif",
+        "observation_id": "20170209-00000000:SIF_758nm",
+        "xco2": 1.25,
+        "quality_flag": "0",
+        "center_lon": 116.4,
+        "center_lat": 39.9,
+        "source_index": 11,
+        "metadata_json": {
+            "measurement_values": {"SIF_758nm": 1.25, "SIF_771nm": 0.25},
+            "measurement_units": {"SIF_758nm": "mw/m^2/sr/nm", "SIF_771nm": "mw/m^2/sr/nm"},
+            "measurement_name": "SIF_758nm",
+            "measurement_value": 1.25,
+            "measurement_unit": "mw/m^2/sr/nm",
+        },
+    }
+    snapshot = _snapshot("carbon", attributes=attrs)
+    snapshot["dataset"]["product_type"] = "sif"
+    snapshot["indexes"][0]["band_code"] = "SIF_758nm"
+
+    result = managed._ingest_carbon(_Conn(), snapshot, "output-v6", "job-sif-explicit")
+
+    assert result.row_counts == {"rs_carbon_observation_fact": 1}
+    assert len(capture["carbon"]) == 1
+    row = capture["carbon"][0]
+    assert row.observation_id == "20170209-00000000:SIF_758nm"
+    assert row.xco2 == 1.25
+    assert json.loads(row.metadata_json)["measurement_name"] == "SIF_758nm"
+
+
 def test_carbon_requires_and_writes_lossless_observation_attributes(capture):
     attrs = {
         "satellite": "OCO2", "product_type": "xco2", "observation_id": "obs-1", "xco2": 411.2,

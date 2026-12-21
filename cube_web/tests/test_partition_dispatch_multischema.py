@@ -236,11 +236,22 @@ def test_missing_ingest_status_is_backfilled_before_setting_default(schemas: Sch
     target, _ = _initialize(schemas)
     for n in (1, 2):
         _batch(target, n)
+    for batch_id in ("batch-carbon", "batch-carbon-done"):
+        target.ensure_runtime_batch(
+            batch_id=batch_id,
+            batch_name=batch_id,
+            data_type="carbon",
+            payload={"ingest_enabled": True},
+        )
     with target._connect() as conn:
         conn.execute("UPDATE partition_batches SET status='succeeded'")
         conn.execute(
             "UPDATE partition_batches SET normalized_payload=%s::jsonb WHERE batch_id=%s",
             (json.dumps({"ingest_enabled": False}), "batch-2"),
+        )
+        conn.execute(
+            "UPDATE partition_batches SET ingested_at=now() WHERE batch_id=%s",
+            ("batch-carbon-done",),
         )
         conn.execute("ALTER TABLE partition_batches DROP COLUMN ingest_status")
     rebuilt = PostgresPartitionJobStore(schemas.dsn)
@@ -249,7 +260,13 @@ def test_missing_ingest_status_is_backfilled_before_setting_default(schemas: Sch
     with rebuilt._connect() as conn:
         assert conn.execute(
             "SELECT batch_id, ingest_status FROM partition_batches ORDER BY batch_id",
-        ).fetchall() == [("batch-1", "ingested"), ("batch-2", "ready"), ("batch-3", "not_ready")]
+        ).fetchall() == [
+            ("batch-1", "ingested"),
+            ("batch-2", "ready"),
+            ("batch-3", "not_ready"),
+            ("batch-carbon", "ready"),
+            ("batch-carbon-done", "ingested"),
+        ]
 
 
 @pytest.mark.parametrize("isolation", ["read committed", "repeatable read"])

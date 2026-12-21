@@ -2,11 +2,12 @@ from __future__ import annotations
 
 import logging
 from datetime import date
-from math import isfinite
+from math import ceil, isfinite
 from pathlib import Path
-from typing import Any, Callable, Protocol
+from typing import Any, Callable, Iterator, Protocol
 from uuid import uuid4
 
+from cube_split import runtime_config
 from cube_split.jobs.ray_partition_core import resolve_asset_source_path
 from cube_split.partition.carbon import CarbonSatelliteObservation, load_observations_from_file
 from grid_core.sdk import CubeEncoderSDK
@@ -22,6 +23,7 @@ from cube_web.services.partition_microbatch import (
     ensure_microbatch_schema,
 )
 from cube_web.services.partition_workflow import _safe_dataset_error
+from cube_web.services.preview_limits import preview_max_cells
 from cube_web.services.scene_contracts import (
     CarbonFootprintPreviewRequest,
     CarbonGridPreviewRequest,
@@ -37,6 +39,12 @@ from cube_web.services.scene_repository import (
 )
 
 logger = logging.getLogger(__name__)
+
+DEFAULT_CARBON_PREVIEW_SAMPLES = 10_000
+CARBON_PREVIEW_MAX_SAMPLES_ENV = "CUBE_WEB_PREVIEW_MAX_SAMPLES"
+# Keeping one engine cover call to a few hundred cells bounds the transient
+# allocation for a large footprint even when the caller asks for 10k cells.
+_MAX_CELLS_PER_GEOMETRY_COVER = 512
 
 
 class SceneRepository(Protocol):
@@ -299,6 +307,7 @@ class SceneDomainService:
         if missing:
             raise ValueError(f"carbon scenes are not eligible in source_batch_ids: {missing}")
 
+        sample_limit = _carbon_preview_sample_limit(request.limit)
         items: list[dict[str, Any]] = []
         unavailable_sources: list[dict[str, str]] = []
         truncated = False
@@ -318,6 +327,12 @@ class SceneDomainService:
             if source_key in seen_sources:
                 continue
             seen_sources.add(source_key)
+            remaining = sample_limit - len(items)
+            # Ask for one extra observation while samples remain so truncation
+            # can be reported truthfully instead of guessing from a full buffer.
+            # Once the sample limit is full, one observation is enough to know
+            # whether any later source still has data to contribute.
+            read_limit = remaining + 1 if remaining > 0 else 1
             try:
                 local_path = Path(resolve_asset_source_path(
                     source_uri,
@@ -325,7 +340,7 @@ class SceneDomainService:
                 ))
                 observations = load_observations_from_file(
                     local_path,
-                    max_observations=None,
+                    max_observations=read_limit,
                     product_type=source_key[1],
                 )
                 source_items = [
@@ -339,6 +354,15 @@ class SceneDomainService:
                     "reason": _carbon_preview_source_error_reason(exc),
                 })
                 continue
+            if remaining <= 0:
+                if source_items:
+                    truncated = True
+                    break
+                continue
+            if len(source_items) > remaining:
+                items.extend(source_items[:remaining])
+                truncated = True
+                break
             items.extend(source_items)
         return {
             "items": items,
@@ -349,34 +373,37 @@ class SceneDomainService:
     def preview_carbon_grid(self, request: CarbonGridPreviewRequest) -> dict[str, Any]:
         footprint_preview = self.preview_carbon_footprints(request)
         encoder = CubeEncoderSDK()
+        cell_limit = preview_max_cells()
+        if request.max_cells is not None:
+            cell_limit = min(int(request.max_cells), cell_limit)
         cells: dict[tuple[str, int, str, str | None], dict[str, Any]] = {}
+        covered_geometries: set[tuple[Any, ...]] = set()
+        cell_shape_cache: dict[tuple[Any, ...], Any] = {}
+        cell_limit_reached = False
         for item in footprint_preview["items"]:
             geometry = item["geometry"]
-            if geometry.get("type") == "Point":
-                cells_for_observation = [encoder.locate(
-                    grid_type=request.grid_type,
-                    requested_grid_level=request.requested_grid_level,
-                    point=geometry["coordinates"],
-                )]
-            else:
-                cells_for_observation = encoder.cover(
-                    grid_type=request.grid_type,
-                    requested_grid_level=request.requested_grid_level,
-                    cover_mode="intersect",
-                    boundary_type="polygon",
-                    geometry=geometry,
-                    bbox=None,
-                    crs="EPSG:4326",
-                )
-            for cell in cells_for_observation:
+            geometry_key = _carbon_geometry_key(geometry)
+            if geometry_key in covered_geometries:
+                continue
+            complete = True
+            for cell in _iter_carbon_geometry_cells(
+                encoder, request, geometry, cell_shape_cache=cell_shape_cache,
+            ):
                 key = (cell.grid_type, int(cell.grid_level), cell.space_code, cell.topology_code)
                 if key in cells:
                     continue
+                if len(cells) >= cell_limit:
+                    cell_limit_reached = True
+                    complete = False
+                    break
                 cells[key] = cell.model_dump(mode="json")
+            if not complete:
+                break
+            covered_geometries.add(geometry_key)
         return {
             **footprint_preview,
             "cells": list(cells.values()),
-            "cell_limit_reached": False,
+            "cell_limit_reached": cell_limit_reached,
         }
 
     def submit_partition_run(
@@ -699,6 +726,280 @@ class SceneDomainService:
         if draft is None:
             raise HTTPException(status_code=404, detail=f"Pending partition draft not found: {draft_id}")
         return draft
+
+
+def _carbon_preview_sample_limit(requested: int | None) -> int:
+    configured = DEFAULT_CARBON_PREVIEW_SAMPLES
+    raw = runtime_config.env_text(CARBON_PREVIEW_MAX_SAMPLES_ENV, "")
+    if raw:
+        try:
+            parsed = int(raw)
+        except (TypeError, ValueError):
+            parsed = 0
+        if parsed > 0:
+            configured = parsed
+    if requested is None:
+        return configured
+    return min(int(requested), configured)
+
+
+def _freeze_geometry_coordinates(value: Any) -> Any:
+    if isinstance(value, (list, tuple)):
+        return tuple(_freeze_geometry_coordinates(item) for item in value)
+    if isinstance(value, (int, float)) and not isinstance(value, bool):
+        return float(value)
+    return value
+
+
+def _carbon_geometry_key(geometry: dict[str, Any]) -> tuple[Any, ...]:
+    return (str(geometry.get("type") or ""), _freeze_geometry_coordinates(geometry.get("coordinates")))
+
+
+def _shapely_geometry(geometry: dict[str, Any]) -> Any | None:
+    try:
+        from shapely.geometry import shape
+    except ImportError:
+        return None
+    try:
+        return shape(geometry)
+    except Exception:
+        return None
+
+
+def _cell_bbox_dimensions(cell: Any) -> tuple[float, float] | None:
+    bbox = getattr(cell, "bbox", None)
+    if not bbox or len(bbox) < 4:
+        return None
+    try:
+        width = abs(float(bbox[2]) - float(bbox[0]))
+        height = abs(float(bbox[3]) - float(bbox[1]))
+    except (TypeError, ValueError):
+        return None
+    if width <= 0.0 or height <= 0.0:
+        return None
+    return width, height
+
+
+def _locate_polygon_representative_cell(encoder: Any, request: CarbonGridPreviewRequest, polygon: Any) -> Any | None:
+    try:
+        point = polygon.representative_point()
+        return encoder.locate(
+            grid_type=request.grid_type,
+            requested_grid_level=request.requested_grid_level,
+            point=[float(point.x), float(point.y)],
+        )
+    except Exception:
+        return None
+
+
+def _polygon_inside_cell(
+    polygon: Any,
+    cell: Any,
+    cell_shape_cache: dict[tuple[Any, ...], Any] | None = None,
+) -> bool:
+    bbox = getattr(cell, "bbox", None)
+    if not bbox or len(bbox) < 4:
+        return False
+    min_lon, min_lat, max_lon, max_lat = (float(value) for value in polygon.bounds)
+    try:
+        if not (
+            float(bbox[0]) <= min_lon
+            and max_lon <= float(bbox[2])
+            and float(bbox[1]) <= min_lat
+            and max_lat <= float(bbox[3])
+        ):
+            return False
+    except (TypeError, ValueError):
+        return False
+    cell_geometry = getattr(cell, "geometry", None)
+    if cell_geometry:
+        cache_key: tuple[Any, ...] | None = None
+        cell_shape = None
+        if cell_shape_cache is not None:
+            cache_key = (
+                getattr(cell, "grid_type", None),
+                getattr(cell, "grid_level", None),
+                getattr(cell, "space_code", None),
+                getattr(cell, "topology_code", None),
+            )
+            cell_shape = cell_shape_cache.get(cache_key)
+        if cell_shape is None:
+            cell_shape = _shapely_geometry(cell_geometry)
+            if cell_shape_cache is not None and cache_key is not None and cell_shape is not None:
+                if len(cell_shape_cache) >= 1024:
+                    cell_shape_cache.clear()
+                cell_shape_cache[cache_key] = cell_shape
+        if cell_shape is None:
+            return False
+        try:
+            return bool(cell_shape.covers(polygon))
+        except Exception:
+            return False
+    # Geohash locate omits geometry because its cell is exactly the lon/lat bbox.
+    return str(getattr(cell, "grid_type", "")) == "geohash"
+
+
+def _polygon_longitudes_are_continuous(geometry: dict[str, Any], polygon: Any) -> bool:
+    if geometry.get("type") != "Polygon":
+        return False
+    rings = geometry.get("coordinates")
+    if not isinstance(rings, (list, tuple)) or len(rings) != 1:
+        return False
+    ring = rings[0]
+    if not isinstance(ring, (list, tuple)) or len(ring) < 3:
+        return False
+    previous_lon: float | None = None
+    for point in ring:
+        if not isinstance(point, (list, tuple)) or len(point) < 2:
+            return False
+        try:
+            lon = float(point[0])
+        except (TypeError, ValueError):
+            return False
+        if previous_lon is not None and abs(lon - previous_lon) > 180.0:
+            return False
+        previous_lon = lon
+    min_lon, _, max_lon, _ = (float(value) for value in polygon.bounds)
+    return max_lon - min_lon <= 180.0
+
+
+def _plain_geojson(value: Any) -> Any:
+    if isinstance(value, dict):
+        return {key: _plain_geojson(item) for key, item in value.items()}
+    if isinstance(value, (list, tuple)):
+        return [_plain_geojson(item) for item in value]
+    if hasattr(value, "item"):
+        try:
+            return value.item()
+        except Exception:
+            return value
+    return value
+
+
+def _polygon_tile_geometries(
+    encoder: Any,
+    request: CarbonGridPreviewRequest,
+    geometry: dict[str, Any],
+    polygon: Any,
+    center_cell: Any,
+) -> Iterator[dict[str, Any]] | None:
+    """Split a large footprint into exact clipped tiles so one cover stays small.
+
+    Cells are selected by positive-area intersection with the footprint, so the
+    union of covers of polygon-clipped tiles is exactly the full cover.  Returns
+    ``None`` when the footprint fits one bounded cover or cannot be split safely.
+    """
+    if not _polygon_longitudes_are_continuous(geometry, polygon):
+        return None
+    center_dimensions = _cell_bbox_dimensions(center_cell)
+    if center_dimensions is None:
+        return None
+    west, south, east, north = (float(value) for value in polygon.bounds)
+    span_x, span_y = east - west, north - south
+    if span_x <= 0.0 or span_y <= 0.0:
+        return None
+    min_width, min_height = center_dimensions
+    estimated = max(1, ceil(span_x / min_width)) * max(1, ceil(span_y / min_height))
+    if estimated <= _MAX_CELLS_PER_GEOMETRY_COVER:
+        return None
+    for lon, lat in ((west, south), (east, south), (west, north), (east, north)):
+        try:
+            probe = encoder.locate(
+                grid_type=request.grid_type,
+                requested_grid_level=request.requested_grid_level,
+                point=[lon, lat],
+            )
+        except Exception:
+            continue
+        dimensions = _cell_bbox_dimensions(probe)
+        if dimensions is not None:
+            min_width = min(min_width, dimensions[0])
+            min_height = min(min_height, dimensions[1])
+    columns = max(1, ceil(span_x / min_width))
+    rows = max(1, ceil(span_y / min_height))
+    estimated = columns * rows
+    if estimated <= _MAX_CELLS_PER_GEOMETRY_COVER:
+        return None
+    if columns > _MAX_CELLS_PER_GEOMETRY_COVER:
+        tile_columns = ceil(columns / _MAX_CELLS_PER_GEOMETRY_COVER)
+    else:
+        tile_columns = 1
+    columns_per_tile = max(1, ceil(columns / tile_columns))
+    rows_per_tile_capacity = max(1, _MAX_CELLS_PER_GEOMETRY_COVER // columns_per_tile)
+    tile_rows = max(1, ceil(rows / rows_per_tile_capacity))
+    tile_width = span_x / tile_columns
+    tile_height = span_y / tile_rows
+
+    try:
+        from shapely.geometry import box, mapping
+    except ImportError:
+        return None
+
+    def tiles() -> Iterator[dict[str, Any]]:
+        for row_index in range(tile_rows):
+            tile_south = south + row_index * tile_height
+            tile_north = north if row_index == tile_rows - 1 else min(north, tile_south + tile_height)
+            if tile_north <= tile_south:
+                continue
+            for column_index in range(tile_columns):
+                tile_west = west + column_index * tile_width
+                tile_east = east if column_index == tile_columns - 1 else min(east, tile_west + tile_width)
+                if tile_east <= tile_west:
+                    continue
+                clipped = polygon.intersection(box(tile_west, tile_south, tile_east, tile_north))
+                if clipped.is_empty or float(clipped.area) <= 0.0:
+                    continue
+                yield _plain_geojson(mapping(clipped))
+
+    return tiles()
+
+
+def _cover_carbon_geometry(encoder: Any, request: CarbonGridPreviewRequest, geometry: dict[str, Any]) -> list[Any]:
+    return encoder.cover(
+        grid_type=request.grid_type,
+        requested_grid_level=request.requested_grid_level,
+        cover_mode="intersect",
+        boundary_type="polygon",
+        geometry=geometry,
+        bbox=None,
+        crs="EPSG:4326",
+    )
+
+
+def _iter_carbon_geometry_cells(
+    encoder: Any,
+    request: CarbonGridPreviewRequest,
+    geometry: dict[str, Any],
+    *,
+    cell_shape_cache: dict[tuple[Any, ...], Any] | None = None,
+) -> Iterator[Any]:
+    geometry_type = geometry.get("type")
+    if geometry_type == "Point":
+        yield encoder.locate(
+            grid_type=request.grid_type,
+            requested_grid_level=request.requested_grid_level,
+            point=geometry["coordinates"],
+        )
+        return
+    if geometry_type != "Polygon":
+        yield from _cover_carbon_geometry(encoder, request, geometry)
+        return
+    polygon = _shapely_geometry(geometry)
+    if polygon is None or polygon.is_empty or not polygon.is_valid or float(polygon.area) <= 0.0:
+        yield from _cover_carbon_geometry(encoder, request, geometry)
+        return
+    center_cell = _locate_polygon_representative_cell(encoder, request, polygon)
+    if center_cell is not None and _polygon_inside_cell(
+        polygon, center_cell, cell_shape_cache=cell_shape_cache,
+    ):
+        yield center_cell
+        return
+    tiles = _polygon_tile_geometries(encoder, request, geometry, polygon, center_cell)
+    if tiles is None:
+        yield from _cover_carbon_geometry(encoder, request, geometry)
+        return
+    for tile_geometry in tiles:
+        yield from _cover_carbon_geometry(encoder, request, tile_geometry)
 
 
 def _carbon_footprint_item(

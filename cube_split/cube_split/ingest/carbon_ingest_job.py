@@ -2,13 +2,16 @@ from __future__ import annotations
 
 import argparse
 import json
+import math
+import re
 import time
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any
 
 from cube_split import runtime_config
+from cube_split.partition.carbon_products import normalize_carbon_product_type
 from cube_split.tile_probe import TileProbeMetric, report_tile_metrics
 
 
@@ -33,6 +36,7 @@ class CarbonObservationFact:
     metadata_json: str
     cube_version: str
     run_id: str
+    band_code: str | None = None
 
 
 def parse_args() -> argparse.Namespace:
@@ -151,11 +155,250 @@ def _parse_timestamp(value: str) -> datetime:
     return datetime.fromisoformat(value.replace("Z", "+00:00")).astimezone(timezone.utc)
 
 
+def parse_carbon_metadata(value: Any) -> dict[str, Any]:
+    """Decode the JSON object stored in metadata_json without dropping unknown keys."""
+    if isinstance(value, dict):
+        return dict(value)
+    if isinstance(value, str) and value.strip():
+        try:
+            parsed = json.loads(value)
+        except (TypeError, ValueError):
+            return {}
+        return parsed if isinstance(parsed, dict) else {}
+    return {}
+
+
+def explicit_carbon_measurement_name(metadata: dict[str, Any]) -> str | None:
+    value = metadata.get("measurement_name")
+    if value is None:
+        return None
+    text = str(value)
+    return text if text.strip() else None
+
+
+def _normalize_measurement_key(value: Any) -> str:
+    return re.sub(r"[^a-z0-9]+", "", str(value).casefold())
+
+
+def strip_carbon_measurement_suffix(observation_id: str, measurement_names: Any) -> str:
+    names = {str(name) for name in measurement_names if str(name)}
+    if not names:
+        return observation_id
+    for name in sorted(names, key=len, reverse=True):
+        suffix = f":{name}"
+        if observation_id.endswith(suffix):
+            return observation_id[: -len(suffix)]
+    return observation_id
+
+
+def is_generic_carbon_band_code(band_code: str | None, metadata: dict[str, Any]) -> bool:
+    """Legacy managed SIF bands use band_code='sif' for a single sounding row.
+
+    A band code that exactly matches a measurement key (for example
+    ``SIF_758nm``) is an explicit band and must stay exact.  The generic
+    ``sif`` band code in an old managed output does not match the wavelength
+    keys, even if the partitioner had stamped ``measurement_name=SIF_758nm``
+    on the row, so it is still classified as a generic observation row.
+    """
+    if band_code is None or not str(band_code).strip():
+        return False
+    normalized_band_code = _normalize_measurement_key(band_code)
+    if not normalized_band_code:
+        return False
+    values = finite_carbon_measurement_values(metadata)
+    explicit_name = explicit_carbon_measurement_name(metadata)
+    names = [*values]
+    if explicit_name is not None:
+        names.append(explicit_name)
+    if any(_normalize_measurement_key(name) == normalized_band_code for name in names):
+        return False
+    return normalized_band_code == "sif"
+
+
+def carbon_measurement_metadata(
+    metadata: dict[str, Any],
+    name: str,
+    value: float,
+) -> dict[str, Any]:
+    units = metadata.get("measurement_units")
+    units = units if isinstance(units, dict) else {}
+    unit = units.get(name)
+    item_metadata = dict(metadata)
+    item_metadata.update(
+        {
+            "measurement_name": name,
+            "measurement_value": value,
+            "measurement_unit": str(unit) if unit not in (None, "") else None,
+        }
+    )
+    return item_metadata
+
+
+def finite_carbon_measurement_values(metadata: dict[str, Any]) -> dict[str, float]:
+    raw_values = metadata.get("measurement_values")
+    if not isinstance(raw_values, dict):
+        return {}
+    values: dict[str, float] = {}
+    for name, raw_value in raw_values.items():
+        if isinstance(raw_value, bool):
+            continue
+        try:
+            value = float(raw_value)
+        except (TypeError, ValueError, OverflowError):
+            continue
+        if math.isfinite(value):
+            values[str(name)] = value
+    return values
+
+
+def expand_carbon_measurement(
+    *,
+    observation_id: str,
+    value: float,
+    metadata: dict[str, Any],
+    generic: bool = False,
+) -> list[tuple[str, float, dict[str, Any]]]:
+    """Return one (observation_id, value, metadata) item per finite measurement.
+
+    Legacy generic SIF rows carry a single sounding row whose
+    ``metadata_json.measurement_values`` maps every wavelength to a value.
+    Expanding them keeps the full map and units while giving each wavelength
+    its own canonical suffixed observation identity, matching partition
+    output.  Explicit per-band rows are returned unchanged unless the caller
+    marks the row as a generic legacy band (``band_code='sif'``); the suffix
+    of a legacy row (for example ``:SIF_758nm``) is stripped before the
+    canonical ``:<measurement>`` identity is rebuilt.
+    """
+    explicit_name = explicit_carbon_measurement_name(metadata)
+    if not generic and explicit_name is not None:
+        return [(observation_id, float(value), metadata)]
+    values = finite_carbon_measurement_values(metadata)
+    if not values:
+        return [(observation_id, float(value), metadata)]
+    names = [*values]
+    if explicit_name is not None:
+        names.append(explicit_name)
+    base_observation_id = strip_carbon_measurement_suffix(observation_id, names)
+    expanded: list[tuple[str, float, dict[str, Any]]] = []
+    for name, measurement_value in values.items():
+        item_metadata = carbon_measurement_metadata(metadata, name, measurement_value)
+        expanded.append((f"{base_observation_id}:{name}", measurement_value, item_metadata))
+    return expanded
+
+
+def _fact_is_generic_band(fact: CarbonObservationFact, metadata: dict[str, Any]) -> bool:
+    if is_generic_carbon_band_code(fact.band_code, metadata):
+        return True
+    values = finite_carbon_measurement_values(metadata)
+    explicit_name = explicit_carbon_measurement_name(metadata)
+    if fact.band_code is None:
+        return explicit_name is None and bool(values)
+    if explicit_name is not None:
+        return False
+    if not values:
+        return False
+    normalized_band_code = _normalize_measurement_key(fact.band_code)
+    return not any(_normalize_measurement_key(name) == normalized_band_code for name in values)
+
+
+def _explicit_measurement_coverage(
+    facts: list[CarbonObservationFact],
+) -> set[tuple[str, str, str, str, str]]:
+    covered: set[tuple[str, str, str, str, str]] = set()
+    for fact in facts:
+        metadata = parse_carbon_metadata(fact.metadata_json)
+        if _fact_is_generic_band(fact, metadata):
+            continue
+        name = explicit_carbon_measurement_name(metadata)
+        if name is None:
+            continue
+        base_observation_id = strip_carbon_measurement_suffix(fact.observation_id, [name])
+        covered.add((fact.satellite, fact.product_type, fact.cube_version, base_observation_id, name))
+    return covered
+
+
+def expand_carbon_facts(facts: list[CarbonObservationFact]) -> list[CarbonObservationFact]:
+    expanded_facts: dict[tuple[str, str, str, str], CarbonObservationFact] = {}
+    covered = _explicit_measurement_coverage(facts)
+    for fact in facts:
+        metadata = parse_carbon_metadata(fact.metadata_json)
+        identity = (fact.satellite, fact.observation_id, fact.product_type, fact.cube_version)
+        if not _fact_is_generic_band(fact, metadata):
+            expanded_facts[identity] = fact
+            explicit_name = explicit_carbon_measurement_name(metadata)
+            values = finite_carbon_measurement_values(metadata)
+            # Manual ingest has no band_code column.  A legacy row stamped
+            # measurement_name=SIF_758nm with the full wavelength map still
+            # needs the missing wavelength, while explicit managed bands
+            # (band_code set to the exact band) stay exact.
+            if fact.band_code is None and fact.product_type == "sif" and explicit_name is not None and len(values) > 1:
+                base_observation_id = strip_carbon_measurement_suffix(
+                    fact.observation_id,
+                    [explicit_name, *values],
+                )
+                for name, measurement_value in values.items():
+                    if name == explicit_name:
+                        continue
+                    band_key = (fact.satellite, fact.product_type, fact.cube_version, base_observation_id, name)
+                    if band_key in covered:
+                        continue
+                    item_fact = replace(
+                        fact,
+                        observation_id=f"{base_observation_id}:{name}",
+                        xco2=measurement_value,
+                        metadata_json=json.dumps(
+                            carbon_measurement_metadata(metadata, name, measurement_value),
+                            ensure_ascii=False,
+                        ),
+                    )
+                    expanded_facts[
+                        (item_fact.satellite, item_fact.observation_id, item_fact.product_type, item_fact.cube_version)
+                    ] = item_fact
+                    covered.add(band_key)
+            continue
+        values = finite_carbon_measurement_values(metadata)
+        if not values:
+            expanded_facts[identity] = fact
+            continue
+        base_observation_id = strip_carbon_measurement_suffix(
+            fact.observation_id,
+            [*values, explicit_carbon_measurement_name(metadata)],
+        )
+        for item_observation_id, item_value, item_metadata in expand_carbon_measurement(
+            observation_id=fact.observation_id,
+            value=fact.xco2,
+            metadata=metadata,
+            generic=True,
+        ):
+            measurement_name = explicit_carbon_measurement_name(item_metadata)
+            if measurement_name is not None and (
+                fact.satellite,
+                fact.product_type,
+                fact.cube_version,
+                base_observation_id,
+                measurement_name,
+            ) in covered:
+                continue
+            item_fact = replace(
+                fact,
+                observation_id=item_observation_id,
+                xco2=item_value,
+                metadata_json=json.dumps(item_metadata, ensure_ascii=False),
+            )
+            expanded_facts[
+                (item_fact.satellite, item_fact.observation_id, item_fact.product_type, item_fact.cube_version)
+            ] = item_fact
+            if measurement_name is not None:
+                covered.add((fact.satellite, fact.product_type, fact.cube_version, base_observation_id, measurement_name))
+    return list(expanded_facts.values())
+
+
 def build_carbon_facts(rows: list[dict[str, Any]], cube_version: str, run_id: str) -> list[CarbonObservationFact]:
-    facts: dict[tuple[str, str, str, str], CarbonObservationFact] = {}
+    facts: dict[tuple[str, str, str, str, str], CarbonObservationFact] = {}
     for row in rows:
-        product_type = str(row.get("product_type") or "xco2")
-        key = (str(row["satellite"]), str(row["observation_id"]), product_type, cube_version)
+        product_type = normalize_carbon_product_type(str(row.get("product_type") or "xco2"))
+        band_code = None if row.get("band_code") in (None, "") else str(row.get("band_code"))
+        key = (str(row["satellite"]), str(row["observation_id"]), product_type, cube_version, band_code or "")
         facts[key] = CarbonObservationFact(
             satellite=key[0],
             product_type=product_type,
@@ -176,8 +419,9 @@ def build_carbon_facts(rows: list[dict[str, Any]], cube_version: str, run_id: st
             metadata_json=_json_text(row.get("metadata_json")),
             cube_version=cube_version,
             run_id=run_id,
+            band_code=band_code,
         )
-    return list(facts.values())
+    return expand_carbon_facts(list(facts.values()))
 
 
 def _report_carbon_fact_metrics(rows: list[CarbonObservationFact]) -> None:

@@ -1,8 +1,10 @@
 from __future__ import annotations
 
+import json
+import math
 import re
 from collections import deque
-from collections.abc import Callable, Iterable, Mapping
+from collections.abc import Callable, Iterable, Iterator, Mapping
 from concurrent.futures import Future, ThreadPoolExecutor
 from dataclasses import dataclass
 from datetime import UTC
@@ -10,6 +12,7 @@ from threading import BoundedSemaphore
 from typing import Any, Protocol
 from urllib.parse import urlparse
 
+from psycopg.rows import dict_row
 from pyproj import CRS
 
 from cube_web.services.quality_contracts import QualityResult, RuleSnapshot, TerminalQualityStatus
@@ -66,6 +69,27 @@ RULE_DESCRIPTIONS = {
 OPTICAL_AUXILIARY_VARIABLE_BANDS = frozenset({
     "aerosol_qa", "bqa", "cloud_qa", "pixel_qa", "qa_pixel", "qa_radsat", "radsat_qa", "sr_aerosol", "sr_qa_aerosol",
 })
+
+# Carbon rules all read the same version-scoped index attributes. They are
+# evaluated from one bounded streaming scan so enabling several optional rules
+# does not repeat the full partition_indexes scan or materialize every row.
+CARBON_INDEX_RULE_CODES = frozenset({
+    "carbon_schema",
+    "carbon_coordinates",
+    "carbon_xco2_range",
+    "carbon_sif_range",
+})
+_CARBON_INDEX_FETCH_SIZE = 500
+_CARBON_INDEX_SQL = (
+    "SELECT output_id, source_asset_id, attributes FROM partition_indexes "
+    "WHERE dataset_id = %s AND output_version = %s ORDER BY output_id"
+)
+_CARBON_SIF_MIN = -0.5
+_CARBON_SIF_MAX = 5.0
+_NETCDF_FILL_ABS = 1.0e30
+_CARBON_SIF_TANSAT_BOUNDS = (_CARBON_SIF_MIN, _CARBON_SIF_MAX)
+_CARBON_SIF_TROPOMI_BOUNDS = (-10.0, 10.0)
+_CARBON_SIF_OCO2_BOUNDS = (-20.0, 20.0)
 
 # Embedded quality runs inspect COG sources concurrently, but the worker count
 # is bounded both per run and across every run in this process.
@@ -598,91 +622,445 @@ def _window_bounds(context: RuleContext) -> Iterable[QualityFinding]:
             )
 
 
-def _carbon_schema(context: RuleContext) -> Iterable[QualityFinding]:
+def _open_stream_cursor(repository: Any, cursor_name: str):
+    """Open a bounded server-side cursor when the repository supports one."""
+    try:
+        return repository.cursor(name=cursor_name, row_factory=dict_row)
+    except TypeError:
+        pass
+    try:
+        return repository.cursor(row_factory=dict_row)
+    except TypeError:
+        return repository.cursor()
+
+
+def _stream_query_rows(
+    repository: Any,
+    sql: str,
+    params: tuple[Any, ...],
+    *,
+    cursor_name: str,
+    fetch_size: int | None = None,
+) -> Iterator[dict[str, Any]]:
+    """Stream query rows in bounded batches; closing the iterator closes the cursor."""
+    batch_size = max(1, int(_CARBON_INDEX_FETCH_SIZE if fetch_size is None else fetch_size))
+    with _open_stream_cursor(repository, cursor_name) as cur:
+        cur.execute(sql, params)
+        try:
+            cur.itersize = batch_size
+        except (AttributeError, TypeError):
+            pass
+        fetchmany = getattr(cur, "fetchmany", None)
+        columns: tuple[str, ...] | None = None
+        if callable(fetchmany):
+            while True:
+                batch = fetchmany(batch_size)
+                if not batch:
+                    return
+                for item in batch:
+                    if isinstance(item, Mapping):
+                        yield dict(item)
+                        continue
+                    if columns is None:
+                        description = getattr(cur, "description", None) or ()
+                        columns = tuple(getattr(column, "name", None) for column in description)
+                    yield dict(zip(columns, item))
+        fetchall = getattr(cur, "fetchall", None)
+        rows = fetchall() if callable(fetchall) else list(cur)
+        if rows:
+            description = getattr(cur, "description", None) or ()
+            columns = columns or tuple(getattr(column, "name", None) for column in description)
+        for item in rows:
+            if isinstance(item, Mapping):
+                yield dict(item)
+            else:
+                yield dict(zip(columns or (), item))
+
+
+def _decode_mapping(value: Any) -> dict[str, Any]:
+    if isinstance(value, Mapping):
+        return dict(value)
+    if isinstance(value, str) and value.strip():
+        try:
+            parsed = json.loads(value)
+        except (TypeError, ValueError):
+            return {}
+        return dict(parsed) if isinstance(parsed, Mapping) else {}
+    return {}
+
+
+def _normalize_carbon_attributes(value: Any) -> dict[str, Any]:
+    attributes = _decode_mapping(value)
+    if "lon" not in attributes and "center_lon" in attributes:
+        attributes["lon"] = attributes["center_lon"]
+    if "lat" not in attributes and "center_lat" in attributes:
+        attributes["lat"] = attributes["center_lat"]
+    if "footprint" not in attributes and "footprint_geojson" in attributes:
+        attributes["footprint"] = attributes["footprint_geojson"]
+    return attributes
+
+
+def _carbon_metadata(attributes: Mapping[str, Any]) -> dict[str, Any]:
+    metadata = _decode_mapping(attributes.get("metadata_json"))
+    if not metadata:
+        metadata = _decode_mapping(attributes.get("metadata"))
+    return metadata
+
+
+def _carbon_measurement_values(
+    attributes: Mapping[str, Any], metadata: Mapping[str, Any] | None = None,
+) -> Mapping[str, Any] | None:
+    metadata = metadata if metadata is not None else _carbon_metadata(attributes)
+    values = metadata.get("measurement_values")
+    if values is None:
+        values = attributes.get("measurement_values")
+    return values if isinstance(values, Mapping) else None
+
+
+def _finite_number(value: Any) -> float | None:
+    if value is None or isinstance(value, bool):
+        return None
+    try:
+        number = float(value)
+    except (TypeError, ValueError):
+        return None
+    return number if math.isfinite(number) else None
+
+
+def _is_fill_value(value: Any) -> bool:
+    if value is None or isinstance(value, bool):
+        return False
+    if isinstance(value, str):
+        text = value.strip()
+        if not text:
+            return False
+        try:
+            number = float(text)
+        except ValueError:
+            return False
+    else:
+        try:
+            number = float(value)
+        except (TypeError, ValueError):
+            return False
+    return math.isfinite(number) and abs(number) >= _NETCDF_FILL_ABS
+
+
+def _normalized_unit_text(value: Any) -> str:
+    text = str(value or "").strip().casefold()
+    text = text.replace("µ", "u").replace("μ", "u").replace("²", "2")
+    return text.replace(" ", "").replace("^", "")
+
+
+def _unit_kind(value: Any) -> str | None:
+    text = _normalized_unit_text(value)
+    if not text:
+        return None
+    if "sr" in text and "nm" in text:
+        if text.startswith("mw"):
+            return "mw_nm"
+        if text.startswith("w"):
+            return "w_nm"
+    if "sr" in text and "um" in text:
+        if text.startswith("mw"):
+            return "mw_um"
+        if text.startswith("w"):
+            return "w_um"
+    return "other"
+
+
+def _sif_unit_for(
+    units: Mapping[str, Any],
+    single_unit: Any,
+    measurement_name: str,
+    *,
+    is_primary: bool,
+) -> str | None:
+    if measurement_name in units and units[measurement_name] not in (None, ""):
+        return str(units[measurement_name])
+    folded = str(measurement_name).strip().casefold()
+    matches = [
+        str(value) for key, value in units.items()
+        if str(key).strip().casefold() == folded and value not in (None, "")
+    ]
+    if len(matches) == 1:
+        return matches[0]
+    if is_primary and single_unit not in (None, ""):
+        return str(single_unit)
+    distinct = {str(value) for value in units.values() if value not in (None, "")}
+    if len(distinct) == 1:
+        return next(iter(distinct))
+    return None
+
+
+def _sif_product_kind(
+    attributes: Mapping[str, Any],
+    metadata: Mapping[str, Any],
+    measurement_names: Iterable[str],
+    units: Mapping[str, Any],
+) -> str:
+    names_text = " ".join(str(name) for name in measurement_names).casefold()
+    text = " ".join(str(value or "") for value in (
+        attributes.get("satellite"),
+        attributes.get("product_type"),
+        metadata.get("schema_kind"),
+        metadata.get("source_format"),
+        metadata.get("product"),
+        metadata.get("product_name"),
+    )).casefold()
+    unit_kinds = {_unit_kind(value) for value in units.values()}
+    if (
+        any(token in text for token in ("tropomi", "sentinel-5p", "sentinel5p", "s5p"))
+        or "743" in names_text
+        or "735" in names_text
+    ):
+        return "tropomi"
+    if (
+        any(token in text for token in ("oco2", "oco-2", "oco 2"))
+        or "740" in names_text
+        or "757" in names_text
+        or "daily_sif" in names_text
+        or "w_um" in unit_kinds
+    ):
+        return "oco2"
+    if "tansat" in text or "758" in names_text:
+        return "tansat"
+    return "default"
+
+
+def _sif_bounds(product_kind: str, unit_kind: str | None) -> tuple[float, float] | None:
+    if unit_kind in (None, "mw_nm"):
+        if product_kind == "tropomi":
+            return _CARBON_SIF_TROPOMI_BOUNDS
+        if product_kind == "oco2":
+            return _CARBON_SIF_OCO2_BOUNDS
+        return _CARBON_SIF_TANSAT_BOUNDS
+    if unit_kind == "w_um":
+        return _CARBON_SIF_OCO2_BOUNDS
+    return None
+
+
+def _sif_validation_values(
+    attributes: Mapping[str, Any], metadata: Mapping[str, Any] | None = None,
+) -> list[tuple[str, Any, bool]]:
+    """Return every SIF value to validate, including metadata measurements.
+
+    Metadata maps may carry all soundings measurements (for example both
+    ``SIF_758nm`` and ``SIF_771nm``) while ``xco2`` remains the legacy primary
+    carrier. Both are validated; the primary is not reported twice when it is
+    already represented in the metadata map. NetCDF fill sentinels are not data.
+    """
+    metadata = metadata if metadata is not None else _carbon_metadata(attributes)
+    raw_values = _carbon_measurement_values(attributes, metadata)
+    collected: list[tuple[str, Any, bool]] = []
+    represented: set[float] = set()
+    if raw_values is not None:
+        for raw_name, raw_value in raw_values.items():
+            if raw_value is None or _is_fill_value(raw_value):
+                continue
+            name = str(raw_name)
+            collected.append((name, raw_value, False))
+            number = _finite_number(raw_value)
+            if number is not None:
+                represented.add(number)
+    primary = attributes.get("xco2")
+    if primary is not None and not _is_fill_value(primary):
+        primary_number = _finite_number(primary)
+        if primary_number is None or primary_number not in represented:
+            label = attributes.get("measurement_name") or metadata.get("measurement_name") or "xco2"
+            collected.append((str(label), primary, True))
+    return collected
+
+
+def _carbon_schema_findings(row: Mapping[str, Any], attributes: Mapping[str, Any]) -> tuple[QualityFinding, ...]:
     required = {"observation_id", "lon", "lat", "xco2"}
-    rows = _carbon_index_rows(context)
-    if not rows:
-        yield QualityFinding("missing_carbon_indexes", "carbon output has no observation indexes")
+    missing = sorted(required - set(attributes))
+    if not missing:
+        return ()
+    return (QualityFinding(
+        "missing_carbon_fields",
+        f"missing carbon fields: {', '.join(missing)}",
+        source_asset_id=row.get("source_asset_id"),
+        index_id=row.get("output_id"),
+    ),)
+
+
+def _carbon_coordinate_findings(row: Mapping[str, Any], attributes: Mapping[str, Any]) -> tuple[QualityFinding, ...]:
+    lon = _finite_number(attributes.get("lon"))
+    lat = _finite_number(attributes.get("lat"))
+    if lon is not None and lat is not None and -180 <= lon <= 180 and -90 <= lat <= 90:
+        return ()
+    context = {"reason": "non_numeric"} if lon is None or lat is None else None
+    return (QualityFinding(
+        "invalid_coordinates",
+        "carbon coordinates are outside WGS84 bounds",
+        source_asset_id=row.get("source_asset_id"),
+        index_id=row.get("output_id"),
+        context=context,
+    ),)
+
+
+def _carbon_xco2_findings(row: Mapping[str, Any], attributes: Mapping[str, Any]) -> tuple[QualityFinding, ...]:
+    raw_value = attributes.get("xco2")
+    if raw_value is None or _is_fill_value(raw_value):
+        return ()
+    value = _finite_number(raw_value)
+    if value is None:
+        return (QualityFinding(
+            "xco2_out_of_range",
+            "xco2 must be between 0 and 1000 ppm",
+            source_asset_id=row.get("source_asset_id"),
+            index_id=row.get("output_id"),
+            context={"reason": "non_numeric", "value": str(raw_value)},
+        ),)
+    if 0 < value < 1000:
+        return ()
+    return (QualityFinding(
+        "xco2_out_of_range",
+        "xco2 must be between 0 and 1000 ppm",
+        source_asset_id=row.get("source_asset_id"),
+        index_id=row.get("output_id"),
+    ),)
+
+
+def _carbon_sif_findings(row: Mapping[str, Any], attributes: Mapping[str, Any]) -> tuple[QualityFinding, ...]:
+    metadata = _carbon_metadata(attributes)
+    values = _sif_validation_values(attributes, metadata)
+    raw_units = metadata.get("measurement_units")
+    if not isinstance(raw_units, Mapping):
+        raw_units = attributes.get("measurement_units")
+    units = raw_units if isinstance(raw_units, Mapping) else {}
+    single_unit = metadata.get("measurement_unit") or attributes.get("measurement_unit")
+    product = _sif_product_kind(attributes, metadata, [name for name, _raw, _primary in values], units)
+    findings: list[QualityFinding] = []
+    for measurement_name, raw_value, is_primary in values:
+        unit = _sif_unit_for(units, single_unit, measurement_name, is_primary=is_primary)
+        bounds = _sif_bounds(product, _unit_kind(unit))
+        field = "xco2" if is_primary else f"measurement_values.{measurement_name}"
+        try:
+            value = float(raw_value)
+        except (TypeError, ValueError):
+            findings.append(QualityFinding(
+                "sif_out_of_range",
+                "SIF value must be numeric and between -0.5 and 5.0 mw/m^2/sr/nm",
+                source_asset_id=row.get("source_asset_id"),
+                index_id=row.get("output_id"),
+                field=field,
+                context={
+                    "measurement_name": measurement_name,
+                    "reason": "non_numeric",
+                    "value": str(raw_value),
+                },
+            ))
+            continue
+        in_range = math.isfinite(value) and (
+            bounds is None or bounds[0] <= value <= bounds[1]
+        )
+        if in_range:
+            continue
+        context: dict[str, Any] = {
+            "measurement_name": measurement_name,
+            "value": value,
+        }
+        if bounds is not None:
+            context["expected_range"] = [bounds[0], bounds[1]]
+        if unit:
+            context["measurement_unit"] = unit
+        if not math.isfinite(value):
+            context["reason"] = "non_finite"
+        findings.append(QualityFinding(
+            "sif_out_of_range",
+            "SIF value must be between -0.5 and 5.0 mw/m^2/sr/nm",
+            source_asset_id=row.get("source_asset_id"),
+            index_id=row.get("output_id"),
+            field=field,
+            context=context,
+        ))
+    return tuple(findings)
+
+
+_CARBON_INDEX_VALIDATORS: dict[str, Callable[[Mapping[str, Any], Mapping[str, Any]], tuple[QualityFinding, ...]]] = {
+    "carbon_schema": _carbon_schema_findings,
+    "carbon_coordinates": _carbon_coordinate_findings,
+    "carbon_xco2_range": _carbon_xco2_findings,
+    "carbon_sif_range": _carbon_sif_findings,
+}
+
+
+def _iter_carbon_index_rows(context: RuleContext) -> Iterator[tuple[dict[str, Any], dict[str, Any]]]:
+    stream = _stream_query_rows(
+        context.repository,
+        _CARBON_INDEX_SQL,
+        (context.dataset_id, context.output_version),
+        cursor_name="quality_carbon_indexes",
+    )
+    try:
+        for row in stream:
+            yield row, _normalize_carbon_attributes(row.get("attributes"))
+    finally:
+        close = getattr(stream, "close", None)
+        if close is not None:
+            close()
+
+
+def evaluate_carbon_index_rules(
+    context: RuleContext, rule_codes: Iterable[str],
+) -> Iterator[tuple[str, QualityFinding]]:
+    """Evaluate selected carbon index rules from one bounded streaming scan.
+
+    Each selected rule keeps its own findings. Disabled rules are not evaluated,
+    and closing the returned iterator closes the underlying cursor immediately.
+    """
+    selected: list[str] = []
+    for code in rule_codes:
+        if code in _CARBON_INDEX_VALIDATORS and code not in selected:
+            selected.append(code)
+    if not selected:
         return
-    for row, attributes in rows:
-        missing = sorted(required - set(attributes))
-        if missing:
-            yield QualityFinding(
-                "missing_carbon_fields",
-                f"missing carbon fields: {', '.join(missing)}",
-                source_asset_id=row["source_asset_id"],
-                index_id=row["output_id"],
+    validators = [(code, _CARBON_INDEX_VALIDATORS[code]) for code in selected]
+    rows = _iter_carbon_index_rows(context)
+    saw_rows = False
+    try:
+        for row, attributes in rows:
+            saw_rows = True
+            for code, validate in validators:
+                for finding in validate(row, attributes):
+                    yield code, finding
+        if not saw_rows and "carbon_schema" in selected:
+            yield "carbon_schema", QualityFinding(
+                "missing_carbon_indexes", "carbon output has no observation indexes",
             )
+    finally:
+        close = getattr(rows, "close", None)
+        if close is not None:
+            close()
+
+
+def _evaluate_single_carbon_rule(context: RuleContext, code: str) -> Iterator[QualityFinding]:
+    findings = evaluate_carbon_index_rules(context, (code,))
+    try:
+        for _rule_code, finding in findings:
+            yield finding
+    finally:
+        close = getattr(findings, "close", None)
+        if close is not None:
+            close()
+
+
+def _carbon_schema(context: RuleContext) -> Iterable[QualityFinding]:
+    yield from _evaluate_single_carbon_rule(context, "carbon_schema")
 
 
 def _carbon_coordinates(context: RuleContext) -> Iterable[QualityFinding]:
-    for finding in _carbon_attribute_rows(context, "carbon_coordinates"):
-        yield finding
+    yield from _evaluate_single_carbon_rule(context, "carbon_coordinates")
 
 
 def _carbon_xco2_range(context: RuleContext) -> Iterable[QualityFinding]:
-    for finding in _carbon_attribute_rows(context, "carbon_xco2_range"):
-        yield finding
+    yield from _evaluate_single_carbon_rule(context, "carbon_xco2_range")
 
 
 def _carbon_sif_range(context: RuleContext) -> Iterable[QualityFinding]:
-    for finding in _carbon_attribute_rows(context, "carbon_sif_range"):
-        yield finding
-
-
-def _carbon_attribute_rows(context: RuleContext, kind: str) -> Iterable[QualityFinding]:
-    for row, attributes in _carbon_index_rows(context):
-        try:
-            lon, lat = float(attributes["lon"]), float(attributes["lat"])
-            xco2 = float(attributes["xco2"])
-        except (KeyError, TypeError, ValueError):
-            continue
-        if kind == "carbon_coordinates" and not (-180 <= lon <= 180 and -90 <= lat <= 90):
-            yield QualityFinding(
-                "invalid_coordinates",
-                "carbon coordinates are outside WGS84 bounds",
-                source_asset_id=row["source_asset_id"],
-                index_id=row["output_id"],
-            )
-        elif kind == "carbon_xco2_range" and not (0 < xco2 < 1000):
-            yield QualityFinding(
-                "xco2_out_of_range",
-                "xco2 must be between 0 and 1000 ppm",
-                source_asset_id=row["source_asset_id"],
-                index_id=row["output_id"],
-            )
-        elif kind == "carbon_sif_range" and not (-0.5 <= xco2 <= 5.0):
-            yield QualityFinding(
-                "sif_out_of_range",
-                "SIF value must be between -0.5 and 5.0 mw/m^2/sr/nm",
-                source_asset_id=row["source_asset_id"],
-                index_id=row["output_id"],
-            )
-
-
-def _carbon_index_rows(context: RuleContext) -> list[tuple[dict[str, Any], dict[str, Any]]]:
-    rows = _rows(
-        context,
-        "SELECT output_id, source_asset_id, attributes FROM partition_indexes "
-        "WHERE dataset_id = %s AND output_version = %s ORDER BY output_id",
-        (context.dataset_id, context.output_version),
-    )
-    normalized = []
-    for row in rows:
-        attributes = row["attributes"] or {}
-        if isinstance(attributes, str):
-            import json
-
-            attributes = json.loads(attributes)
-        attributes = dict(attributes)
-        if "lon" not in attributes and "center_lon" in attributes:
-            attributes["lon"] = attributes["center_lon"]
-        if "lat" not in attributes and "center_lat" in attributes:
-            attributes["lat"] = attributes["center_lat"]
-        if "footprint" not in attributes and "footprint_geojson" in attributes:
-            attributes["footprint"] = attributes["footprint_geojson"]
-        normalized.append((row, attributes))
-    return normalized
+    yield from _evaluate_single_carbon_rule(context, "carbon_sif_range")
 
 
 def _output_count_consistency(context: RuleContext) -> Iterable[QualityFinding]:
@@ -788,12 +1166,29 @@ def default_rule_registry() -> RuleRegistry:
             )
         )
     rules.extend(
-        RegisteredRule(code, RULE_NAMES[code], applicability, False, {}, evaluator=evaluators[code])
-        for code, applicability in (
-            ("carbon_schema", {"data_types": ["carbon"]}),
-            ("carbon_coordinates", {"data_types": ["carbon"]}),
-            ("carbon_xco2_range", {"data_types": ["carbon"], "product_types": ["xco2", "tansat"]}),
-            ("carbon_sif_range", {"data_types": ["carbon"], "product_types": ["sif"]}),
+        RegisteredRule(
+            code,
+            RULE_NAMES[code],
+            applicability,
+            False,
+            parameters,
+            implementation_version=implementation_version,
+            evaluator=evaluators[code],
+        )
+        for code, applicability, parameters, implementation_version in (
+            ("carbon_schema", {"data_types": ["carbon"]}, {}, "1.0.0"),
+            ("carbon_coordinates", {"data_types": ["carbon"]}, {}, "1.0.0"),
+            ("carbon_xco2_range", {"data_types": ["carbon"], "product_types": ["xco2", "tansat"]}, {}, "1.0.0"),
+            (
+                "carbon_sif_range",
+                {"data_types": ["carbon"], "product_types": ["sif"]},
+                {
+                    "min": _CARBON_SIF_MIN,
+                    "max": _CARBON_SIF_MAX,
+                    "value_sources": ["metadata_json.measurement_values", "xco2"],
+                },
+                "1.1.0",
+            ),
         )
     )
     return RuleRegistry(rules)

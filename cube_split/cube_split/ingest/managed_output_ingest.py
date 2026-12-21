@@ -14,6 +14,7 @@ from cube_split import runtime_config
 from cube_split.ingest.carbon_ingest_job import (
     CarbonObservationFact,
     ensure_carbon_tables_postgres,
+    expand_carbon_facts,
     upsert_carbon_facts_postgres,
 )
 from cube_split.ingest.product_ingest_job import (
@@ -37,6 +38,7 @@ from cube_split.jobs.entity_partition_job import (
     _upsert_entity_tiles_postgres,
 )
 from cube_split.jobs.ray_read_only import ReadOnlyTransferNotEligible
+from cube_split.partition.carbon_products import normalize_carbon_product_type
 
 
 @dataclass(frozen=True)
@@ -382,7 +384,7 @@ def _ingest_product(conn: Any, snapshot: dict[str, Any], version: str, job_id: s
 
 
 def _ingest_carbon(conn: Any, snapshot: dict[str, Any], version: str, job_id: str) -> ManagedIngestResult:
-    facts: dict[tuple[str, str, str], CarbonObservationFact] = {}
+    facts: dict[tuple[str, str, str, str], CarbonObservationFact] = {}
     for row in snapshot["indexes"]:
         attrs = row.get("attributes") or {}
         if isinstance(attrs, str):
@@ -391,18 +393,28 @@ def _ingest_carbon(conn: Any, snapshot: dict[str, Any], version: str, job_id: st
         missing = sorted(required - attrs.keys())
         if missing:
             raise RuntimeError(f"carbon managed output lacks observation attributes: {', '.join(missing)}")
+        raw_footprint = attrs.get("footprint_geojson") or {}
+        raw_metadata = attrs.get("metadata_json") or {}
+        band_code = None if row.get("band_code") in (None, "") else str(row.get("band_code"))
+        product_type = normalize_carbon_product_type(
+            str(attrs.get("product_type") or snapshot["dataset"].get("product_type") or "xco2")
+        )
         fact = CarbonObservationFact(
-            str(attrs["satellite"]), str(attrs.get("product_type") or snapshot["dataset"].get("product_type") or "xco2"),
+            str(attrs["satellite"]), product_type,
             str(attrs["observation_id"]), str(row["acquisition_time"]), str(row["time_bucket"]), str(row["grid_type"]),
             int(row["grid_level"]), str(row["space_code"]), str(row["st_code"]), float(attrs["xco2"]),
             None if attrs.get("quality_flag") is None else str(attrs["quality_flag"]), float(attrs["center_lon"]), float(attrs["center_lat"]),
-            json.dumps(attrs.get("footprint_geojson") or {}), str(row["value_ref_uri"]),
-            None if attrs.get("source_index") is None else int(attrs["source_index"]), json.dumps(attrs.get("metadata_json") or {}), version, job_id,
+            raw_footprint if isinstance(raw_footprint, str) and raw_footprint.strip() else json.dumps(raw_footprint, ensure_ascii=False),
+            str(row["value_ref_uri"]),
+            None if attrs.get("source_index") is None else int(attrs["source_index"]),
+            raw_metadata if isinstance(raw_metadata, str) and raw_metadata.strip() else json.dumps(raw_metadata, ensure_ascii=False),
+            version, job_id, band_code,
         )
-        facts[(fact.satellite, fact.observation_id, fact.product_type)] = fact
+        facts[(fact.satellite, fact.observation_id, fact.product_type, band_code or "")] = fact
+    expanded_facts = expand_carbon_facts(list(facts.values()))
     ensure_carbon_tables_postgres(conn)
-    upsert_carbon_facts_postgres(conn, list(facts.values()))
-    return ManagedIngestResult(("rs_carbon_observation_fact",), {"rs_carbon_observation_fact": len(facts)})
+    upsert_carbon_facts_postgres(conn, expanded_facts)
+    return ManagedIngestResult(("rs_carbon_observation_fact",), {"rs_carbon_observation_fact": len(expanded_facts)})
 
 
 def _verify_targets(conn: Any, job_id: str, version: str, result: ManagedIngestResult) -> None:

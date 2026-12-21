@@ -38,10 +38,12 @@ from cube_web.services.quality_repository import (
     write_quality_error_batch,
 )
 from cube_web.services.quality_rules import (
+    CARBON_INDEX_RULE_CODES,
     DEFAULT_RULE_SET_VERSION,
     QualityFinding,
     RuleContext,
     default_rule_registry,
+    evaluate_carbon_index_rules,
     reduce_quality_status,
     snapshot_rules,
 )
@@ -214,6 +216,60 @@ def _write_findings(tx, *, lease: QualityLease, rule_code: str, findings: tuple[
         if not heartbeat_quality_run(tx, lease=lease, now=datetime.now(UTC)):
             raise RuntimeError(f"quality run lease expired: {lease.quality_run_id}")
         write_quality_error_batch(tx, quality_run_id=lease.quality_run_id, errors=errors[offset : offset + ERROR_BATCH_SIZE])
+
+
+def _evaluate_carbon_rule_group(
+    tx,
+    *,
+    lease: QualityLease,
+    snapshots: tuple[Any, ...],
+    context: RuleContext,
+    download_clock: Callable[[], float] | None,
+) -> dict[str, QualityResult]:
+    """Stage independent carbon rule results from one bounded streaming scan."""
+    started = datetime.now(UTC)
+    download_wait_started = download_clock() if download_clock is not None else None
+    codes = tuple(snapshot.code for snapshot in snapshots)
+    buffers: dict[str, list[QualityFinding]] = {code: [] for code in codes}
+    counts: dict[str, int] = {code: 0 for code in codes}
+    events = evaluate_carbon_index_rules(context, codes)
+    try:
+        for code, finding in events:
+            buffer = buffers.get(code)
+            if buffer is None:
+                continue
+            counts[code] += 1
+            buffer.append(finding)
+            if len(buffer) >= ERROR_BATCH_SIZE:
+                _write_findings(tx, lease=lease, rule_code=code, findings=tuple(buffer))
+                buffer.clear()
+        completed = datetime.now(UTC)
+        results: dict[str, QualityResult] = {}
+        for snapshot in snapshots:
+            buffer = buffers[snapshot.code]
+            _write_findings(tx, lease=lease, rule_code=snapshot.code, findings=tuple(buffer))
+            buffer.clear()
+            finding_count = counts[snapshot.code]
+            errors = finding_count if snapshot.mandatory else 0
+            warnings = finding_count if not snapshot.mandatory else 0
+            status = "fail" if errors else "warn" if warnings else "pass"
+            results[snapshot.code] = QualityResult(
+                quality_run_id=lease.quality_run_id,
+                rule_code=snapshot.code,
+                status=status,
+                finding_count=finding_count,
+                error_count=errors,
+                warning_count=warnings,
+                metrics=_rule_metrics(download_clock, download_wait_started),
+                execution_error=None,
+                started_at=started,
+                completed_at=completed,
+            )
+        return results
+    finally:
+        close = getattr(events, "close", None)
+        if close is not None:
+            close()
 
 
 def _finalize_failed_quality_run(
@@ -403,6 +459,14 @@ def execute_quality_run(lease: QualityLease, *, readability_executor: Readabilit
             registry = default_rule_registry()
             object_reader = quality_object_reader()
             download_clock = _download_wait_clock(object_reader)
+            carbon_snapshots = tuple(
+                snapshot for snapshot in run.rule_snapshot if snapshot.code in CARBON_INDEX_RULE_CODES
+            )
+            for carbon_snapshot in carbon_snapshots:
+                carbon_rule = registry.get(carbon_snapshot.code)
+                if carbon_rule is None or carbon_rule.implementation_version != carbon_snapshot.implementation_version:
+                    raise RuntimeError(f"quality rule implementation unavailable: {carbon_snapshot.code}")
+            carbon_results: dict[str, QualityResult] = {}
             for snapshot in run.rule_snapshot:
                 rule = registry.get(snapshot.code)
                 if rule is None or rule.implementation_version != snapshot.implementation_version:
@@ -410,6 +474,24 @@ def execute_quality_run(lease: QualityLease, *, readability_executor: Readabilit
                 started = datetime.now(UTC)
                 download_wait_started = download_clock() if download_clock is not None else None
                 try:
+                    if snapshot.code in CARBON_INDEX_RULE_CODES:
+                        if not carbon_results:
+                            carbon_results.update(_evaluate_carbon_rule_group(
+                                tx,
+                                lease=lease,
+                                snapshots=carbon_snapshots,
+                                context=RuleContext(
+                                    run.dataset_id,
+                                    run.output_version,
+                                    dataset["data_type"],
+                                    dataset.get("product_type"),
+                                    tx,
+                                    object_reader,
+                                ),
+                                download_clock=download_clock,
+                            ))
+                        results.append(finish_quality_result(tx, result=carbon_results[snapshot.code]))
+                        continue
                     if prefetched is not None and snapshot.code == "asset_readability":
                         started, findings = prefetched.started_at, prefetched.findings
                         download_wait_started = None

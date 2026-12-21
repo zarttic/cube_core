@@ -1,3 +1,4 @@
+import json
 import threading
 from datetime import UTC, datetime
 from types import SimpleNamespace
@@ -12,6 +13,7 @@ from cube_web.services.quality_rules import (
     default_enabled_optional_rules,
     default_rule_registry,
     evaluate_asset_readability_rows,
+    evaluate_carbon_index_rules,
     reduce_quality_status,
     snapshot_rules,
 )
@@ -612,6 +614,23 @@ def test_optical_band_contract_semantics_are_recorded_in_rule_snapshots() -> Non
     assert "radsat_qa" in snapshots["optical_band_contract"].parameters["allowed_variable_bands"]
 
 
+def test_carbon_sif_snapshot_records_measurement_value_validation() -> None:
+    snapshots = {
+        item.code: item
+        for item in snapshot_rules(
+            default_rule_registry(),
+            data_type="carbon",
+            product_type="sif",
+        )
+    }
+
+    assert snapshots["carbon_sif_range"].implementation_version == "1.1.0"
+    assert snapshots["carbon_sif_range"].parameters["value_sources"] == [
+        "metadata_json.measurement_values",
+        "xco2",
+    ]
+
+
 def test_carbon_rules_validate_current_partition_index_observations() -> None:
     registry = default_rule_registry()
     attributes = {
@@ -700,3 +719,286 @@ def test_carbon_sif_range_uses_sif_bounds() -> None:
     findings = list(rule.evaluate(context))
     assert [finding.error_code for finding in findings] == ["sif_out_of_range"]
     assert findings[0].index_id == "index-bad"
+
+
+def test_carbon_sif_range_validates_metadata_measurements_and_legacy_primary() -> None:
+    rule = default_rule_registry().get("carbon_sif_range")
+    assert rule is not None
+    context = RuleContext(
+        dataset_id="carbon-sif",
+        output_version="v1",
+        data_type="carbon",
+        product_type="sif",
+        repository=_RowsRepository(
+            ("output_id", "source_asset_id", "attributes"),
+            [
+                (
+                    "index-secondary-bad",
+                    "asset-1",
+                    {
+                        "observation_id": "obs-1",
+                        "center_lon": 116,
+                        "center_lat": 40,
+                        "xco2": 1.25,
+                        "metadata_json": json.dumps({
+                            "measurement_values": {"SIF_758nm": 1.25, "SIF_771nm": 5.5},
+                        }),
+                    },
+                ),
+                (
+                    "index-primary-bad",
+                    "asset-1",
+                    {
+                        "observation_id": "obs-2",
+                        "center_lon": 116,
+                        "center_lat": 40,
+                        "xco2": 6.0,
+                        "metadata_json": json.dumps({
+                            "measurement_values": {"SIF_758nm": 1.25, "SIF_771nm": 0.25},
+                        }),
+                    },
+                ),
+                (
+                    "index-null-secondary",
+                    "asset-1",
+                    {
+                        "observation_id": "obs-3",
+                        "center_lon": 116,
+                        "center_lat": 40,
+                        "xco2": 1.25,
+                        "metadata_json": json.dumps({
+                            "measurement_values": {"SIF_758nm": 1.25, "SIF_771nm": None},
+                        }),
+                    },
+                ),
+                (
+                    "index-legacy",
+                    "asset-1",
+                    {"observation_id": "obs-4", "center_lon": 116, "center_lat": 40, "xco2": 0.5},
+                ),
+            ],
+        ),
+        object_reader=None,
+    )
+
+    findings = list(rule.evaluate(context))
+
+    assert [(finding.index_id, finding.error_code, finding.context["measurement_name"]) for finding in findings] == [
+        ("index-secondary-bad", "sif_out_of_range", "SIF_771nm"),
+        ("index-primary-bad", "sif_out_of_range", "xco2"),
+    ]
+
+
+def test_carbon_rules_do_not_treat_missing_quality_flag_as_invalid() -> None:
+    registry = default_rule_registry()
+    context = RuleContext(
+        dataset_id="carbon-a",
+        output_version="v1",
+        data_type="carbon",
+        product_type="sif",
+        repository=_RowsRepository(
+            ("output_id", "source_asset_id", "attributes"),
+            [
+                ("index-missing-flag", "asset-1", {"observation_id": "obs-1", "center_lon": 116, "center_lat": 40, "xco2": 1.25}),
+                (
+                    "index-null-flag",
+                    "asset-1",
+                    {"observation_id": "obs-2", "center_lon": 116, "center_lat": 40, "xco2": 0.25, "quality_flag": None},
+                ),
+            ],
+        ),
+        object_reader=None,
+    )
+
+    for code in ("carbon_schema", "carbon_coordinates", "carbon_sif_range"):
+        rule = registry.get(code)
+        assert rule is not None
+        assert list(rule.evaluate(context)) == []
+
+
+class _StreamingCursor:
+    description = tuple(SimpleNamespace(name=name) for name in ("output_id", "source_asset_id", "attributes"))
+
+    def __init__(self, repository: "_StreamingRepository") -> None:
+        self.repository = repository
+        self.offset = 0
+        self.closed = False
+
+    def __enter__(self) -> "_StreamingCursor":
+        return self
+
+    def __exit__(self, *_args: object) -> None:
+        self.closed = True
+
+    def execute(self, sql: str, params: tuple[object, ...]) -> None:
+        self.repository.executions.append((sql, params))
+
+    def fetchmany(self, size: int) -> list[dict[str, object]]:
+        self.repository.fetch_sizes.append(size)
+        batch = self.repository.rows[self.offset : self.offset + size]
+        self.offset += len(batch)
+        return batch
+
+
+class _StreamingRepository:
+    def __init__(self, rows: list[dict[str, object]]) -> None:
+        self.rows = rows
+        self.executions: list[tuple[str, tuple[object, ...]]] = []
+        self.fetch_sizes: list[int] = []
+        self.cursors: list[_StreamingCursor] = []
+
+    def cursor(self, **_kwargs: object) -> _StreamingCursor:
+        cursor = _StreamingCursor(self)
+        self.cursors.append(cursor)
+        return cursor
+
+
+def _carbon_stream_context(rows: list[dict[str, object]], *, product_type: str = "xco2"):
+    repository = _StreamingRepository(rows)
+    context = RuleContext(
+        dataset_id="carbon-a",
+        output_version="v1",
+        data_type="carbon",
+        product_type=product_type,
+        repository=repository,
+        object_reader=None,
+    )
+    return context, repository
+
+
+def test_carbon_rules_use_one_bounded_stream_for_independent_findings(monkeypatch) -> None:
+    monkeypatch.setattr(quality_rules, "_CARBON_INDEX_FETCH_SIZE", 2)
+    rows = [
+        {
+            "output_id": "index-1",
+            "source_asset_id": "asset-1",
+            "attributes": {"observation_id": "obs-1", "center_lon": 181, "center_lat": 0, "xco2": 1200},
+        },
+        {
+            "output_id": "index-2",
+            "source_asset_id": "asset-1",
+            "attributes": {"observation_id": "obs-2", "center_lon": 116, "center_lat": 40, "xco2": 417},
+        },
+        {
+            "output_id": "index-3",
+            "source_asset_id": "asset-1",
+            "attributes": {"observation_id": "obs-3", "center_lon": None, "center_lat": 40, "xco2": 418},
+        },
+    ]
+    context, repository = _carbon_stream_context(rows)
+
+    events = list(evaluate_carbon_index_rules(
+        context, ("carbon_schema", "carbon_coordinates", "carbon_xco2_range"),
+    ))
+
+    assert len(repository.executions) == 1
+    assert "FROM partition_indexes" in repository.executions[0][0]
+    assert repository.fetch_sizes == [2, 2, 2]
+    assert repository.cursors[0].closed is True
+    assert {code for code, _finding in events} == {"carbon_coordinates", "carbon_xco2_range"}
+    assert [(code, finding.index_id, finding.error_code) for code, finding in events] == [
+        ("carbon_coordinates", "index-1", "invalid_coordinates"),
+        ("carbon_xco2_range", "index-1", "xco2_out_of_range"),
+        ("carbon_coordinates", "index-3", "invalid_coordinates"),
+    ]
+
+
+def test_carbon_sif_range_keeps_product_units_and_fill_distinct() -> None:
+    rule = default_rule_registry().get("carbon_sif_range")
+    assert rule is not None
+    context = RuleContext(
+        dataset_id="carbon-sif",
+        output_version="v1",
+        data_type="carbon",
+        product_type="sif",
+        repository=_RowsRepository(
+            ("output_id", "source_asset_id", "attributes"),
+            [
+                (
+                    "index-oco2",
+                    "asset-1",
+                    {
+                        "satellite": "OCO-2",
+                        "observation_id": "obs-1",
+                        "center_lon": 116,
+                        "center_lat": 40,
+                        "xco2": 8.0,
+                        "metadata_json": json.dumps({
+                            "measurement_values": {"SIF_740nm": 8.0, "Daily_SIF_740nm": -6.0},
+                            "measurement_units": {"SIF_740nm": "W/m^2/sr/\u00b5m"},
+                        }),
+                    },
+                ),
+                (
+                    "index-tropomi",
+                    "asset-1",
+                    {
+                        "satellite": "Sentinel-5P/TROPOMI",
+                        "observation_id": "obs-2",
+                        "center_lon": 116,
+                        "center_lat": 40,
+                        "xco2": -2.1,
+                        "metadata_json": json.dumps({
+                            "measurement_values": {
+                                "SIF_743": 9.96921e36,
+                                "SIF_735": -2.1,
+                            },
+                            "measurement_units": {
+                                "SIF_743": "mW/m2/sr/nm",
+                                "SIF_735": "mW/m2/sr/nm",
+                            },
+                        }),
+                    },
+                ),
+                (
+                    "index-tropomi-bad",
+                    "asset-1",
+                    {
+                        "satellite": "TROPOMI",
+                        "observation_id": "obs-3",
+                        "center_lon": 116,
+                        "center_lat": 40,
+                        "xco2": 12.0,
+                        "metadata_json": json.dumps({
+                            "measurement_values": {
+                                "SIF_743": 12.0,
+                                "SIF_735": 1.0,
+                            },
+                        }),
+                    },
+                ),
+            ],
+        ),
+        object_reader=None,
+    )
+
+    findings = list(rule.evaluate(context))
+
+    assert [(finding.index_id, finding.context["measurement_name"]) for finding in findings] == [
+        ("index-tropomi-bad", "SIF_743"),
+    ]
+    assert findings[0].context["expected_range"] == [-10.0, 10.0]
+
+
+def test_carbon_group_respects_rule_selectability_and_cancellation() -> None:
+    rows = [
+        {
+            "output_id": "index-1",
+            "source_asset_id": "asset-1",
+            "attributes": {"observation_id": "obs-1", "center_lon": 181, "center_lat": 0, "xco2": 6.0},
+        },
+    ]
+    context, repository = _carbon_stream_context(rows, product_type="sif")
+
+    selected = list(evaluate_carbon_index_rules(context, ("carbon_sif_range",)))
+    assert [code for code, _finding in selected] == ["carbon_sif_range"]
+    assert len(repository.executions) == 1
+    assert repository.cursors[0].closed is True
+
+    context, repository = _carbon_stream_context(rows, product_type="sif")
+    events = evaluate_carbon_index_rules(context, ("carbon_schema", "carbon_coordinates", "carbon_sif_range"))
+    first = next(events)
+    assert first[0] == "carbon_coordinates"
+    assert repository.cursors[0].closed is False
+    events.close()
+    assert repository.cursors[0].closed is True
