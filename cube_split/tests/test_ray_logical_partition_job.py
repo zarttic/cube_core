@@ -10,15 +10,19 @@ from pathlib import Path
 from types import SimpleNamespace
 
 import pytest
+from cube_web.services.partition_contracts import OutputIdentity, make_output_id
 from grid_core.app.core.enums import BoundaryType
 from grid_core.sdk import CubeEncoderSDK
-
-from cube_web.services.partition_contracts import OutputIdentity, make_output_id
 
 import cube_split.jobs.ray_logical_chunk_job as logical_chunk_job
 from cube_split.jobs.cancellation import shutdown_ray_if_needed
 from cube_split.jobs.logical_chunk_checkpoint import build_checkpoint_record, chunk_input_fingerprint
-from cube_split.jobs.logical_chunk_codec import compress_logical_chunk, logical_chunk_id, logical_chunk_id_for_value, serialize_logical_chunk_rows
+from cube_split.jobs.logical_chunk_codec import (
+    compress_logical_chunk,
+    logical_chunk_id,
+    logical_chunk_id_for_value,
+    serialize_logical_chunk_rows,
+)
 from cube_split.jobs.ray_logical_chunk_job import (
     _parse_utc_timestamp,
     _persist_chunk_rows,

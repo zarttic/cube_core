@@ -17,7 +17,6 @@ import json
 import sys
 
 import psycopg
-
 from cube_split.runtime_config import postgres_dsn
 
 BASELINE_TABLES = [
@@ -258,8 +257,8 @@ def delete_pair_objects(pairs: list[dict]) -> dict:
         prefixes.append(prefix if prefix.endswith("/") else f"{prefix}/")
     if not prefixes:
         return {"objects_removed": 0, "prefixes": []}
-    from minio import Minio
     from cube_split.runtime_config import minio_settings
+    from minio import Minio
 
     settings = minio_settings()
     client = Minio(settings.endpoint, access_key=settings.access_key, secret_key=settings.secret_key, secure=settings.secure)

@@ -9,11 +9,11 @@ from types import SimpleNamespace
 import numpy as np
 import pytest
 import rasterio
+from cube_split.jobs import ray_partition_core
 from netCDF4 import Dataset
 from rasterio.transform import from_origin
 
 import cube_web.services.quality_object_reader as quality_object_reader_module
-from cube_split.jobs import ray_partition_core
 from cube_web.jobs.postprocess_source_identity import DirectSourceReader
 from cube_web.services.quality_object_reader import AssetInspection, QualityObjectReader
 
