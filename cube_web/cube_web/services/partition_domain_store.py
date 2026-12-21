@@ -63,6 +63,26 @@ _PUBLIC_TILE_COLUMNS = (
     "space_code, topology_code, time_bucket, tile_uri, tile_kind, bbox, width, height, byte_size, checksum, status, created_at"
 )
 
+_COPY_BATCH_SIZE = 512
+
+_OUTPUT_INSERT_COLUMNS: dict[str, tuple[str, ...]] = {
+    "grid_cells": (
+        "output_id", "dataset_id", "output_version", "grid_type", "grid_level", "grid_level_name",
+        "space_code", "topology_code", "bbox", "geometry", "tile_count", "index_count",
+    ),
+    "tiles": (
+        "output_id", "dataset_id", "output_version", "source_asset_id", "band_code", "grid_type",
+        "grid_level", "grid_level_name", "space_code", "topology_code", "time_bucket", "tile_uri",
+        "tile_kind", "bbox", "width", "height", "byte_size", "checksum", "status",
+    ),
+    "indexes": (
+        "output_id", "dataset_id", "output_version", "tile_output_id", "source_asset_id",
+        "band_code", "acquisition_time", "time_bucket", "grid_type", "grid_level", "grid_level_name",
+        "topology_code", "space_code", "st_code", "window_col_off", "window_row_off",
+        "window_width", "window_height", "value_ref_uri", "attributes",
+    ),
+}
+
 
 def _direct_write_counts(chunks: tuple[Any, ...]) -> dict[str, int] | None:
     """Sum the per-table inserted counts reported by direct-writing Ray workers.
@@ -1009,38 +1029,63 @@ class OpenGaussPartitionDomainStore(InMemoryPartitionDomainStore):
         *,
         table: str,
         columns: tuple[str, ...],
-        rows: list[tuple[Any, ...]],
+        rows: Any,
         key_columns: tuple[str, ...],
+        dedupe_batch_size: int | None = None,
     ) -> None:
-        """Bulk-insert immutable rows: COPY into a temp table, then one set-based INSERT.
+        """Stream rows through COPY into one temp table, then one set-based INSERT.
 
-        OpenGauss MERGE plans cost roughly one statement per batch; streaming the
-        rows through COPY and doing a single INSERT ... WHERE NOT EXISTS measured
-        about six times faster for the large entity/carbon outputs.
+        The target key is unique, so adjacent spatial shards or merged scenes can
+        emit the same row id.  Sequence/batch columns reproduce the previous
+        per-batch dedupe (last occurrence in the earliest batch for that key), while
+        ``WHERE NOT EXISTS`` keeps any row that already exists in the target.
+        Keeping the temp table for the whole result replaces the old repeated
+        CREATE/COPY/anti-join/DROP cycle every 5000 rows.  Rows are pulled in
+        bounded batches outside the COPY context so a lazy row source may safely
+        query the same connection between yields (for example chunk status updates).
         """
-        if not rows:
+        iterator = iter(rows)
+        try:
+            first = next(iterator)
+        except StopIteration:
             return
-        key_positions = tuple(columns.index(column) for column in key_columns)
-        # Adjacent spatial shards may emit the same boundary cell; the target key
-        # is unique, so keep the last occurrence exactly like the previous MERGE.
-        deduplicated: dict[tuple[Any, ...], tuple[Any, ...]] = {}
-        for row in rows:
-            deduplicated[tuple(row[position] for position in key_positions)] = row
-        unique_rows = list(deduplicated.values())
+        if dedupe_batch_size is not None and dedupe_batch_size < 1:
+            raise ValueError("dedupe_batch_size must be positive")
         names = ", ".join(columns)
+        key_names = ", ".join(key_columns)
         temp = f"tmp_copy_{table}_{uuid.uuid4().hex[:10]}"
         predicate = " AND ".join(f"target.{column} = incoming.{column}" for column in key_columns)
         cursor = connection.cursor()
         try:
             # Types come from the target without copying constraints or defaults.
-            self._execute(cursor, f"CREATE TEMP TABLE {temp} AS SELECT {names} FROM {table} WHERE 1 = 0")
-            with cursor.copy(f"COPY {temp} ({names}) FROM STDIN") as copy:
-                for row in unique_rows:
-                    copy.write_row(row)
             self._execute(
                 cursor,
-                f"INSERT INTO {table} ({names}) SELECT {names} FROM {temp} incoming "
-                f"WHERE NOT EXISTS (SELECT 1 FROM {table} target WHERE {predicate})",
+                f"CREATE TEMP TABLE {temp} AS SELECT {names}, 0::bigint AS __seq, "
+                f"0::bigint AS __batch FROM {table} WHERE 1 = 0",
+            )
+            pending: list[tuple[Any, ...]] = [first]
+            sequence = 0
+            exhausted = False
+            while pending or not exhausted:
+                while len(pending) < _COPY_BATCH_SIZE and not exhausted:
+                    try:
+                        pending.append(next(iterator))
+                    except StopIteration:
+                        exhausted = True
+                if not pending:
+                    break
+                with cursor.copy(f"COPY {temp} ({names}, __seq, __batch) FROM STDIN") as copy:
+                    for row in pending:
+                        sequence += 1
+                        batch = (sequence - 1) // dedupe_batch_size if dedupe_batch_size else 0
+                        copy.write_row((*row, sequence, batch))
+                pending = []
+            self._execute(
+                cursor,
+                f"INSERT INTO {table} ({names}) SELECT {names} FROM ("
+                f"SELECT DISTINCT ON ({key_names}) {names}, __seq, __batch FROM {temp} "
+                f"ORDER BY {key_names}, __batch ASC, __seq DESC"
+                f") incoming WHERE NOT EXISTS (SELECT 1 FROM {table} target WHERE {predicate})",
             )
         finally:
             try:
@@ -1520,6 +1565,75 @@ class OpenGaussPartitionDomainStore(InMemoryPartitionDomainStore):
                     (dataset_id, version, dataset_id, version, "indexes"))
             if hasattr(connection, "commit"):
                 connection.commit()
+
+    def _output_insert_rows(self, connection: Any, result: "PartitionDatasetResult", noun: str):
+        """Yield target-table tuples for one inline result without copying nested maps."""
+        grid_type = _field(result, "grid_type")
+        grid_level = _field(result, "requested_grid_level")
+        dataset_id = str(_field(result, "dataset_id"))
+        version = str(_field(result, "output_version"))
+        for row in self._result_rows(connection, result, noun):
+            payload = row if isinstance(row, dict) else _value(row)
+            if noun == "grid_cells":
+                yield (
+                    payload.get("output_id"),
+                    dataset_id,
+                    version,
+                    payload.get("grid_type", grid_type),
+                    payload.get("grid_level", grid_level),
+                    str(payload.get("grid_level", grid_level)),
+                    payload.get("space_code", ""),
+                    payload.get("topology_code"),
+                    json.dumps(payload.get("bbox")),
+                    json.dumps(payload.get("geometry")),
+                    payload.get("tile_count", 0),
+                    payload.get("index_count", 0),
+                )
+            elif noun == "tiles":
+                yield (
+                    payload.get("output_id"),
+                    dataset_id,
+                    version,
+                    payload.get("source_asset_id", ""),
+                    payload.get("band_code", ""),
+                    payload.get("grid_type", grid_type),
+                    payload.get("grid_level", grid_level),
+                    str(payload.get("grid_level", grid_level)),
+                    payload.get("space_code", ""),
+                    payload.get("topology_code"),
+                    payload.get("time_bucket", ""),
+                    payload.get("tile_uri", payload.get("value_ref_uri", "s3://")),
+                    payload.get("tile_kind", "logical_reference"),
+                    json.dumps(payload.get("bbox")),
+                    payload.get("width"),
+                    payload.get("height"),
+                    payload.get("byte_size"),
+                    payload.get("checksum"),
+                    payload.get("status", "ready"),
+                )
+            else:
+                yield (
+                    payload.get("output_id"),
+                    dataset_id,
+                    version,
+                    payload.get("tile_output_id"),
+                    payload.get("source_asset_id", ""),
+                    payload.get("band_code", ""),
+                    payload.get("acquisition_time"),
+                    payload.get("time_bucket", ""),
+                    payload.get("grid_type", grid_type),
+                    payload.get("grid_level", grid_level),
+                    str(payload.get("grid_level", grid_level)),
+                    payload.get("topology_code"),
+                    payload.get("space_code", ""),
+                    payload.get("st_code", ""),
+                    payload.get("window_col_off"),
+                    payload.get("window_row_off"),
+                    payload.get("window_width"),
+                    payload.get("window_height"),
+                    payload.get("value_ref_uri", payload.get("tile_uri", "s3://")),
+                    json.dumps(payload.get("attributes", {})),
+                )
 
     def _result_rows(self, connection: Any, result: "PartitionDatasetResult", noun: str):
         chunks = tuple(_field(result, "chunks", ()))
@@ -2071,88 +2185,14 @@ class OpenGaussPartitionDomainStore(InMemoryPartitionDomainStore):
                 raise RuntimeError(f"output version is not staging: {output.get('status')}")
             # Entity indexes may reference their tile, so honor the FK insertion order.
             for noun in ("grid_cells", "tiles", "indexes"):
-                pending: list[tuple[Any, ...]] = []
-                column_names: tuple[str, ...] | None = None
-                for row in self._result_rows(connection, result, noun):
-                    payload = _value(row)
-                    values: tuple[Any, ...]
-                    if noun == "grid_cells":
-                        columns = (
-                            "output_id,dataset_id,output_version,grid_type,grid_level,grid_level_name,space_code,topology_code,"
-                            "bbox,geometry,tile_count,index_count"
-                        )
-                        values = (
-                            payload.get("output_id"),
-                            dataset_id,
-                            version,
-                            payload.get("grid_type", _field(result, "grid_type")),
-                            payload.get("grid_level", _field(result, "requested_grid_level")),
-                            str(payload.get("grid_level", _field(result, "requested_grid_level"))),
-                            payload.get("space_code", ""),
-                            payload.get("topology_code"),
-                            json.dumps(payload.get("bbox")),
-                            json.dumps(payload.get("geometry")),
-                            payload.get("tile_count", 0),
-                            payload.get("index_count", 0),
-                        )
-                    elif noun == "tiles":
-                        columns = "output_id,dataset_id,output_version,source_asset_id,band_code,grid_type,grid_level,grid_level_name,space_code,topology_code,time_bucket,tile_uri,tile_kind,bbox,width,height,byte_size,checksum,status"
-                        values = (
-                            payload.get("output_id"),
-                            dataset_id,
-                            version,
-                            payload.get("source_asset_id", ""),
-                            payload.get("band_code", ""),
-                            payload.get("grid_type", _field(result, "grid_type")),
-                            payload.get("grid_level", _field(result, "requested_grid_level")),
-                            str(payload.get("grid_level", _field(result, "requested_grid_level"))),
-                            payload.get("space_code", ""),
-                            payload.get("topology_code"),
-                            payload.get("time_bucket", ""),
-                            payload.get("tile_uri", payload.get("value_ref_uri", "s3://")),
-                            payload.get("tile_kind", "logical_reference"),
-                            json.dumps(payload.get("bbox")),
-                            payload.get("width"),
-                            payload.get("height"),
-                            payload.get("byte_size"),
-                            payload.get("checksum"),
-                            payload.get("status", "ready"),
-                        )
-                    else:
-                        columns = "output_id,dataset_id,output_version,tile_output_id,source_asset_id,band_code,acquisition_time,time_bucket,grid_type,grid_level,grid_level_name,topology_code,space_code,st_code,window_col_off,window_row_off,window_width,window_height,value_ref_uri,attributes"
-                        values = (
-                            payload.get("output_id"),
-                            dataset_id,
-                            version,
-                            payload.get("tile_output_id"),
-                            payload.get("source_asset_id", ""),
-                            payload.get("band_code", ""),
-                            payload.get("acquisition_time"),
-                            payload.get("time_bucket", ""),
-                            payload.get("grid_type", _field(result, "grid_type")),
-                            payload.get("grid_level", _field(result, "requested_grid_level")),
-                            str(payload.get("grid_level", _field(result, "requested_grid_level"))),
-                            payload.get("topology_code"),
-                            payload.get("space_code", ""),
-                            payload.get("st_code", ""),
-                            payload.get("window_col_off"),
-                            payload.get("window_row_off"),
-                            payload.get("window_width"),
-                            payload.get("window_height"),
-                            payload.get("value_ref_uri", payload.get("tile_uri", "s3://")),
-                            json.dumps(payload.get("attributes", {})),
-                        )
-                    column_names = tuple(columns.split(","))
-                    pending.append(values)
-                    if len(pending) >= 5000:
-                        self._copy_insert_many(
-                            connection, table=f"partition_{noun}", columns=column_names, rows=pending, key_columns=("output_id",),
-                        )
-                        pending = []
-                if pending and column_names is not None:
-                    self._copy_insert_many(
-                        connection, table=f"partition_{noun}", columns=column_names, rows=pending, key_columns=("output_id",),
-                    )
+                self._copy_insert_many(
+                    connection,
+                    table=f"partition_{noun}",
+                    columns=_OUTPUT_INSERT_COLUMNS[noun],
+                    rows=self._output_insert_rows(connection, result, noun),
+                    key_columns=("output_id",),
+                    dedupe_batch_size=5000,
+                )
             count_rows = self._fetchall(
                 connection,
                 "SELECT "

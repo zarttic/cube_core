@@ -754,3 +754,37 @@ def test_carbon_worker_streams_and_stages_many_findings_with_consistent_counts(m
     assert completed[0].finding_count == 1200
     assert completed[0].warning_count == 1200
     assert completed[0].error_count == 0
+
+
+def test_write_findings_persists_bounded_batches_in_order(monkeypatch) -> None:
+    from cube_web.services import quality_worker as worker
+
+    monkeypatch.setattr(worker, "ERROR_BATCH_SIZE", 3)
+    findings = tuple(
+        QualityFinding(error_code=f"code-{index}", message=f"message-{index}", index_id=f"index-{index}")
+        for index in range(7)
+    )
+    heartbeats = 0
+    written: list[list[str | None]] = []
+
+    def heartbeat(*_args, **_kwargs) -> bool:
+        nonlocal heartbeats
+        heartbeats += 1
+        return True
+
+    def write(_tx, *, quality_run_id, errors) -> None:
+        assert quality_run_id
+        written.append([error.index_id for error in errors])
+
+    monkeypatch.setattr(worker, "heartbeat_quality_run", heartbeat)
+    monkeypatch.setattr(worker, "write_quality_error_batch", write)
+    lease = QualityLease(uuid4(), "quality-worker", 1)
+
+    worker._write_findings(None, lease=lease, rule_code="rule", findings=findings)
+
+    assert written == [
+        ["index-0", "index-1", "index-2"],
+        ["index-3", "index-4", "index-5"],
+        ["index-6"],
+    ]
+    assert heartbeats == 3

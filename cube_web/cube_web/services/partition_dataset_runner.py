@@ -140,7 +140,7 @@ def _carbon_ray_cpu_capacity(ray: Any | None) -> float | None:
 
 def _carbon_max_in_flight(worker_container_limit: int | None, *, ray: Any | None = None) -> int:
     """Resolve the bounded in-flight queue width from env, Worker limit and cluster CPU."""
-    from cube_split.jobs.dispatch_limits import dispatch_slot_limit
+    from cube_split.jobs.dispatch_limits import dispatch_slot_grant, dispatch_slot_limit
 
     try:
         explicit_limit = int(worker_container_limit or 0)
@@ -158,6 +158,11 @@ def _carbon_max_in_flight(worker_container_limit: int | None, *, ray: Any | None
     else:
         budget = DEFAULT_CARBON_MAX_IN_FLIGHT
     budget = max(1, min(budget, DEFAULT_CARBON_MAX_IN_FLIGHT_CAP))
+    if dispatch_slot_grant() is not None:
+        # A durable dispatch grant is the hard Worker cap. Keep issuing up to
+        # that demand while KubeRay scales out instead of stalling on the
+        # instantaneous cluster CPU snapshot.
+        return dispatch_slot_limit(max(1, budget))
     cpu_capacity = _carbon_ray_cpu_capacity(ray)
     if cpu_capacity is not None and cpu_capacity > 0.0:
         budget = min(budget, max(1, int(math.floor(cpu_capacity))))
@@ -192,13 +197,186 @@ def _is_retryable_carbon_error(exc: BaseException) -> bool:
     return True
 
 
+def _carbon_slice_bounds(value: dict[str, Any], dataset: dict[str, Any]) -> tuple[int, int] | None:
+    """Parse the optional top-level ``_carbon_slice=(start, stop)`` worker range."""
+    raw = value.get("_carbon_slice")
+    if raw is None:
+        return None
+    if len(dataset.get("assets") or []) != 1:
+        raise ValueError("_carbon_slice requires a single-asset carbon payload")
+    if isinstance(raw, dict):
+        start = raw.get("start_index", raw.get("start"))
+        stop = raw.get("stop_index", raw.get("stop"))
+    elif isinstance(raw, (list, tuple)) and len(raw) == 2:
+        start, stop = raw
+    else:
+        raise ValueError("_carbon_slice must be a (start, stop) pair")
+    if isinstance(start, bool) or isinstance(stop, bool):
+        raise ValueError("_carbon_slice bounds must be integers")
+    try:
+        start_index = int(start)
+        stop_index = int(stop)
+    except (TypeError, ValueError):
+        raise ValueError("_carbon_slice bounds must be integers") from None
+    if start_index < 0 or stop_index < start_index:
+        raise ValueError("_carbon_slice must satisfy 0 <= start <= stop")
+    return start_index, stop_index
+
+
+def _carbon_verified_local_source(
+    *,
+    asset: dict[str, Any],
+    client: Any,
+    timing: TimingRecorder,
+) -> tuple[Path, str, str, int]:
+    """Download and checksum one loader-owned carbon source with existing cache semantics."""
+    from cube_split.jobs.ray_partition_core import cache_source_cog
+
+    source_uri = str(asset["source_uri"])
+    parsed = urlparse(source_uri)
+    if parsed.scheme != "s3" or not parsed.netloc:
+        raise ValueError("normalized carbon source must use an accessible MinIO bucket")
+    source_format = str(asset["source_format"])
+    suffix = Path(parsed.path).suffix.lower()
+    allowed_suffixes = {
+        "netcdf": {".nc", ".nc4"},
+        "hdf5": {".h5", ".hdf", ".hdf5"},
+        "sif": {".sif"},
+    }
+    if suffix not in allowed_suffixes.get(source_format, set()):
+        raise ValueError(f"carbon source suffix {suffix!r} does not match source_format={source_format!r}")
+    cache_metrics: dict[str, Any] = {}
+    with timing.phase("source.cache"):
+        local_path = cache_source_cog(
+            source_uri,
+            Path("/tmp/cube_split_source_cache") / "loader",
+            client,
+            parsed.netloc,
+            metrics=cache_metrics,
+        )
+    timing.add_phase("source.download", float(cache_metrics.get("download_elapsed_sec") or 0.0))
+    timing.add_counter("source_cache_hit_count" if cache_metrics.get("cache_hit") else "source_cache_miss_count")
+    with timing.phase("source.checksum"):
+        actual_source_checksum, source_size, checksum_cache_hit = _sha256_file_cached(local_path)
+    timing.add_counter("source_checksum_cache_hit_count" if checksum_cache_hit else "source_checksum_cache_miss_count")
+    if actual_source_checksum != asset["checksum"]:
+        raise ValueError("carbon source checksum does not match the strict loader contract")
+    return local_path, source_uri, actual_source_checksum, source_size
+
+
+def _load_carbon_asset_observations(
+    local_path: Path,
+    *,
+    product_type: str,
+    source_uri: str,
+    remaining_observations: int | None,
+    carbon_slice: tuple[int, int] | None,
+) -> list[Any]:
+    """Load an asset fully or only its half-open raw-row slice within the row budget."""
+    if carbon_slice is not None:
+        from cube_split.partition.carbon import load_carbon_observation_slice
+
+        start_index, stop_index = carbon_slice
+        if remaining_observations is not None:
+            stop_index = min(stop_index, remaining_observations)
+        if start_index >= stop_index:
+            return []
+        return load_carbon_observation_slice(
+            local_path,
+            start_index,
+            stop_index,
+            product_type=product_type,
+            source_uri=source_uri,
+        )
+    from cube_split.partition.carbon import load_observations_from_file
+
+    return load_observations_from_file(
+        local_path,
+        max_observations=remaining_observations,
+        product_type=product_type,
+        source_uri=source_uri,
+    )
+
+
+def _locate_carbon_addresses(
+    sdk: Any,
+    *,
+    grid_type: str,
+    grid_level: int,
+    observations: list[Any],
+) -> list[Any]:
+    """Batch-locate every observation address with one SDK call."""
+    points = [[observation.lon, observation.lat] for observation in observations]
+    return sdk.locate_space_codes(grid_type, grid_level, points)
+
+
+def _carbon_generic_sif_row(
+    observation: Any,
+    config: Any,
+    *,
+    product_type: str,
+    address: Any,
+    time_bucket: str,
+    st_code: str,
+    selected_value: float,
+) -> dict[str, Any]:
+    """Build the generic legacy SIF row without serializing metadata twice."""
+    from cube_split.partition.carbon import _footprint_geojson
+
+    return {
+        "data_type": "carbon",
+        "satellite": observation.satellite,
+        "product_type": product_type,
+        "observation_id": observation.observation_id,
+        "acq_time": observation.acq_time,
+        "time_bucket": time_bucket,
+        "grid_type": config.grid_type,
+        "grid_level": int(address.grid_level),
+        "space_code": address.space_code,
+        "st_code": st_code,
+        "xco2": selected_value,
+        "quality_flag": observation.quality_flag,
+        "center_lon": float(observation.lon),
+        "center_lat": float(observation.lat),
+        "footprint_geojson": _footprint_geojson(observation),
+        "source_uri": observation.source_uri,
+        "source_index": observation.source_index,
+        "metadata_json": json.dumps(dict(observation.metadata), ensure_ascii=False),
+    }
+
+
+def _generate_carbon_st_codes(
+    sdk: Any,
+    *,
+    grid_type: str,
+    grid_level: int,
+    time_granularity: str,
+    addresses: list[Any],
+    timestamps: list[Any],
+) -> list[str]:
+    """Batch-encode ST codes once per observation and reuse them across bands."""
+    return sdk.generate_st_codes(
+        grid_type=grid_type,
+        grid_level=grid_level,
+        space_codes=[address.space_code for address in addresses],
+        timestamps=timestamps,
+        time_granularity=time_granularity,
+    )
+
+
 def _execute_carbon_dataset_payload(value: dict[str, Any]) -> dict[str, Any]:
     """Partition one loader-owned carbon dataset inside a Ray worker."""
     import socket
 
     from cube_split import runtime_config as worker_runtime_config
-    from cube_split.jobs.ray_partition_core import cache_source_cog
-    from cube_split.partition.carbon import CarbonPartitionConfig, load_observations_from_file, partition_observation
+    from cube_split.partition.carbon import (
+        CarbonPartitionConfig,
+        _partition_observation_row,
+        _parse_time,
+        _select_measurement,
+        _time_bucket_from_datetime,
+        normalize_carbon_product_type,
+    )
     from grid_core.sdk import CubeEncoderSDK
     from minio import Minio
 
@@ -219,6 +397,8 @@ def _execute_carbon_dataset_payload(value: dict[str, Any]) -> dict[str, Any]:
     requested_grid_level = int(value["requested_grid_level"])
     entity = grid_type == "isea4h"
     product_type = str(dataset.get("product_type") or "xco2")
+    carbon_slice = _carbon_slice_bounds(value, dataset)
+    slice_start = 0 if carbon_slice is None else carbon_slice[0]
     timing = TimingRecorder("carbon_worker")
     timing.set_attribute("worker_hostname", socket.gethostname())
     timing.set_attribute("grid_type", grid_type)
@@ -239,135 +419,156 @@ def _execute_carbon_dataset_payload(value: dict[str, Any]) -> dict[str, Any]:
     for asset in dataset["assets"]:
         if remaining_observations == 0:
             break
-        source_uri = str(asset["source_uri"])
-        parsed = urlparse(source_uri)
-        if parsed.scheme != "s3" or not parsed.netloc:
-            raise ValueError("normalized carbon source must use an accessible MinIO bucket")
-        source_format = str(asset["source_format"])
-        suffix = Path(parsed.path).suffix.lower()
-        allowed_suffixes = {
-            "netcdf": {".nc", ".nc4"},
-            "hdf5": {".h5", ".hdf", ".hdf5"},
-            "sif": {".sif"},
-        }
-        if suffix not in allowed_suffixes.get(source_format, set()):
-            raise ValueError(f"carbon source suffix {suffix!r} does not match source_format={source_format!r}")
-        cache_metrics: dict[str, Any] = {}
-        with timing.phase("source.cache"):
-            local_path = cache_source_cog(
-                source_uri,
-                Path("/tmp/cube_split_source_cache") / "loader",
-                client,
-                parsed.netloc,
-                metrics=cache_metrics,
-            )
-        timing.add_phase("source.download", float(cache_metrics.get("download_elapsed_sec") or 0.0))
-        timing.add_counter("source_cache_hit_count" if cache_metrics.get("cache_hit") else "source_cache_miss_count")
-        with timing.phase("source.checksum"):
-            actual_source_checksum, source_size, checksum_cache_hit = _sha256_file_cached(local_path)
-        timing.add_counter("source_checksum_cache_hit_count" if checksum_cache_hit else "source_checksum_cache_miss_count")
-        if actual_source_checksum != asset["checksum"]:
-            raise ValueError("carbon source checksum does not match the strict loader contract")
+        local_path, source_uri, actual_source_checksum, source_size = _carbon_verified_local_source(
+            asset=asset,
+            client=client,
+            timing=timing,
+        )
         with timing.phase("carbon.observation_load"):
-            observations = load_observations_from_file(
+            observations = _load_carbon_asset_observations(
                 local_path,
-                max_observations=remaining_observations,
                 product_type=product_type,
                 source_uri=source_uri,
+                remaining_observations=remaining_observations,
+                carbon_slice=carbon_slice,
             )
         remaining_observations = _consume_observation_budget(remaining_observations, len(observations))
         timing.add_counter("observation_count", len(observations))
         bands = [band for band in dataset["bands"] if band["source_asset_id"] == asset["source_asset_id"]]
         asset_cell_keys: set[tuple[str, int, str | None]] = set()
-        for ordinal, observation in enumerate(observations):
-            with timing.phase("grid.locate"):
-                address = sdk.locate(
-                    grid_type=grid_type,
-                    requested_grid_level=requested_grid_level,
-                    point=[observation.lon, observation.lat],
-                )
+        if not observations:
+            continue
+
+        with timing.phase("grid.locate"):
+            addresses = _locate_carbon_addresses(
+                sdk,
+                grid_type=grid_type,
+                grid_level=requested_grid_level,
+                observations=observations,
+            )
+        with timing.phase("carbon.partition_observation"):
+            timestamps = [_parse_time(observation.acq_time) for observation in observations]
+            st_codes = _generate_carbon_st_codes(
+                sdk,
+                grid_type=grid_type,
+                grid_level=requested_grid_level,
+                time_granularity=config.time_granularity,
+                addresses=addresses,
+                timestamps=timestamps,
+            )
+        normalized_product_type = normalize_carbon_product_type(config.product_type)
+        generic_sif = any(_is_generic_sif_band(product_type, str(band["band_code"])) for band in bands)
+        new_cells: list[tuple[tuple[str, int, str | None], Any]] = []
+        seen_cell_keys: set[tuple[str, int, str | None]] = set()
+        for address in addresses:
             cell_key = (address.space_code, int(address.grid_level), address.topology_code)
-            _record_asset_cell(asset_cell_keys, cell_key, int(value["max_cells_per_asset"]))
-            timing.add_counter("grid_cell_count")
-            if cell_key in cells:
+            if cell_key in geometry_cache or cell_key in seen_cell_keys:
+                continue
+            seen_cell_keys.add(cell_key)
+            new_cells.append((cell_key, address))
+        if new_cells:
+            with timing.phase("grid.geometry"):
+                for cell_key, address in new_cells:
+                    geometry = sdk.code_to_geometry(address=address)
+                    geometry_cache[cell_key] = (geometry, _geometry_bbox(geometry))
+        timing.add_counter("grid_cell_count", len(observations))
+        with timing.phase("carbon.measurement_partition"):
+            for ordinal, (observation, address, timestamp, st_code) in enumerate(
+                zip(observations, addresses, timestamps, st_codes, strict=True)
+            ):
+                cell_key = (address.space_code, int(address.grid_level), address.topology_code)
+                _record_asset_cell(asset_cell_keys, cell_key, int(value["max_cells_per_asset"]))
                 geometry_bbox = geometry_cache[cell_key]
-                timing.add_counter("grid_geometry_reuse_count")
-            else:
-                geometry = getattr(address, "geometry", None)
-                if not isinstance(geometry, dict):
-                    with timing.phase("grid.geometry"):
-                        geometry = sdk.code_to_geometry(address=address)
-                geometry_bbox = (geometry, _geometry_bbox(geometry))
-                geometry_cache[cell_key] = geometry_bbox
-                cell_identity = OutputIdentity(
-                    dataset_id=dataset["dataset_id"], output_version=value["output_version"], source_asset_id=asset["source_asset_id"],
-                    band_code="_cell", grid_type=grid_type, grid_level=int(address.grid_level), space_code=address.space_code,
-                    topology_code=address.topology_code, time_bucket="_", window_identity="cell",
-                )
-                cells[cell_key] = {
-                    "output_id": make_output_id(cell_identity), "grid_type": grid_type, "grid_level": int(address.grid_level),
-                    "space_code": address.space_code, "topology_code": address.topology_code,
-                    "bbox": geometry_bbox[1], "geometry": geometry_bbox[0],
-                }
-            geometry, bbox = geometry_bbox
-            with timing.phase("carbon.partition_observation"):
-                base_row = partition_observation(observation, config, sdk=sdk, address=address)
-            measurement_values = _finite_measurement_values(observation)
-            source_index = ordinal if observation.source_index is None else int(observation.source_index)
-            # Multiple observations can share a cell and time period.  The stable suffix preserves each raw observation.
-            observation_bucket = f"{base_row['time_bucket']}-{source_index:09d}"
-            for band in bands:
-                band_code = str(band["band_code"])
-                if _is_generic_sif_band(product_type, band_code):
-                    with timing.phase("carbon.measurement_partition"):
+                if cell_key in cells:
+                    timing.add_counter("grid_geometry_reuse_count")
+                else:
+                    cell_identity = OutputIdentity(
+                        dataset_id=dataset["dataset_id"], output_version=value["output_version"], source_asset_id=asset["source_asset_id"],
+                        band_code="_cell", grid_type=grid_type, grid_level=int(address.grid_level), space_code=address.space_code,
+                        topology_code=address.topology_code, time_bucket="_", window_identity="cell",
+                    )
+                    cells[cell_key] = {
+                        "output_id": make_output_id(cell_identity), "grid_type": grid_type, "grid_level": int(address.grid_level),
+                        "space_code": address.space_code, "topology_code": address.topology_code,
+                        "bbox": geometry_bbox[1], "geometry": geometry_bbox[0],
+                    }
+                _, bbox = geometry_bbox
+                generic_selected_value = 0.0
+                if generic_sif:
+                    base_selection = _select_measurement(observation, None)
+                    if base_selection is None:
+                        raise ValueError("carbon observation has no finite value for measurement None")
+                    generic_selected_value = base_selection[1]
+                measurement_values = _finite_measurement_values(observation)
+                source_index = slice_start + ordinal if observation.source_index is None else int(observation.source_index)
+                time_bucket = _time_bucket_from_datetime(timestamp, config.time_granularity)
+                # Multiple observations can share a cell and time period.  The stable suffix preserves each raw observation.
+                observation_bucket = f"{time_bucket}-{source_index:09d}"
+                for band in bands:
+                    band_code = str(band["band_code"])
+                    if _is_generic_sif_band(product_type, band_code):
                         # Generic SIF keeps one legacy sounding row with the full
                         # measurement map; fact ingest expands each measurement.
-                        generic_row = dict(base_row)
-                        generic_row["observation_id"] = observation.observation_id
-                        generic_row["metadata_json"] = json.dumps(dict(observation.metadata), ensure_ascii=False)
-                        row = generic_row
-                else:
-                    if measurement_values is not None and band_code not in measurement_values:
-                        raise ValueError(
-                            f"carbon observation does not contain requested measurement {band_code!r}; "
-                            f"available={sorted(measurement_values)}"
-                        )
-                    with timing.phase("carbon.measurement_partition"):
-                        row = partition_observation(
+                        row = _carbon_generic_sif_row(
                             observation,
                             config,
-                            sdk=sdk,
-                            measurement_name=band_code,
+                            product_type=normalized_product_type,
                             address=address,
+                            time_bucket=time_bucket,
+                            st_code=st_code,
+                            selected_value=generic_selected_value,
                         )
-                identity = OutputIdentity(
-                    dataset_id=dataset["dataset_id"], output_version=value["output_version"], source_asset_id=asset["source_asset_id"],
-                    band_code=band_code, grid_type=grid_type, grid_level=int(address.grid_level), space_code=address.space_code,
-                    topology_code=address.topology_code, time_bucket=observation_bucket,
-                    window_identity=f"observation:{observation.observation_id}:{source_index}",
-                )
-                output_id = make_output_id(identity)
-                tiles.append(
-                    {
-                        "output_id": output_id, "source_asset_id": asset["source_asset_id"], "band_code": band_code,
-                        "grid_type": grid_type, "grid_level": int(address.grid_level), "space_code": address.space_code,
-                        "topology_code": address.topology_code, "time_bucket": observation_bucket,
-                        # A raw observation source is never a generated entity tile.
-                        "tile_uri": source_uri, "tile_kind": "logical_reference",
-                        "bbox": bbox, "byte_size": source_size, "checksum": actual_source_checksum,
-                    }
-                )
-                indexes.append(
-                    {
-                        "output_id": f"{output_id}-index", "tile_output_id": None,
-                        "source_asset_id": asset["source_asset_id"], "band_code": band_code,
-                        "acquisition_time": row["acq_time"], "grid_type": grid_type, "grid_level": int(address.grid_level),
-                        "space_code": address.space_code, "topology_code": address.topology_code, "time_bucket": observation_bucket,
-                        "st_code": row["st_code"], "value_ref_uri": source_uri,
-                        "window_col_off": None, "window_row_off": None, "window_width": None, "window_height": None,
-                        "attributes": _carbon_index_attributes(row, source_index=source_index),
-                    }
-                )
+                    else:
+                        if measurement_values is not None and band_code not in measurement_values:
+                            raise ValueError(
+                                f"carbon observation does not contain requested measurement {band_code!r}; "
+                                f"available={sorted(measurement_values)}"
+                            )
+                        selected = _select_measurement(observation, band_code)
+                        if selected is None:
+                            raise ValueError(
+                                f"carbon observation has no finite value for measurement {band_code!r}"
+                            )
+                        selected_name, selected_value, selected_unit = selected
+                        row = _partition_observation_row(
+                            observation,
+                            config,
+                            product_type=normalized_product_type,
+                            address=address,
+                            timestamp=timestamp,
+                            st_code=st_code,
+                            selected_name=selected_name,
+                            selected_value=selected_value,
+                            selected_unit=selected_unit,
+                        )
+                    identity = OutputIdentity(
+                        dataset_id=dataset["dataset_id"], output_version=value["output_version"], source_asset_id=asset["source_asset_id"],
+                        band_code=band_code, grid_type=grid_type, grid_level=int(address.grid_level), space_code=address.space_code,
+                        topology_code=address.topology_code, time_bucket=observation_bucket,
+                        window_identity=f"observation:{observation.observation_id}:{source_index}",
+                    )
+                    output_id = make_output_id(identity)
+                    tiles.append(
+                        {
+                            "output_id": output_id, "source_asset_id": asset["source_asset_id"], "band_code": band_code,
+                            "grid_type": grid_type, "grid_level": int(address.grid_level), "space_code": address.space_code,
+                            "topology_code": address.topology_code, "time_bucket": observation_bucket,
+                            # A raw observation source is never a generated entity tile.
+                            "tile_uri": source_uri, "tile_kind": "logical_reference",
+                            "bbox": bbox, "byte_size": source_size, "checksum": actual_source_checksum,
+                        }
+                    )
+                    indexes.append(
+                        {
+                            "output_id": f"{output_id}-index", "tile_output_id": None,
+                            "source_asset_id": asset["source_asset_id"], "band_code": band_code,
+                            "acquisition_time": row["acq_time"], "grid_type": grid_type, "grid_level": int(address.grid_level),
+                            "space_code": address.space_code, "topology_code": address.topology_code, "time_bucket": observation_bucket,
+                            "st_code": row["st_code"], "value_ref_uri": source_uri,
+                            "window_col_off": None, "window_row_off": None, "window_width": None, "window_height": None,
+                            "attributes": _carbon_index_attributes(row, source_index=source_index),
+                        }
+                    )
     return {
         "dataset_id": dataset["dataset_id"], "task_id": value["task_id"], "output_version": value["output_version"],
         "grid_type": grid_type, "requested_grid_level": requested_grid_level,
@@ -379,18 +580,392 @@ def _execute_carbon_dataset_payload(value: dict[str, Any]) -> dict[str, Any]:
     }
 
 
+DEFAULT_CARBON_SHARD_ROWS = 5_000
+MIN_CARBON_SHARD_ROWS = 1_000
+_CARBON_RESULT_STANDARD_KEYS = frozenset({
+    "dataset_id", "task_id", "output_version", "grid_type", "requested_grid_level",
+    "partition_method", "execution_engine", "object_prefix", "tiles", "indexes",
+    "grid_cells", "timings",
+})
+
+
+def _carbon_plan_asset_payload(value: dict[str, Any]) -> dict[str, Any]:
+    """Download/verify one carbon source and count raw rows before planning slices."""
+    from cube_split import runtime_config as worker_runtime_config
+    from cube_split.partition.carbon import carbon_observation_count
+    from minio import Minio
+
+    dataset = value["dataset"]
+    assets = dataset.get("assets") or []
+    if len(assets) != 1:
+        raise ValueError("carbon slicing requires a single-asset payload")
+    minio_settings = worker_runtime_config.minio_settings()
+    client = Minio(
+        minio_settings.endpoint,
+        access_key=minio_settings.access_key,
+        secret_key=minio_settings.secret_key,
+        secure=minio_settings.secure,
+    )
+    timing = TimingRecorder("carbon_planner")
+    timing.set_attribute("grid_type", value.get("grid_type"))
+    local_path, _source_uri, _checksum, _size = _carbon_verified_local_source(
+        asset=assets[0], client=client, timing=timing,
+    )
+    product_type = str(dataset.get("product_type") or "xco2")
+    count = carbon_observation_count(local_path, product_type=product_type)
+    if count is not None:
+        if isinstance(count, bool) or not isinstance(count, int):
+            raise ValueError("carbon observation count must be an integer or None")
+        if count < 0:
+            raise ValueError("carbon observation count must be non-negative")
+    return {"count": count}
+
+
+def _carbon_plan_count_from_result(result: Any) -> int | None:
+    value = result.get("count") if isinstance(result, dict) and "count" in result else result
+    if value is None:
+        return None
+    if isinstance(value, bool) or not isinstance(value, int):
+        raise TypeError("carbon planning result count must be an integer or None")
+    if value < 0:
+        raise ValueError("carbon planning result count must be non-negative")
+    return value
+
+
+def _carbon_slice_ranges(total_observations: int, max_in_flight: int) -> list[tuple[int, int]]:
+    """Split raw observations into adaptive shards capped around 5000 rows."""
+    if total_observations <= 0:
+        return [(0, 0)]
+    target_parallel = max(1, int(max_in_flight or 1))
+    adaptive = math.ceil(total_observations / target_parallel)
+    chunk_size = min(DEFAULT_CARBON_SHARD_ROWS, max(MIN_CARBON_SHARD_ROWS, adaptive))
+    return [
+        (start, min(start + chunk_size, total_observations))
+        for start in range(0, total_observations, chunk_size)
+    ]
+
+
+def _carbon_hashable(value: Any) -> Any:
+    try:
+        hash(value)
+    except TypeError:
+        return json.dumps(value, sort_keys=True, default=str)
+    return value
+
+
+def _carbon_payload_eligible_for_sharding(payload: Any) -> bool:
+    if not isinstance(payload, dict):
+        return False
+    if payload.get("max_observations") is not None:
+        return False
+    dataset = payload.get("dataset")
+    if not isinstance(dataset, dict) or "dataset_id" not in dataset:
+        return False
+    for key in ("task_id", "output_version", "grid_type", "requested_grid_level", "time_granularity", "max_cells_per_asset"):
+        if key not in payload:
+            return False
+    try:
+        int(payload["requested_grid_level"])
+        int(payload["max_cells_per_asset"])
+    except (TypeError, ValueError):
+        return False
+    assets = dataset.get("assets")
+    if not isinstance(assets, list) or not assets:
+        return False
+    seen_assets: set[str] = set()
+    for asset in assets:
+        if not isinstance(asset, dict):
+            return False
+        source_asset_id = asset.get("source_asset_id")
+        if not isinstance(source_asset_id, str) or not source_asset_id or source_asset_id in seen_assets:
+            return False
+        seen_assets.add(source_asset_id)
+    bands = dataset.get("bands") or []
+    if not isinstance(bands, list):
+        return False
+    for band in bands:
+        if not isinstance(band, dict) or "source_asset_id" not in band or "band_code" not in band:
+            return False
+    return True
+
+
+def _carbon_group_key(payload: dict[str, Any], dataset: dict[str, Any], asset: dict[str, Any]) -> tuple[Any, ...]:
+    try:
+        requested_level: Any = int(payload["requested_grid_level"])
+    except (TypeError, ValueError):
+        requested_level = _carbon_hashable(payload.get("requested_grid_level"))
+    try:
+        max_cells: Any = int(payload["max_cells_per_asset"])
+    except (TypeError, ValueError):
+        max_cells = _carbon_hashable(payload.get("max_cells_per_asset"))
+    try:
+        worker_limit: Any = int(payload.get("worker_container_limit") or 0)
+    except (TypeError, ValueError):
+        worker_limit = _carbon_hashable(payload.get("worker_container_limit"))
+    return (
+        str(dataset.get("dataset_id")),
+        str(payload.get("task_id")),
+        str(payload.get("output_version")),
+        str(payload.get("grid_type")),
+        requested_level,
+        str(payload.get("cover_mode") or ""),
+        max_cells,
+        str(payload.get("time_granularity") or ""),
+        _carbon_hashable(payload.get("max_observations")),
+        worker_limit,
+        _normalized_carbon_product_type(str(dataset.get("product_type") or "xco2")),
+        str(asset.get("source_asset_id")),
+        str(asset.get("source_uri")),
+        str(asset.get("source_format")),
+        str(asset.get("checksum")),
+        str(payload.get("ray_address") or ""),
+    )
+
+
+def _merge_carbon_group_bands(
+    contributors: list[dict[str, Any]],
+    eligible: list[bool],
+) -> list[dict[str, Any]]:
+    merged: list[dict[str, Any]] = []
+    seen: set[str] = set()
+    for contributor in contributors:
+        payload_index = int(contributor["payload_index"])
+        if not eligible[payload_index]:
+            continue
+        for band in contributor["bands"]:
+            code = str(band["band_code"])
+            if code in seen:
+                continue
+            seen.add(code)
+            merged.append(dict(band))
+    return merged
+
+
+def _build_carbon_group_payload(
+    group: dict[str, Any],
+    payloads: list[dict[str, Any]],
+    eligible: list[bool],
+    bands: list[dict[str, Any]],
+    carbon_slice: tuple[int, int] | None,
+) -> dict[str, Any]:
+    first = next(
+        contributor for contributor in group["contributors"]
+        if eligible[int(contributor["payload_index"])]
+    )
+    base_payload = payloads[int(first["payload_index"])]
+    base_dataset = base_payload["dataset"]
+    asset = base_dataset["assets"][int(first["asset_position"])]
+    dataset = dict(base_dataset)
+    dataset["assets"] = [dict(asset)]
+    dataset["bands"] = [dict(band) for band in bands]
+    payload = dict(base_payload)
+    payload["dataset"] = dataset
+    if carbon_slice is None:
+        payload.pop("_carbon_slice", None)
+    else:
+        payload["_carbon_slice"] = carbon_slice
+    return payload
+
+
+def _drain_carbon_queue(
+    ray: Any,
+    remote_function: Any,
+    tasks: list[dict[str, Any]],
+    *,
+    max_in_flight: int,
+    max_retries: int,
+    cancellation_check: Callable[[], bool] | None,
+    driver_timing: TimingRecorder,
+    on_success: Callable[[dict[str, Any], Any], None],
+    on_exhausted: Callable[[dict[str, Any], BaseException], list[dict[str, Any]] | None],
+) -> int:
+    """Drain one bounded, cancellable Ray queue with retries and replacement tasks."""
+    from cube_split.jobs.cancellation import PartitionCancelledError, cancel_ray_refs
+    from cube_split.jobs.ray_logical_partition_job import _ray_partition_task_options
+
+    queued: deque[tuple[dict[str, Any], int]] = deque((task, 1) for task in tasks)
+    pending: dict[Any, dict[str, Any]] = {}
+    peak_in_flight = 0
+
+    def check_cancelled() -> None:
+        if cancellation_check and cancellation_check():
+            if pending:
+                cancel_ray_refs(ray, list(pending))
+                pending.clear()
+            raise PartitionCancelledError("Partition task cancelled")
+
+    def handle_exhausted(task: dict[str, Any], exc: BaseException) -> None:
+        replacements = on_exhausted(task, exc)
+        if not replacements:
+            return
+        for replacement in reversed(list(replacements)):
+            queued.appendleft((replacement, 1))
+
+    def submit(task: dict[str, Any], attempt: int) -> None:
+        nonlocal peak_in_flight
+        payload = task["payload"]
+        try:
+            with driver_timing.phase("ray.task_submit"):
+                options = _ray_partition_task_options(
+                    payload.get("worker_container_limit"), include_num_cpus=False,
+                )
+                reference = remote_function.options(**options).remote(payload)
+        except PartitionCancelledError:
+            raise
+        except Exception as exc:  # noqa: BLE001 - synchronous test doubles may raise here
+            if _is_retryable_carbon_error(exc) and attempt < 1 + max_retries:
+                check_cancelled()
+                driver_timing.add_counter("ray_task_retry_count")
+                queued.appendleft((task, attempt + 1))
+            else:
+                handle_exhausted(task, exc)
+            return
+        pending[reference] = {"task": task, "attempt": attempt}
+        peak_in_flight = max(peak_in_flight, len(pending))
+        driver_timing.add_counter("ray_task_submit_count")
+
+    try:
+        check_cancelled()
+        while queued or pending:
+            check_cancelled()
+            while queued and len(pending) < max_in_flight:
+                task, attempt = queued.popleft()
+                check_cancelled()
+                submit(task, attempt)
+            if not pending:
+                continue
+            wait_for_ready = getattr(ray, "wait", None)
+            with driver_timing.phase("ray.wait"):
+                if callable(wait_for_ready):
+                    ready, _ = wait_for_ready(list(pending), num_returns=1, timeout=1.0)
+                    ready = list(ready)
+                else:
+                    ready = list(pending)
+            driver_timing.add_counter("ray_wait_batch_count")
+            driver_timing.add_counter("ray_ready_ref_count", len(ready))
+            check_cancelled()
+            for reference in ready:
+                state = pending.pop(reference, None)
+                if state is None:
+                    continue
+                task = state["task"]
+                attempt = int(state["attempt"])
+                try:
+                    with driver_timing.phase("ray.result_get"):
+                        result = ray.get(reference)
+                except Exception as exc:  # noqa: BLE001
+                    if _is_retryable_carbon_error(exc) and attempt < 1 + max_retries:
+                        check_cancelled()
+                        driver_timing.add_counter("ray_task_retry_count")
+                        queued.appendleft((task, attempt + 1))
+                    else:
+                        handle_exhausted(task, exc)
+                    continue
+                if not isinstance(result, dict) and task.get("kind") != "plan":
+                    handle_exhausted(
+                        task,
+                        TypeError(f"carbon worker returned {type(result).__name__}, expected dict"),
+                    )
+                    continue
+                on_success(task, result)
+                driver_timing.add_counter("ray_task_completed_count")
+    except BaseException:
+        if pending:
+            cancel_ray_refs(ray, list(pending))
+            pending.clear()
+        raise
+    check_cancelled()
+    return peak_in_flight
+
+
+def _extract_carbon_worker_timings(result: dict[str, Any]) -> list[dict[str, Any]]:
+    existing = result.get("timings") if isinstance(result.get("timings"), dict) else {}
+    if isinstance(existing.get("worker"), dict):
+        return [existing["worker"]]
+    if isinstance(existing.get("workers"), list):
+        return [item for item in existing["workers"] if isinstance(item, dict)]
+    return []
+
+
+def _carbon_row_matches(row: Any, asset_id: Any, allowed_bands: set[str]) -> bool:
+    if not isinstance(row, dict):
+        return False
+    if str(row.get("band_code")) not in allowed_bands:
+        return False
+    if "source_asset_id" in row and row.get("source_asset_id") != asset_id:
+        return False
+    return True
+
+
+def _carbon_cell_identity(row: dict[str, Any]) -> tuple[Any, ...]:
+    try:
+        level: Any = int(row.get("grid_level") or 0)
+    except (TypeError, ValueError):
+        level = row.get("grid_level")
+    return (
+        row.get("grid_type"),
+        level,
+        row.get("space_code"),
+        row.get("topology_code"),
+    )
+
+
+def _carbon_apply_grid_cell_counts(
+    tiles: list[Any],
+    indexes: list[Any],
+    grid_cells: list[Any],
+) -> list[dict[str, Any]]:
+    """Set each grid cell's actual tile/index counts for one output unit.
+
+    Counts are accumulated from the final deduplicated rows, so raw observations
+    sharing a cell across shards are summed exactly once while multi-band reuse
+    cannot copy the merged worker total into every band payload.
+    """
+    tile_counts: dict[tuple[Any, ...], int] = {}
+    index_counts: dict[tuple[Any, ...], int] = {}
+    seen_tile_ids: set[Any] = set()
+    for row in tiles:
+        if not isinstance(row, dict):
+            continue
+        output_id = row.get("output_id")
+        if output_id:
+            if output_id in seen_tile_ids:
+                continue
+            seen_tile_ids.add(output_id)
+        key = _carbon_cell_identity(row)
+        tile_counts[key] = tile_counts.get(key, 0) + 1
+    seen_index_ids: set[Any] = set()
+    for row in indexes:
+        if not isinstance(row, dict):
+            continue
+        output_id = row.get("output_id")
+        if output_id:
+            if output_id in seen_index_ids:
+                continue
+            seen_index_ids.add(output_id)
+        key = _carbon_cell_identity(row)
+        index_counts[key] = index_counts.get(key, 0) + 1
+    updated: list[dict[str, Any]] = []
+    for cell in grid_cells:
+        if not isinstance(cell, dict):
+            raise TypeError("carbon grid_cells row must be a dict")
+        key = _carbon_cell_identity(cell)
+        copy = dict(cell)
+        copy["tile_count"] = tile_counts.get(key, 0)
+        copy["index_count"] = index_counts.get(key, 0)
+        updated.append(copy)
+    return updated
+
+
 def _run_carbon_dataset_jobs(
     payloads: list[dict[str, Any]],
     runtime_env: dict[str, Any] | None,
     cancellation_check: Callable[[], bool] | None = None,
 ) -> list[dict[str, Any]]:
-    """Submit carbon dataset units through one bounded, cancellable Ray queue."""
+    """Plan merged-band carbon shards and execute them through one bounded Ray queue."""
     if not payloads:
         return []
     import ray
-
-    from cube_split.jobs.cancellation import PartitionCancelledError, cancel_ray_refs
-    from cube_split.jobs.ray_logical_partition_job import _ray_partition_task_options
 
     driver_timing = TimingRecorder("carbon_driver")
     driver_timing.set_attribute("ray_address", payloads[0]["ray_address"])
@@ -414,111 +989,443 @@ def _run_carbon_dataset_jobs(
     driver_timing.set_attribute("in_flight_budget", limit)
     driver_timing.set_attribute("worker_container_limit", payloads[0].get("worker_container_limit"))
 
-    queued: deque[tuple[int, int]] = deque((index, 1) for index in range(len(payloads)))
-    pending: dict[Any, dict[str, Any]] = {}
-    errors: list[str | None] = [None] * len(payloads)
-    results: list[dict[str, Any] | None] = [None] * len(payloads)
-    peak_in_flight = 0
+    groups: list[dict[str, Any]] = []
+    group_indexes: dict[tuple[Any, ...], int] = {}
+    payload_entries: list[list[dict[str, Any]] | None] = [None] * len(payloads)
+    upfront_eligible = [False] * len(payloads)
+    for payload_index, payload in enumerate(payloads):
+        if not _carbon_payload_eligible_for_sharding(payload):
+            continue
+        upfront_eligible[payload_index] = True
+        dataset = payload["dataset"]
+        bands = dataset.get("bands") or []
+        entries: list[dict[str, Any]] = []
+        for asset_position, asset in enumerate(dataset["assets"]):
+            asset_id = asset["source_asset_id"]
+            bands_for_asset = [
+                band for band in bands
+                if band.get("source_asset_id") == asset_id
+            ]
+            key = _carbon_group_key(payload, dataset, asset)
+            group_index = group_indexes.get(key)
+            if group_index is None:
+                group_index = len(groups)
+                group_indexes[key] = group_index
+                groups.append({"key": key, "contributors": []})
+            groups[group_index]["contributors"].append({
+                "payload_index": payload_index,
+                "asset_position": asset_position,
+                "bands": list(bands_for_asset),
+            })
+            entries.append({
+                "asset_position": asset_position,
+                "asset_id": asset_id,
+                "group_index": group_index,
+                "bands": list(bands_for_asset),
+            })
+        payload_entries[payload_index] = entries
 
-    def check_cancelled() -> None:
-        if cancellation_check and cancellation_check():
-            cancel_ray_refs(ray, list(pending))
-            pending.clear()
-            raise PartitionCancelledError("Partition task cancelled")
+    plan_counts: dict[int, int | None] = {}
+    plan_failed: set[int] = set()
+    plan_peak = 0
+    plan_tasks: list[dict[str, Any]] = []
+    for group_index, group in enumerate(groups):
+        merged_bands = _merge_carbon_group_bands(group["contributors"], upfront_eligible)
+        plan_payload = _build_carbon_group_payload(
+            group, payloads, upfront_eligible, merged_bands, None,
+        )
+        plan_tasks.append({
+            "kind": "plan",
+            "group_index": group_index,
+            "payload": plan_payload,
+            "seq": group_index,
+        })
 
-    def fail(index: int, exc: BaseException) -> None:
-        if errors[index] is None:
-            errors[index] = str(exc)
+    if plan_tasks:
+        plan_remote = ray.remote(_carbon_plan_asset_payload)
 
-    def submit(index: int, attempt: int) -> None:
-        nonlocal peak_in_flight
-        payload = payloads[index]
-        try:
-            with driver_timing.phase("ray.task_submit"):
-                reference = execute.options(**_ray_partition_task_options(
-                    payload.get("worker_container_limit"), include_num_cpus=False,
-                )).remote(payload)
-        except PartitionCancelledError:
-            raise
-        except Exception as exc:  # noqa: BLE001 - synchronous test doubles may raise here
-            if _is_retryable_carbon_error(exc) and attempt < 1 + max_retries:
-                check_cancelled()
-                driver_timing.add_counter("ray_task_retry_count")
-                queued.appendleft((index, attempt + 1))
-            else:
-                fail(index, exc)
-            return
-        pending[reference] = {"index": index, "attempt": attempt}
-        peak_in_flight = max(peak_in_flight, len(pending))
-        driver_timing.add_counter("ray_task_submit_count")
+        def on_plan_success(task: dict[str, Any], result: Any) -> None:
+            try:
+                plan_counts[int(task["group_index"])] = _carbon_plan_count_from_result(result)
+            except Exception:
+                plan_failed.add(int(task["group_index"]))
 
-    try:
-        while queued or pending:
-            check_cancelled()
-            while queued and len(pending) < limit:
-                index, attempt = queued.popleft()
-                if errors[index] is not None:
-                    continue
-                check_cancelled()
-                submit(index, attempt)
-            if not pending:
-                continue
-            wait_for_ready = getattr(ray, "wait", None)
-            with driver_timing.phase("ray.wait"):
-                if callable(wait_for_ready):
-                    ready, _ = wait_for_ready(list(pending), num_returns=1, timeout=1.0)
-                    ready = list(ready)
-                else:
-                    ready = list(pending)
-            driver_timing.add_counter("ray_wait_batch_count")
-            driver_timing.add_counter("ray_ready_ref_count", len(ready))
-            check_cancelled()
-            for reference in ready:
-                state = pending.pop(reference, None)
-                if state is None:
-                    continue
-                index = int(state["index"])
-                if errors[index] is not None:
-                    continue
-                try:
-                    with driver_timing.phase("ray.result_get"):
-                        result = ray.get(reference)
-                except Exception as exc:  # noqa: BLE001
-                    if _is_retryable_carbon_error(exc) and int(state["attempt"]) < 1 + max_retries:
-                        check_cancelled()
-                        driver_timing.add_counter("ray_task_retry_count")
-                        queued.appendleft((index, int(state["attempt"]) + 1))
-                    else:
-                        fail(index, exc)
-                    continue
-                if not isinstance(result, dict):
-                    fail(index, TypeError(f"carbon worker returned {type(result).__name__}, expected dict"))
-                    continue
-                results[index] = result
-                driver_timing.add_counter("ray_task_completed_count")
-    except BaseException:
-        if pending:
-            cancel_ray_refs(ray, list(pending))
-            pending.clear()
-        raise
-    check_cancelled()
-    driver_timing.set_attribute("in_flight_peak", peak_in_flight)
+        def on_plan_exhausted(task: dict[str, Any], exc: BaseException) -> None:
+            plan_failed.add(int(task["group_index"]))
+            return None
+
+        plan_peak = _drain_carbon_queue(
+            ray,
+            plan_remote,
+            plan_tasks,
+            max_in_flight=limit,
+            max_retries=max_retries,
+            cancellation_check=cancellation_check,
+            driver_timing=driver_timing,
+            on_success=on_plan_success,
+            on_exhausted=on_plan_exhausted,
+        )
+
+    eligible = [False] * len(payloads)
+    for payload_index, entries in enumerate(payload_entries):
+        if not entries:
+            continue
+        usable = True
+        for entry in entries:
+            group_index = int(entry["group_index"])
+            if group_index in plan_failed:
+                usable = False
+                break
+            if plan_counts.get(group_index) is None:
+                usable = False
+                break
+        eligible[payload_index] = usable
+
+    group_successes: list[list[dict[str, Any]]] = [[] for _ in groups]
+    group_info: dict[int, dict[str, Any]] = {}
+    payload_group_band_sets: dict[tuple[int, int], set[str]] = {}
+    payload_group_band_orders: dict[tuple[int, int], list[str]] = {}
+    execution_tasks: list[dict[str, Any]] = []
+    task_seq = 0
+    for group_index, group in enumerate(groups):
+        contributors = [
+            contributor for contributor in group["contributors"]
+            if eligible[int(contributor["payload_index"])]
+        ]
+        if not contributors:
+            continue
+        count = plan_counts.get(group_index)
+        if count is None:
+            continue
+        merged_bands = _merge_carbon_group_bands(group["contributors"], eligible)
+        band_by_code = {str(band["band_code"]): band for band in merged_bands}
+        contributor_indexes = [int(contributor["payload_index"]) for contributor in contributors]
+        for contributor in contributors:
+            payload_index = int(contributor["payload_index"])
+            ordered_codes: list[str] = []
+            for band in contributor["bands"]:
+                code = str(band["band_code"])
+                if code not in ordered_codes:
+                    ordered_codes.append(code)
+            payload_group_band_orders[(payload_index, group_index)] = ordered_codes
+            payload_group_band_sets[(payload_index, group_index)] = set(ordered_codes)
+        group_info[group_index] = {
+            "contributors": contributor_indexes,
+            "bands": merged_bands,
+            "band_by_code": band_by_code,
+        }
+        merged_codes = tuple(str(band["band_code"]) for band in merged_bands)
+        for start, stop in _carbon_slice_ranges(count, limit):
+            task_payload = _build_carbon_group_payload(
+                group,
+                payloads,
+                eligible,
+                merged_bands,
+                (start, stop),
+            )
+            execution_tasks.append({
+                "kind": "slice",
+                "group_index": group_index,
+                "payload": task_payload,
+                "bands": merged_codes,
+                "slice": (start, stop),
+                "split_rank": 0,
+                "order_key": (start, stop, 0, task_seq),
+                "seq": task_seq,
+            })
+            task_seq += 1
+
+    for payload_index, payload in enumerate(payloads):
+        if eligible[payload_index]:
+            continue
+        execution_tasks.append({
+            "kind": "direct",
+            "payload_index": payload_index,
+            "payload": payload,
+            "order_key": ("direct", payload_index),
+            "seq": task_seq,
+        })
+        task_seq += 1
+
+    payload_error_records: dict[int, tuple[Any, str]] = {}
+    direct_results: dict[int, dict[str, Any]] = {}
+
+    def record_payload_error(payload_index: int, order_key: Any, message: str) -> None:
+        existing = payload_error_records.get(payload_index)
+        if existing is None or order_key < existing[0]:
+            payload_error_records[payload_index] = (order_key, message)
+
+    def task_dependents(group_index: int, bands: tuple[str, ...]) -> list[int]:
+        info = group_info[group_index]
+        if not bands:
+            return [
+                payload_index for payload_index in info["contributors"]
+                if not payload_group_band_sets.get((payload_index, group_index))
+            ]
+        band = bands[0]
+        return [
+            payload_index for payload_index in info["contributors"]
+            if band in payload_group_band_sets.get((payload_index, group_index), set())
+        ]
+
+    def make_split_task(
+        base_task: dict[str, Any],
+        group_index: int,
+        band_codes: tuple[str, ...],
+        split_rank: int,
+        sequence: int,
+    ) -> dict[str, Any]:
+        info = group_info[group_index]
+        bands = [info["band_by_code"][code] for code in band_codes]
+        base_dataset = base_task["payload"]["dataset"]
+        payload = dict(base_task["payload"])
+        dataset = dict(base_dataset)
+        dataset["bands"] = [dict(band) for band in bands]
+        payload["dataset"] = dataset
+        payload["_carbon_slice"] = base_task["slice"]
+        return {
+            "kind": "slice",
+            "group_index": group_index,
+            "payload": payload,
+            "bands": band_codes,
+            "slice": base_task["slice"],
+            "split_rank": split_rank,
+            "order_key": (base_task["slice"][0], base_task["slice"][1], split_rank, sequence),
+            "seq": sequence,
+        }
+
+    def on_exec_success(task: dict[str, Any], result: dict[str, Any]) -> None:
+        if task["kind"] == "direct":
+            direct_results[int(task["payload_index"])] = result
+        else:
+            group_successes[int(task["group_index"])].append({
+                "task": task,
+                "result": result,
+                "order_key": task["order_key"],
+            })
+
+    def on_exec_exhausted(task: dict[str, Any], exc: BaseException) -> list[dict[str, Any]] | None:
+        if task["kind"] == "direct":
+            record_payload_error(int(task["payload_index"]), task["order_key"], str(exc))
+            return None
+        group_index = int(task["group_index"])
+        info = group_info.get(group_index)
+        if info is None:
+            return None
+        bands = tuple(task["bands"])
+        if len(bands) > 1:
+            nonlocal task_seq
+            replacements: list[dict[str, Any]] = []
+            for rank, code in enumerate(bands, start=1):
+                sequence = task_seq
+                task_seq += 1
+                replacements.append(
+                    make_split_task(task, group_index, (code,), rank, sequence)
+                )
+            if any(
+                not payload_group_band_sets.get((payload_index, group_index))
+                for payload_index in info["contributors"]
+            ):
+                sequence = task_seq
+                task_seq += 1
+                replacements.append(
+                    make_split_task(task, group_index, (), 0, sequence)
+                )
+            return replacements
+        for payload_index in task_dependents(group_index, bands):
+            record_payload_error(payload_index, task["order_key"], str(exc))
+        return None
+
+    execution_peak = _drain_carbon_queue(
+        ray,
+        execute,
+        execution_tasks,
+        max_in_flight=limit,
+        max_retries=max_retries,
+        cancellation_check=cancellation_check,
+        driver_timing=driver_timing,
+        on_success=on_exec_success,
+        on_exhausted=on_exec_exhausted,
+    )
+    driver_timing.set_attribute("in_flight_peak", max(plan_peak, execution_peak))
     driver_record = driver_timing.finish()
-    outcomes: list[dict[str, Any]] = []
-    for index in range(len(payloads)):
-        if errors[index] is not None:
-            outcomes.append({"error": errors[index]})
-            continue
-        result = results[index]
-        if result is None:
-            outcomes.append({"error": "carbon batch task produced no result"})
-            continue
-        existing_timings = result.get("timings") if isinstance(result.get("timings"), dict) else {}
+
+    def assemble_payload(
+        payload_index: int,
+        payload: dict[str, Any],
+        entries: list[dict[str, Any]],
+    ) -> tuple[dict[str, Any], list[dict[str, Any]]]:
+        tiles: list[dict[str, Any]] = []
+        indexes: list[dict[str, Any]] = []
+        grid_cells: list[dict[str, Any]] = []
+        seen_tiles: dict[Any, dict[str, Any]] = {}
+        seen_indexes: dict[Any, dict[str, Any]] = {}
+        seen_cells: set[tuple[Any, ...]] = set()
         worker_timings: list[dict[str, Any]] = []
-        if isinstance(existing_timings.get("worker"), dict):
-            worker_timings.append(existing_timings["worker"])
-        elif isinstance(existing_timings.get("workers"), list):
-            worker_timings.extend(item for item in existing_timings["workers"] if isinstance(item, dict))
+        sample: dict[str, Any] | None = None
+
+        def add_output_row(
+            seen: dict[Any, dict[str, Any]],
+            target: list[dict[str, Any]],
+            row: Any,
+            kind: str,
+        ) -> None:
+            if not isinstance(row, dict):
+                raise TypeError(f"carbon {kind} row must be a dict")
+            key = row.get("output_id")
+            if not key:
+                key = (kind, json.dumps(row, sort_keys=True, default=str))
+            existing = seen.get(key)
+            if existing is not None:
+                if existing != row:
+                    raise ValueError(f"conflicting carbon {kind} output_id across slices: {key}")
+                return
+            seen[key] = row
+            target.append(row)
+
+        for entry in entries:
+            group_index = int(entry["group_index"])
+            asset_id = entry["asset_id"]
+            allowed_bands = payload_group_band_sets.get((payload_index, group_index), set())
+            ordered_bands = payload_group_band_orders.get((payload_index, group_index), [])
+            band_rank = {code: index for index, code in enumerate(ordered_bands)}
+            records = sorted(
+                group_successes[group_index],
+                key=lambda item: item["order_key"],
+            )
+            if not records:
+                raise RuntimeError("carbon slice tasks produced no result")
+            buckets: list[tuple[tuple[int, int], list[dict[str, Any]]]] = []
+            for record in records:
+                slice_key = record["task"]["slice"]
+                if buckets and buckets[-1][0] == slice_key:
+                    buckets[-1][1].append(record)
+                else:
+                    buckets.append((slice_key, [record]))
+            for _slice_key, bucket in buckets:
+                for record in bucket:
+                    if sample is None:
+                        sample = record["result"]
+                    worker_timings.extend(_extract_carbon_worker_timings(record["result"]))
+                if len(bucket) == 1:
+                    result = bucket[0]["result"]
+                    for row in result.get("tiles") or []:
+                        if not _carbon_row_matches(row, asset_id, allowed_bands):
+                            continue
+                        add_output_row(seen_tiles, tiles, row, "tiles")
+                    for row in result.get("indexes") or []:
+                        if not _carbon_row_matches(row, asset_id, allowed_bands):
+                            continue
+                        add_output_row(seen_indexes, indexes, row, "indexes")
+                else:
+                    combined: list[tuple[Any, ...]] = []
+                    for record_index, record in enumerate(bucket):
+                        result = record["result"]
+                        for kind_index, kind in enumerate(("tiles", "indexes")):
+                            for row_index, row in enumerate(result.get(kind) or []):
+                                if not _carbon_row_matches(row, asset_id, allowed_bands):
+                                    continue
+                                combined.append((
+                                    row_index,
+                                    band_rank.get(str(row.get("band_code")), len(band_rank)),
+                                    record_index,
+                                    kind_index,
+                                    kind,
+                                    row,
+                                ))
+                    combined.sort(key=lambda item: item[:4])
+                    for _row_index, _band, _record_index, _kind_index, kind, row in combined:
+                        if kind == "tiles":
+                            add_output_row(seen_tiles, tiles, row, "tiles")
+                        else:
+                            add_output_row(seen_indexes, indexes, row, "indexes")
+                for record in bucket:
+                    for cell in record["result"].get("grid_cells") or []:
+                        if not isinstance(cell, dict):
+                            raise TypeError("carbon grid_cells row must be a dict")
+                        try:
+                            cell_level: Any = int(cell.get("grid_level") or 0)
+                        except (TypeError, ValueError):
+                            cell_level = cell.get("grid_level")
+                        cell_key = (
+                            cell.get("grid_type"),
+                            cell_level,
+                            cell.get("space_code"),
+                            cell.get("topology_code"),
+                        )
+                        if cell_key in seen_cells:
+                            continue
+                        seen_cells.add(cell_key)
+                        grid_cells.append(cell)
+
+        if not isinstance(sample, dict):
+            raise RuntimeError("carbon slice tasks produced no result")
+        grid_cells = _carbon_apply_grid_cell_counts(tiles, indexes, grid_cells)
+        dataset = payload["dataset"]
+        dataset_id = dataset.get("dataset_id")
+        output_version = payload.get("output_version")
+        grid_type = payload.get("grid_type")
+        result = {
+            key: value for key, value in sample.items()
+            if key not in _CARBON_RESULT_STANDARD_KEYS
+        }
+        result.update({
+            "dataset_id": dataset_id,
+            "task_id": payload.get("task_id"),
+            "output_version": output_version,
+            "grid_type": grid_type,
+            "requested_grid_level": int(payload["requested_grid_level"]),
+            "partition_method": (
+                sample.get("partition_method")
+                if isinstance(sample.get("partition_method"), str)
+                else ("entity" if grid_type == "isea4h" else "logical")
+            ),
+            "execution_engine": (
+                sample.get("execution_engine")
+                if isinstance(sample.get("execution_engine"), str)
+                else "ray"
+            ),
+            "object_prefix": (
+                sample.get("object_prefix")
+                if isinstance(sample.get("object_prefix"), str)
+                else f"partition/{dataset_id}/versions/{output_version}/"
+            ),
+            "tiles": tiles,
+            "indexes": indexes,
+            "grid_cells": grid_cells,
+        })
+        return result, worker_timings
+
+    outcomes: list[dict[str, Any]] = []
+    for payload_index, payload in enumerate(payloads):
+        error_record = payload_error_records.get(payload_index)
+        if error_record is not None:
+            outcomes.append({"error": error_record[1]})
+            continue
+        if not eligible[payload_index]:
+            result = direct_results.get(payload_index)
+            if result is None:
+                outcomes.append({"error": "carbon batch task produced no result"})
+                continue
+            final_result = dict(result)
+            if final_result.get("grid_cells"):
+                final_result["grid_cells"] = _carbon_apply_grid_cell_counts(
+                    final_result.get("tiles") or [],
+                    final_result.get("indexes") or [],
+                    final_result["grid_cells"],
+                )
+            final_result["timings"] = {
+                "driver": driver_record,
+                "workers": _extract_carbon_worker_timings(result),
+            }
+            outcomes.append({"result": final_result})
+            continue
+        entries = payload_entries[payload_index] or []
+        try:
+            result, worker_timings = assemble_payload(payload_index, payload, entries)
+        except Exception as exc:
+            outcomes.append({"error": str(exc)})
+            continue
         result["timings"] = {"driver": driver_record, "workers": worker_timings}
         outcomes.append({"result": result})
     return outcomes

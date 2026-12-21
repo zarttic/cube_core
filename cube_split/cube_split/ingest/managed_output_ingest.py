@@ -180,7 +180,7 @@ def _load_snapshot(
     # by newly inserted indexes/cells/tiles for this version. The individual
     # source asset, index, band, cell and optional tile rows are locked too.
     tile_relation = (
-        "(SELECT output_id,width,height,checksum,tile_uri FROM partition_tiles "
+        "(SELECT output_id,width,height,checksum FROM partition_tiles "
         "WHERE dataset_id=%s AND output_version=%s FOR SHARE)" if lock_for_remote_write else "partition_tiles"
     )
     tile_params = (output_dataset_id, output_version) if lock_for_remote_write else ()
@@ -195,7 +195,7 @@ def _load_snapshot(
         if dataset is None or output is None:
             raise RuntimeError("completed managed partition output is missing")
         cur.execute(
-            "SELECT s.scene_id,s.acquisition_time,s.attributes AS scene_attributes,sa.asset_id,sa.source_uri,sa.attributes AS asset_attributes "
+            "SELECT s.scene_id,s.acquisition_time,sa.asset_id "
             "FROM scenes s JOIN scene_assets sa ON sa.scene_id=s.scene_id "
             "WHERE s.dataset_id=%s AND s.scene_id=ANY(%s) AND sa.asset_role='data' "
             "ORDER BY s.scene_id,sa.asset_id" + scene_lock,
@@ -204,22 +204,56 @@ def _load_snapshot(
         scene_assets = cur.fetchall()
         if not scene_assets:
             raise RuntimeError("managed output has no Scene asset mapping")
+        # 只取快照消费方实际读取的列，并把 JSONB attributes 以文本取回：psycopg 自动解析
+        # JSONB 会对每条索引行做昂贵的 Python 解码（7 万行实测约 8.5s），而非 carbon 路径
+        # 根本不读 attributes。carbon 路径只消费已知属性键，直接在服务端解出标量列，
+        # 省掉每条索引的外层 JSON 解码与 footprint 再序列化；缺必需键时仍带回原始文本
+        # 以保持与旧快照完全一致的校验报错。
+        if str(dataset.get("data_type") or "") == "carbon":
+            attribute_columns = (
+                "i.attributes->>'satellite' AS satellite,"
+                "i.attributes->>'observation_id' AS observation_id,"
+                "i.attributes->>'xco2' AS xco2,"
+                "i.attributes->>'quality_flag' AS quality_flag,"
+                "i.attributes->>'center_lon' AS center_lon,"
+                "i.attributes->>'center_lat' AS center_lat,"
+                "i.attributes->>'footprint_geojson' AS footprint_geojson,"
+                "i.attributes->>'source_index' AS source_index,"
+                "i.attributes->>'metadata_json' AS metadata_json,"
+                "i.attributes->>'product_type' AS product_type,"
+                "CASE WHEN i.attributes->'satellite' IS NULL OR i.attributes->'observation_id' IS NULL"
+                " OR i.attributes->'xco2' IS NULL OR i.attributes->'center_lon' IS NULL"
+                " OR i.attributes->'center_lat' IS NULL"
+                " THEN CAST(i.attributes AS TEXT) ELSE NULL END AS attributes,"
+            )
+        else:
+            attribute_columns = "CAST(i.attributes AS TEXT) AS attributes,"
         cur.execute(
-            "SELECT i.*,a.cog_uri,a.source_uri,a.checksum AS source_checksum,a.time_start,a.attributes AS asset_attributes,b.band_name,sb.band_unit_id,"
-            "t.width,t.height,t.checksum AS tile_checksum,t.tile_uri "
+            "SELECT i.output_id,i.dataset_id,i.output_version,i.source_asset_id,i.band_code,"
+            "i.acquisition_time,i.time_bucket,i.grid_type,i.grid_level,i.topology_code,i.space_code,i.st_code,"
+            "i.value_ref_uri," + attribute_columns +
+            "a.cog_uri,a.source_uri,a.time_start,sb.band_unit_id,"
+            "t.width,t.height,t.checksum AS tile_checksum "
             "FROM partition_indexes i "
             "JOIN partition_dataset_assets a ON a.dataset_id=i.dataset_id AND a.source_asset_id=i.source_asset_id "
-            "LEFT JOIN partition_dataset_bands b ON b.dataset_id=i.dataset_id AND b.source_asset_id=i.source_asset_id AND b.band_code=i.band_code "
             "JOIN scene_bands sb ON sb.asset_id=i.source_asset_id AND sb.band_code=i.band_code "
             "JOIN partition_grid_cells g ON g.dataset_id=i.dataset_id AND g.output_version=i.output_version "
             " AND g.grid_type=i.grid_type AND g.grid_level=i.grid_level AND g.space_code=i.space_code "
             " AND (g.topology_code=i.topology_code OR (g.topology_code IS NULL AND i.topology_code IS NULL)) "
             f"LEFT JOIN {tile_relation} t ON t.output_id=i.tile_output_id "
             "WHERE i.dataset_id=%s AND i.output_version=%s AND sb.scene_id=ANY(%s) "
-            "AND (%s::text[]='{}'::text[] OR sb.band_unit_id=ANY(%s)) ORDER BY i.output_id" + index_lock,
+            "AND (%s::text[]='{}'::text[] OR sb.band_unit_id=ANY(%s))" + index_lock,
             (*tile_params, output_dataset_id, output_version, list(scene_ids), list(band_unit_ids), list(band_unit_ids)),
         )
         indexes = cur.fetchall()
+        # 排序放在客户端：数据库 end-of-sort 会为 7 万行落盘百兆级外部排序，而快照行只用于
+        # 顺序确定性（候选去重与锁定前后快照对比），按主键 output_id 在进程内排序成本极低。
+        indexes.sort(
+            key=lambda row: (
+                row.get("output_id") is None,
+                row.get("output_id") if row.get("output_id") is not None else "",
+            )
+        )
         # 网格几何是 TOAST 列, 而同一 output_version 的格元数远小于索引行数(实测 70,909 行 : 248 格元):
         # 把它们逐行 JOIN 出来意味着上万次随机 TOAST 读(实测 6.62 s 里占 1.8 s), 一次性批量取回再回填
         # 只要 0.01 s。这里保留 JOIN 作为“索引行必须有对应格元”的过滤语义, 只不再取它的列。
@@ -393,36 +427,85 @@ def _ingest_product(conn: Any, snapshot: dict[str, Any], version: str, job_id: s
     return ManagedIngestResult(("rs_product_asset", "rs_product_cell_fact"), {"rs_product_asset": len(assets), "rs_product_cell_fact": len(facts)})
 
 
+def _carbon_json_text(value: Any) -> str:
+    if isinstance(value, str):
+        if value.strip():
+            return value
+        if value != "":
+            return json.dumps(value, ensure_ascii=False)
+        return "{}"
+    if value:
+        return json.dumps(value, ensure_ascii=False)
+    return "{}"
+
+
+_CARBON_REQUIRED_ATTRS = ("center_lat", "center_lon", "observation_id", "satellite", "xco2")
+
+
 def _ingest_carbon(conn: Any, snapshot: dict[str, Any], version: str, job_id: str) -> ManagedIngestResult:
     facts: dict[tuple[str, str, str, str], CarbonObservationFact] = {}
+    normalized_product_types: dict[str, str] = {}
+    default_product_type = snapshot["dataset"].get("product_type") or "xco2"
     for row in snapshot["indexes"]:
-        attrs = row.get("attributes") or {}
-        if isinstance(attrs, str):
-            attrs = json.loads(attrs)
-        required = {"satellite", "observation_id", "xco2", "center_lon", "center_lat"}
-        missing = sorted(required - attrs.keys())
-        if missing:
-            raise RuntimeError(f"carbon managed output lacks observation attributes: {', '.join(missing)}")
-        raw_footprint = attrs.get("footprint_geojson") or {}
-        raw_metadata = attrs.get("metadata_json") or {}
+        raw_attrs = row.get("attributes")
+        if not raw_attrs and any(name in row for name in _CARBON_REQUIRED_ATTRS):
+            # 精简 carbon 快照不再带 attributes 对象，而是解出的属性列。
+            attrs = None
+        else:
+            attrs = raw_attrs or {}
+            if isinstance(attrs, str):
+                attrs = json.loads(attrs)
+        if isinstance(attrs, dict):
+            missing = [name for name in _CARBON_REQUIRED_ATTRS if name not in attrs]
+            if missing:
+                raise RuntimeError(f"carbon managed output lacks observation attributes: {', '.join(missing)}")
+            satellite = str(attrs["satellite"])
+            observation_id = str(attrs["observation_id"])
+            xco2 = float(attrs["xco2"])
+            raw_quality = attrs.get("quality_flag")
+            quality_flag = None if raw_quality is None else str(raw_quality)
+            center_lon = float(attrs["center_lon"])
+            center_lat = float(attrs["center_lat"])
+            raw_source_index = attrs.get("source_index")
+            footprint_geojson = _carbon_json_text(attrs.get("footprint_geojson") or {})
+            metadata_json = _carbon_json_text(attrs.get("metadata_json") or {})
+            raw_product_type = str(attrs.get("product_type") or default_product_type)
+        else:
+            # 精简 carbon 快照把已知属性键在数据库侧解成列；缺失必需键时 attributes 才带回原文。
+            missing = [name for name in _CARBON_REQUIRED_ATTRS if name not in row]
+            if missing:
+                raise RuntimeError(f"carbon managed output lacks observation attributes: {', '.join(missing)}")
+            satellite = str(row.get("satellite"))
+            observation_id = str(row.get("observation_id"))
+            xco2 = float(row.get("xco2"))
+            raw_quality = row.get("quality_flag")
+            quality_flag = None if raw_quality is None else str(raw_quality)
+            center_lon = float(row.get("center_lon"))
+            center_lat = float(row.get("center_lat"))
+            raw_source_index = row.get("source_index")
+            footprint_geojson = _carbon_json_text(row.get("footprint_geojson"))
+            metadata_json = _carbon_json_text(row.get("metadata_json"))
+            raw_product_type = str(row.get("product_type") or default_product_type)
         band_code = None if row.get("band_code") in (None, "") else str(row.get("band_code"))
-        product_type = normalize_carbon_product_type(
-            str(attrs.get("product_type") or snapshot["dataset"].get("product_type") or "xco2")
-        )
-        source_index = None if attrs.get("source_index") is None else int(attrs["source_index"])
+        try:
+            product_type = normalized_product_types[raw_product_type]
+        except KeyError:
+            product_type = normalize_carbon_product_type(raw_product_type)
+            normalized_product_types[raw_product_type] = product_type
+        source_index = None if raw_source_index is None else int(raw_source_index)
         # The index suffix distinguishes soundings in one cell. Facts use observation_id for that.
         time_bucket = str(row["time_bucket"])
         if source_index is not None:
             time_bucket = time_bucket.removesuffix(f"-{source_index:09d}")
         fact = CarbonObservationFact(
-            str(attrs["satellite"]), product_type,
-            str(attrs["observation_id"]), str(row["acquisition_time"]), time_bucket, str(row["grid_type"]),
-            int(row["grid_level"]), str(row["space_code"]), str(row["st_code"]), float(attrs["xco2"]),
-            None if attrs.get("quality_flag") is None else str(attrs["quality_flag"]), float(attrs["center_lon"]), float(attrs["center_lat"]),
-            raw_footprint if isinstance(raw_footprint, str) and raw_footprint.strip() else json.dumps(raw_footprint, ensure_ascii=False),
+            satellite, product_type,
+            observation_id, str(row["acquisition_time"]), time_bucket, str(row["grid_type"]),
+            int(row["grid_level"]), str(row["space_code"]), str(row["st_code"]), xco2,
+            quality_flag, center_lon, center_lat,
+            footprint_geojson,
             str(row["value_ref_uri"]),
             source_index,
-            raw_metadata if isinstance(raw_metadata, str) and raw_metadata.strip() else json.dumps(raw_metadata, ensure_ascii=False),
+            metadata_json,
             version, job_id, band_code,
         )
         facts[(fact.satellite, fact.observation_id, fact.product_type, band_code or "")] = fact
@@ -464,23 +547,21 @@ def _verify_minio_objects(snapshot: dict[str, Any]) -> None:
         secret_key=settings.secret_key,
         secure=settings.secure,
     )
-    source_uris = {
-        str(value).split("#", 1)[0]
-        for row in snapshot["indexes"]
-        for value in (row.get("cog_uri"), row.get("source_uri"))
-        if str(value or "").startswith("s3://")
-    }
-    value_uris = {
-        str(row["value_ref_uri"]).split("#", 1)[0]
-        for row in snapshot["indexes"]
-        if str(row.get("value_ref_uri") or "").startswith("s3://")
-    }
+    source_uris: set[str] = set()
+    value_uris: set[str] = set()
+    tile_checksums: dict[str, str] = {}
+    for row in snapshot["indexes"]:
+        for value in (row.get("cog_uri"), row.get("source_uri")):
+            text = str(value or "")
+            if text.startswith("s3://"):
+                source_uris.add(text.split("#", 1)[0])
+        ref = str(row.get("value_ref_uri") or "")
+        if ref.startswith("s3://"):
+            uri = ref.split("#", 1)[0]
+            value_uris.add(uri)
+            if row.get("tile_checksum"):
+                tile_checksums[uri] = str(row["tile_checksum"])
     uris = source_uris | value_uris
-    tile_checksums = {
-        str(row["value_ref_uri"]).split("#", 1)[0]: str(row["tile_checksum"])
-        for row in snapshot["indexes"]
-        if row.get("tile_checksum") and str(row.get("value_ref_uri") or "").startswith("s3://")
-    }
     for uri in sorted(uris):
         parsed = urlparse(uri)
         if parsed.scheme != "s3" or not parsed.netloc or not parsed.path.lstrip("/"):

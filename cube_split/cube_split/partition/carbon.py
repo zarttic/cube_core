@@ -20,6 +20,11 @@ from grid_core.app.core.enums import GridType
 from grid_core.app.models.request import validate_requested_grid_level
 from grid_core.sdk import CubeEncoderSDK
 
+try:
+    import numpy as _np
+except ModuleNotFoundError:  # pragma: no cover - h5dump-only environments
+    _np = None
+
 from cube_split import runtime_config
 from cube_split.jobs.cancellation import PartitionCancelledError, cancel_ray_refs
 from cube_split.logging_config import apply_ray_logging_defaults, ray_logging_level
@@ -198,6 +203,13 @@ def _select_measurement(
     else:
         selected_name = _default_measurement_name(values)
 
+    return selected_name, values[selected_name], _measurement_unit(observation, selected_name)
+
+
+def _measurement_unit(
+    observation: CarbonSatelliteObservation,
+    selected_name: str,
+) -> str | None:
     units = observation.metadata.get("measurement_units")
     unit = None
     if isinstance(units, dict):
@@ -213,7 +225,7 @@ def _select_measurement(
             ]
             if len(unit_matches) == 1:
                 unit = str(units[unit_matches[0]])
-    return selected_name, values[selected_name], unit
+    return unit
 
 
 def _measurement_names(observation: CarbonSatelliteObservation) -> tuple[str | None, ...]:
@@ -670,6 +682,185 @@ def _finite_number(
 def _finite_float(value: Any, minimum: float | None = None, maximum: float | None = None) -> float | None:
     return _finite_number(value, minimum=minimum, maximum=maximum)
 
+@dataclass(frozen=True)
+class _NumericVariableSpec:
+    missing_values: tuple[float, ...]
+    valid_min: float | None
+    valid_max: float | None
+    apply_scale_factor: bool
+    scale_factor: float
+    apply_add_offset: bool
+    add_offset: float
+    scale_error: bool
+
+
+def _attribute_scalar_number(value: Any) -> float | None:
+    if value is None:
+        return None
+    try:
+        return float(_raw_scalar(value))
+    except (TypeError, ValueError):
+        return None
+
+
+def _numeric_variable_spec(var: Any) -> _NumericVariableSpec:
+    missing_values = _attribute_values(_variable_attr(var, "missing_value", "_FillValue"))
+    valid_min = _attribute_scalar_number(_variable_attr(var, "valid_min"))
+    valid_max = _attribute_scalar_number(_variable_attr(var, "valid_max"))
+    scale_attr = _variable_attr(var, "scale_factor")
+    offset_attr = _variable_attr(var, "add_offset")
+    apply_scale_factor = False
+    apply_add_offset = False
+    scale_factor = 1.0
+    add_offset = 0.0
+    scale_error = False
+    if scale_attr is not None or offset_attr is not None:
+        scaled_already = True
+        get_auto = getattr(var, "get_auto_maskandscale", None)
+        if callable(get_auto):
+            try:
+                scaled_already = bool(get_auto())
+            except Exception:
+                scaled_already = True
+        else:
+            scaled_already = False
+        if not scaled_already:
+            apply_scale_factor = scale_attr is not None
+            apply_add_offset = offset_attr is not None
+            try:
+                if apply_scale_factor:
+                    scale_factor = float(_raw_scalar(scale_attr))
+                if apply_add_offset:
+                    add_offset = float(_raw_scalar(offset_attr))
+            except (TypeError, ValueError, OverflowError):
+                scale_error = True
+    return _NumericVariableSpec(
+        missing_values=missing_values,
+        valid_min=valid_min,
+        valid_max=valid_max,
+        apply_scale_factor=apply_scale_factor,
+        scale_factor=scale_factor,
+        apply_add_offset=apply_add_offset,
+        add_offset=add_offset,
+        scale_error=scale_error,
+    )
+
+
+def _finite_number_with_spec(
+    value: Any,
+    spec: _NumericVariableSpec,
+    *,
+    minimum: float | None = None,
+    maximum: float | None = None,
+) -> float | None:
+    if _masked_scalar(value):
+        return None
+    raw = _raw_scalar(value)
+    try:
+        number = float(raw)
+    except (TypeError, ValueError, OverflowError):
+        return None
+    if not math.isfinite(number):
+        return None
+    if spec.missing_values and any(number == missing for missing in spec.missing_values):
+        return None
+    if spec.valid_min is not None and number < spec.valid_min:
+        return None
+    if spec.valid_max is not None and number > spec.valid_max:
+        return None
+    if spec.apply_scale_factor or spec.apply_add_offset:
+        if spec.scale_error:
+            return None
+        if spec.apply_scale_factor:
+            number *= spec.scale_factor
+        if spec.apply_add_offset:
+            number += spec.add_offset
+        if not math.isfinite(number):
+            return None
+    if minimum is not None and number < minimum:
+        return None
+    if maximum is not None and number > maximum:
+        return None
+    return number
+
+
+def _numeric_slice(
+    values: Any,
+    spec: _NumericVariableSpec,
+    *,
+    minimum: float | None = None,
+    maximum: float | None = None,
+) -> tuple[Any, Any]:
+    """Decode a 1-D slice with one cached attribute spec.
+
+    Returns ``(data, valid)`` where ``data`` holds float64 values (or a Python
+    list for unusual/variable objects) and ``valid`` marks usable positions.
+    """
+    if _np is not None:
+        try:
+            if isinstance(values, _np.ma.MaskedArray):
+                mask = _np.ma.getmaskarray(values)
+                data = _np.ma.getdata(values)
+            else:
+                data = _np.asarray(values)
+                mask = None
+            if data.ndim == 1 and data.dtype.kind in "iufb" and (mask is None or mask.ndim <= 1):
+                arr = data.astype(_np.float64, copy=False)
+                if mask is None:
+                    valid = _np.ones(arr.shape, dtype=bool)
+                elif mask.ndim == 0:
+                    valid = _np.full(arr.shape, not bool(mask), dtype=bool)
+                else:
+                    valid = ~mask.astype(bool, copy=False)
+                valid &= _np.isfinite(arr)
+                for missing in spec.missing_values:
+                    if math.isfinite(missing):
+                        valid &= arr != missing
+                if spec.valid_min is not None:
+                    valid &= arr >= spec.valid_min
+                if spec.valid_max is not None:
+                    valid &= arr <= spec.valid_max
+                if spec.apply_scale_factor or spec.apply_add_offset:
+                    if spec.scale_error:
+                        valid &= False
+                    else:
+                        if spec.apply_scale_factor:
+                            arr = arr * spec.scale_factor
+                        if spec.apply_add_offset:
+                            arr = arr + spec.add_offset
+                        if spec.apply_scale_factor or spec.apply_add_offset:
+                            valid &= _np.isfinite(arr)
+                if minimum is not None:
+                    valid &= arr >= minimum
+                if maximum is not None:
+                    valid &= arr <= maximum
+                return arr, valid
+        except Exception:
+            pass
+    data_list: list[float] = []
+    valid_list: list[bool] = []
+    for index in range(len(values)):
+        number = _finite_number_with_spec(
+            values[index],
+            spec,
+            minimum=minimum,
+            maximum=maximum,
+        )
+        if number is None:
+            data_list.append(0.0)
+            valid_list.append(False)
+        else:
+            data_list.append(number)
+            valid_list.append(True)
+    return data_list, valid_list
+
+
+def _numeric_value(decoded: tuple[Any, Any], index: int) -> float | None:
+    data, valid = decoded
+    if not valid[index]:
+        return None
+    return float(data[index])
+
 
 def _quality_flag_text(value: Any, var: Any = None) -> str | None:
     if _masked_scalar(value):
@@ -696,6 +887,80 @@ def _quality_flag_text(value: Any, var: Any = None) -> str | None:
     if number.is_integer():
         return str(int(number))
     return format(number, ".6g")
+
+
+@dataclass(frozen=True)
+class _QualityFlagSpec:
+    missing_values: tuple[float, ...]
+    missing_texts: frozenset[str]
+
+
+def _quality_flag_spec(var: Any) -> _QualityFlagSpec:
+    missing_values = _attribute_values(_variable_attr(var, "missing_value", "_FillValue"))
+    return _QualityFlagSpec(
+        missing_values=missing_values,
+        missing_texts=frozenset(str(item) for item in missing_values),
+    )
+
+
+def _quality_flag_text_with_spec(value: Any, spec: _QualityFlagSpec) -> str | None:
+    if _masked_scalar(value):
+        return None
+    raw = _raw_scalar(value)
+    if isinstance(raw, (bytes, bytearray)):
+        text = bytes(raw).decode("utf-8", errors="ignore").strip("\x00 \t\r\n")
+        if not text:
+            return None
+        if spec.missing_texts and text in spec.missing_texts:
+            return None
+        return text
+    try:
+        number = float(raw)
+    except (TypeError, ValueError, OverflowError):
+        text = _scalar_text(raw)
+        return text or None
+    if not math.isfinite(number):
+        return None
+    if spec.missing_values and any(number == missing for missing in spec.missing_values):
+        return None
+    if number.is_integer():
+        return str(int(number))
+    return format(number, ".6g")
+
+
+def _quality_flag_slice(values: Any, spec: _QualityFlagSpec) -> list[str | None]:
+    if _np is not None:
+        try:
+            if isinstance(values, _np.ma.MaskedArray):
+                mask = _np.ma.getmaskarray(values)
+                data = _np.ma.getdata(values)
+            else:
+                data = _np.asarray(values)
+                mask = None
+            if data.ndim == 1 and data.dtype.kind in "iuf" and (mask is None or mask.ndim <= 1):
+                arr = data.astype(_np.float64, copy=False)
+                if mask is None:
+                    valid = _np.ones(arr.shape, dtype=bool)
+                elif mask.ndim == 0:
+                    valid = _np.full(arr.shape, not bool(mask), dtype=bool)
+                else:
+                    valid = ~mask.astype(bool, copy=False)
+                valid &= _np.isfinite(arr)
+                for missing in spec.missing_values:
+                    if math.isfinite(missing):
+                        valid &= arr != missing
+                result: list[str | None] = []
+                for number, ok in zip(arr.tolist(), valid.tolist()):
+                    if not ok:
+                        result.append(None)
+                    elif number.is_integer():
+                        result.append(str(int(number)))
+                    else:
+                        result.append(format(number, ".6g"))
+                return result
+        except Exception:
+            pass
+    return [_quality_flag_text_with_spec(values[index], spec) for index in range(len(values))]
 
 
 def _variable_ndim(var: Any) -> int | None:
@@ -865,6 +1130,193 @@ def _dataset_time_iso(value: Any, time_var: Any) -> str:
     raise ValueError("missing carbon observation time")
 
 
+@dataclass(frozen=True)
+class _TimeVariableSpec:
+    units: str
+    calendar: str
+    has_cf_units: bool
+    invalid_units: bool
+    missing_values: tuple[float, ...]
+
+
+def _time_variable_spec(time_var: Any) -> _TimeVariableSpec:
+    units = _variable_units(time_var)
+    has_cf_units = bool(units) and " since " in f" {units.casefold()} "
+    invalid_units = bool(units) and not has_cf_units
+    calendar = _dataset_time_calendar(time_var) if has_cf_units else "standard"
+    missing_values = _attribute_values(_variable_attr(time_var, "missing_value", "_FillValue"))
+    return _TimeVariableSpec(
+        units=units,
+        calendar=calendar,
+        has_cf_units=has_cf_units,
+        invalid_units=invalid_units,
+        missing_values=missing_values,
+    )
+
+
+def _decoded_datetime_iso(dt: Any) -> tuple[str, datetime]:
+    if hasattr(dt, "to_pydatetime"):
+        dt = dt.to_pydatetime()
+    if dt.tzinfo is None:
+        dt = dt.replace(tzinfo=UTC)
+    dt = dt.astimezone(UTC)
+    return dt.isoformat().replace("+00:00", "Z"), dt
+
+
+def _decode_time_values(
+    values: Any,
+    time_var: Any,
+    *,
+    spec: _TimeVariableSpec | None = None,
+) -> tuple[list[str | None], list[datetime | None]]:
+    time_spec = spec if spec is not None else _time_variable_spec(time_var)
+    length = len(values)
+    isos: list[str | None] = [None] * length
+    dts: list[datetime | None] = [None] * length
+    if time_spec.invalid_units:
+        return isos, dts
+    if _np is not None:
+        try:
+            if isinstance(values, _np.ma.MaskedArray):
+                mask = _np.ma.getmaskarray(values)
+                data = _np.ma.getdata(values)
+            else:
+                data = _np.asarray(values)
+                mask = None
+            if data.ndim == 1 and data.dtype.kind in "iuf" and (mask is None or mask.ndim <= 1):
+                arr = data.astype(_np.float64, copy=False)
+                if mask is None:
+                    valid = _np.ones(arr.shape, dtype=bool)
+                elif mask.ndim == 0:
+                    valid = _np.full(arr.shape, not bool(mask), dtype=bool)
+                else:
+                    valid = ~mask.astype(bool, copy=False)
+                valid &= _np.isfinite(arr)
+                for missing in time_spec.missing_values:
+                    if math.isfinite(missing):
+                        valid &= arr != missing
+                fast_isos: list[str | None] = [None] * length
+                fast_dts: list[datetime | None] = [None] * length
+                if time_spec.has_cf_units:
+                    valid_indexes = _np.flatnonzero(valid)
+                    if len(valid_indexes):
+                        from netCDF4 import num2date  # type: ignore
+
+                        decoded = num2date(
+                            arr[valid_indexes],
+                            units=time_spec.units,
+                            calendar=time_spec.calendar,
+                            only_use_cftime_datetimes=False,
+                        )
+                        decoded_items = list(decoded)
+                        if len(decoded_items) != len(valid_indexes):
+                            raise ValueError("unexpected CF time decode length")
+                        for index, decoded_time in zip(valid_indexes.tolist(), decoded_items):
+                            if _masked_scalar(decoded_time):
+                                continue
+                            iso, dt = _decoded_datetime_iso(decoded_time)
+                            fast_isos[index] = iso
+                            fast_dts[index] = dt
+                    return fast_isos, fast_dts
+                for index, (number, ok) in enumerate(zip(arr.tolist(), valid.tolist())):
+                    if not ok:
+                        continue
+                    try:
+                        dt = datetime.fromtimestamp(number, tz=UTC)
+                    except (OverflowError, OSError, ValueError):
+                        continue
+                    fast_isos[index] = dt.isoformat().replace("+00:00", "Z")
+                    fast_dts[index] = dt.astimezone(UTC)
+                return fast_isos, fast_dts
+        except Exception:
+            pass
+    for index in range(length):
+        try:
+            iso = _dataset_time_iso(values[index], time_var)
+        except ValueError:
+            continue
+        dts[index] = _parse_time(iso)
+        isos[index] = iso
+    return isos, dts
+
+
+def _sif_time_results(
+    values: Any,
+    time_var: Any,
+    date_text: str,
+    *,
+    spec: _TimeVariableSpec | None = None,
+) -> list[tuple[str, str, str]]:
+    fallback = (
+        datetime.strptime(date_text, "%Y%m%d").replace(tzinfo=UTC).isoformat().replace("+00:00", "Z"),
+        "date",
+        "filename_date",
+    )
+    time_spec = spec if spec is not None else _time_variable_spec(time_var)
+    length = len(values)
+    if not time_spec.has_cf_units:
+        return [fallback] * length
+    base = datetime.strptime(date_text, "%Y%m%d").replace(tzinfo=UTC)
+    isos, dts = _decode_time_values(values, time_var, spec=time_spec)
+    limit = timedelta(days=2)
+    results: list[tuple[str, str, str]] = []
+    for iso, dt in zip(isos, dts):
+        if iso is not None and dt is not None and abs(dt - base) <= limit:
+            results.append((iso, "second", "time_variable"))
+        else:
+            results.append(fallback)
+    return results
+
+
+def _decode_id_texts_from_values(values: Any, length: int) -> list[str]:
+    if _np is not None:
+        try:
+            if isinstance(values, _np.ma.MaskedArray):
+                mask = _np.ma.getmaskarray(values)
+                has_mask = bool(_np.any(mask))
+                data = _np.ma.getdata(values)
+            else:
+                has_mask = False
+                data = _np.asarray(values)
+            if not has_mask and data.ndim == 2 and data.dtype == _np.dtype("S1") and data.shape[0] == length:
+                width = int(data.shape[1])
+                if width <= 0:
+                    return [""] * length
+                arr = _np.ascontiguousarray(data)
+                if not bool(_np.any(arr.view(_np.uint8) >= 128)):
+                    delete_bytes = b"\x00 \t\r\n"
+                    rows = arr.view(f"S{width}").reshape(-1).tolist()
+                    return [row.translate(None, delete_bytes).decode("ascii") for row in rows]
+        except Exception:
+            pass
+    return [_scalar_text(values[index]) for index in range(length)]
+
+
+def _observation_id_texts_duplicates(texts: list[str]) -> bool:
+    seen: set[str] = set()
+    for text in texts:
+        if not text:
+            continue
+        if text in seen:
+            return True
+        seen.add(text)
+    return False
+
+
+def _formatted_observation_id(
+    text: str,
+    global_index: int,
+    *,
+    source_token: str,
+    duplicate_ids: bool,
+) -> str:
+    if not text:
+        return f"{source_token}-{global_index:08d}"
+    if duplicate_ids:
+        return f"{text}:{source_token}-{global_index:08d}"
+    return text
+
+
 def _observation_id_duplicates(id_var: Any) -> bool:
     if id_var is None:
         return False
@@ -879,9 +1331,8 @@ def _observation_id_duplicates(id_var: Any) -> bool:
         length = len(values)
     except TypeError:
         return False
-    decoded = [_scalar_text(values[idx]) for idx in range(length)]
-    nonempty = [value for value in decoded if value]
-    return len(nonempty) != len(set(nonempty))
+    decoded = _decode_id_texts_from_values(values, length)
+    return _observation_id_texts_duplicates(decoded)
 
 
 def _dataset_observation_id(
@@ -1003,6 +1454,60 @@ def _dataset_footprint(
     return _dataset_footprint_value(footprint_lon_var, footprint_lat_var, offset, axis=axis)
 
 
+def _decode_footprint_slice(
+    footprint_lon_var: Any,
+    footprint_lat_var: Any,
+    start_index: int,
+    end_index: int,
+    axis: int,
+    lon_spec: _NumericVariableSpec,
+    lat_spec: _NumericVariableSpec,
+) -> tuple[tuple[Any, Any], tuple[Any, Any]] | None:
+    if _np is None:
+        return None
+    try:
+        if axis == 0:
+            lon_block = footprint_lon_var[:, start_index:end_index]
+            lat_block = footprint_lat_var[:, start_index:end_index]
+            lon_arr = _np.ma.asarray(lon_block)
+            lat_arr = _np.ma.asarray(lat_block)
+            if lon_arr.ndim != 2 or lat_arr.ndim != 2:
+                return None
+            lon_arr = _np.ma.transpose(lon_arr)
+            lat_arr = _np.ma.transpose(lat_arr)
+        else:
+            lon_block = footprint_lon_var[start_index:end_index, :]
+            lat_block = footprint_lat_var[start_index:end_index, :]
+            lon_arr = _np.ma.asarray(lon_block)
+            lat_arr = _np.ma.asarray(lat_block)
+        if lon_arr.ndim != 2 or lat_arr.ndim != 2 or lon_arr.shape != lat_arr.shape:
+            return None
+        if lon_arr.shape[1] != 4:
+            return None
+        lon_decoded = _numeric_slice(lon_arr.reshape(-1), lon_spec, minimum=-180.0, maximum=180.0)
+        lat_decoded = _numeric_slice(lat_arr.reshape(-1), lat_spec, minimum=-90.0, maximum=90.0)
+        return lon_decoded, lat_decoded
+    except Exception:
+        return None
+
+
+def _decoded_footprint_points(
+    decoded: tuple[tuple[Any, Any], tuple[Any, Any]],
+    offset: int,
+) -> list[list[float]] | None:
+    lon_decoded, lat_decoded = decoded
+    base = offset * 4
+    points: list[list[float]] = []
+    for vertex_index in range(4):
+        position = base + vertex_index
+        lon = _numeric_value(lon_decoded, position)
+        lat = _numeric_value(lat_decoded, position)
+        if lon is None or lat is None:
+            return None
+        points.append([lon, lat])
+    return points
+
+
 def _dataset_observation_count(ds: Any) -> int:
     for variable in (
         _dataset_variable(ds, "sounding_id", "exposure_id", "exposureID", "observation_id"),
@@ -1104,13 +1609,49 @@ def _build_oco2_lite_observations(
     quality_flags = quality_var[selection]
     xco2_x2019_values = xco2_x2019_var[selection] if xco2_x2019_var is not None else None
 
+    lat_decoded = _numeric_slice(
+        latitudes,
+        _numeric_variable_spec(latitude_var),
+        minimum=-90.0,
+        maximum=90.0,
+    )
+    lon_decoded = _numeric_slice(
+        longitudes,
+        _numeric_variable_spec(longitude_var),
+        minimum=-180.0,
+        maximum=180.0,
+    )
+    xco2_decoded = _numeric_slice(xco2_values, _numeric_variable_spec(xco2_var))
+    time_isos, _ = _decode_time_values(times, time_var, spec=_time_variable_spec(time_var))
+    quality_flags_decoded = _quality_flag_slice(quality_flags, _quality_flag_spec(quality_var))
+    xco2_x2019_decoded = (
+        _numeric_slice(xco2_x2019_values, _numeric_variable_spec(xco2_x2019_var))
+        if xco2_x2019_values is not None and xco2_x2019_var is not None
+        else None
+    )
+    footprint_decoded = (
+        _decode_footprint_slice(
+            vertex_lon_var,
+            vertex_lat_var,
+            start_index,
+            end_index,
+            vertex_axis,
+            _numeric_variable_spec(vertex_lon_var),
+            _numeric_variable_spec(vertex_lat_var),
+        )
+        if vertex_axis is not None
+        else None
+    )
+
     observations: list[CarbonSatelliteObservation] = []
     source_format = f"{satellite.casefold()}_lite_nc4"
+    source_ref = source_uri or str(path)
+    source_token = _source_identity_token(source_ref)
     for offset in range(end_index - start_index):
         source_index = start_index + offset
-        lat = _finite_number(latitudes[offset], latitude_var, minimum=-90.0, maximum=90.0)
-        lon = _finite_number(longitudes[offset], longitude_var, minimum=-180.0, maximum=180.0)
-        xco2 = _finite_number(xco2_values[offset], xco2_var)
+        lat = _numeric_value(lat_decoded, offset)
+        lon = _numeric_value(lon_decoded, offset)
+        xco2 = _numeric_value(xco2_decoded, offset)
         if lat is None or lon is None or xco2 is None:
             continue
         xco2 *= unit_multiplier
@@ -1118,28 +1659,30 @@ def _build_oco2_lite_observations(
             continue
         sounding_id_text = _scalar_text(sounding_ids[offset])
         if not sounding_id_text or sounding_id_text in {"0", "0.0"}:
-            observation_id = _generated_observation_id(source_uri or str(path), source_index)
+            observation_id = f"{source_token}-{source_index:08d}"
         else:
             observation_id = sounding_id_text
-        try:
-            acq_time = _dataset_time_iso(times[offset], time_var)
-        except ValueError:
+        acq_time = time_isos[offset]
+        if acq_time is None:
             if not sounding_id_text or sounding_id_text in {"0", "0.0"}:
                 continue
             try:
                 acq_time = _format_oco_sounding_time(sounding_id_text)
             except ValueError:
                 continue
-        quality_flag = _quality_flag_text(quality_flags[offset], quality_var)
-        footprint = _dataset_footprint_value(
-            vertex_lon_var,
-            vertex_lat_var,
-            source_index,
-            axis=vertex_axis,
-        )
+        quality_flag = quality_flags_decoded[offset]
+        if footprint_decoded is not None:
+            footprint = _decoded_footprint_points(footprint_decoded, offset)
+        else:
+            footprint = _dataset_footprint_value(
+                vertex_lon_var,
+                vertex_lat_var,
+                source_index,
+                axis=vertex_axis,
+            )
         metadata: dict[str, Any] = {"source_format": source_format}
-        if xco2_x2019_values is not None and xco2_x2019_var is not None:
-            xco2_x2019 = _finite_number(xco2_x2019_values[offset], xco2_x2019_var)
+        if xco2_x2019_decoded is not None:
+            xco2_x2019 = _numeric_value(xco2_x2019_decoded, offset)
             if xco2_x2019 is not None:
                 xco2_x2019 *= xco2_x2019_multiplier
                 if math.isfinite(xco2_x2019) and 0.0 < xco2_x2019 <= 10_000.0:
@@ -1235,7 +1778,6 @@ def _build_generic_xco2_observations(
             count,
             label="carbon",
         )
-    duplicate_ids = _observation_id_duplicates(observation_id_var)
 
     end_index = min(stop_index, count)
     if start_index >= end_index:
@@ -1247,40 +1789,98 @@ def _build_generic_xco2_observations(
     xco2_values = xco2_var[selection]
     quality_flags = quality_var[selection] if quality_var is not None else None
 
+    id_texts: list[str] | None = None
+    duplicate_ids = False
+    if observation_id_var is not None:
+        try:
+            raw_ids = observation_id_var[:]
+            raw_id_length = len(raw_ids)
+        except Exception:
+            raw_ids = None
+            raw_id_length = 0
+        if raw_ids is not None:
+            id_texts = _decode_id_texts_from_values(raw_ids, raw_id_length)
+            duplicate_ids = _observation_id_texts_duplicates(id_texts)
+
+    lat_decoded = _numeric_slice(
+        latitudes,
+        _numeric_variable_spec(latitude_var),
+        minimum=-90.0,
+        maximum=90.0,
+    )
+    lon_decoded = _numeric_slice(
+        longitudes,
+        _numeric_variable_spec(longitude_var),
+        minimum=-180.0,
+        maximum=180.0,
+    )
+    xco2_decoded = _numeric_slice(xco2_values, _numeric_variable_spec(xco2_var))
+    time_isos, _ = _decode_time_values(times, time_var, spec=_time_variable_spec(time_var))
+    quality_flags_decoded = (
+        _quality_flag_slice(quality_flags, _quality_flag_spec(quality_var))
+        if quality_flags is not None and quality_var is not None
+        else None
+    )
+    footprint_decoded = None
+    if footprint_axis is not None and footprint_lon_var is not None and footprint_lat_var is not None:
+        footprint_decoded = _decode_footprint_slice(
+            footprint_lon_var,
+            footprint_lat_var,
+            start_index,
+            end_index,
+            footprint_axis,
+            _numeric_variable_spec(footprint_lon_var),
+            _numeric_variable_spec(footprint_lat_var),
+        )
+
     observations: list[CarbonSatelliteObservation] = []
+    source_token = _source_identity_token(source_uri)
     for offset in range(end_index - start_index):
         source_index = start_index + offset
-        lat = _finite_number(latitudes[offset], latitude_var, minimum=-90.0, maximum=90.0)
-        lon = _finite_number(longitudes[offset], longitude_var, minimum=-180.0, maximum=180.0)
-        xco2 = _finite_number(xco2_values[offset], xco2_var)
+        lat = _numeric_value(lat_decoded, offset)
+        lon = _numeric_value(lon_decoded, offset)
+        xco2 = _numeric_value(xco2_decoded, offset)
         if lat is None or lon is None or xco2 is None:
             continue
         xco2 *= unit_multiplier
         if not math.isfinite(xco2) or not (0.0 < xco2 <= 10_000.0):
             continue
-        try:
-            acq_time = _dataset_time_iso(times[offset], time_var)
-        except ValueError:
+        acq_time = time_isos[offset]
+        if acq_time is None:
             continue
-        quality_flag = None
-        if quality_flags is not None and quality_var is not None:
-            quality_flag = _quality_flag_text(quality_flags[offset], quality_var)
-        footprint = _dataset_footprint_value(
-            footprint_lon_var,
-            footprint_lat_var,
-            source_index,
-            axis=footprint_axis,
-        )
+        quality_flag = quality_flags_decoded[offset] if quality_flags_decoded is not None else None
+        if footprint_decoded is not None:
+            footprint = _decoded_footprint_points(footprint_decoded, offset)
+        elif footprint_axis is not None:
+            footprint = _dataset_footprint_value(
+                footprint_lon_var,
+                footprint_lat_var,
+                source_index,
+                axis=footprint_axis,
+            )
+        else:
+            footprint = None
+        if observation_id_var is None:
+            observation_id = f"{source_token}-{source_index:08d}"
+        elif id_texts is not None and source_index < len(id_texts):
+            observation_id = _formatted_observation_id(
+                id_texts[source_index],
+                source_index,
+                source_token=source_token,
+                duplicate_ids=duplicate_ids,
+            )
+        else:
+            observation_id = _dataset_observation_id(
+                observation_id_var,
+                offset,
+                start_index,
+                source_ref=source_uri,
+                duplicate_ids=duplicate_ids,
+            )
         observations.append(
             CarbonSatelliteObservation(
                 satellite=satellite,
-                observation_id=_dataset_observation_id(
-                    observation_id_var,
-                    offset,
-                    start_index,
-                    source_ref=source_uri,
-                    duplicate_ids=duplicate_ids,
-                ),
+                observation_id=observation_id,
                 acq_time=acq_time,
                 lon=lon,
                 lat=lat,
@@ -1496,33 +2096,82 @@ def _load_oco2_sif_slice_locked(
     source_token = _source_identity_token(source_ref)
     source_format = _sif_source_format(path)
     satellite = _satellite_from_text(path.name) or "OCO2"
+    lat_decoded = _numeric_slice(
+        latitudes,
+        _numeric_variable_spec(latitude_var),
+        minimum=-90.0,
+        maximum=90.0,
+    )
+    lon_decoded = _numeric_slice(
+        longitudes,
+        _numeric_variable_spec(longitude_var),
+        minimum=-180.0,
+        maximum=180.0,
+    )
+    measurement_decoded = {
+        name: _numeric_slice(
+            measurements[name],
+            _numeric_variable_spec(variable),
+            minimum=-10_000.0,
+            maximum=10_000.0,
+        )
+        for name, variable in measurement_vars
+    }
+    uncertainty_decoded = {
+        name: _numeric_slice(
+            uncertainties[name],
+            _numeric_variable_spec(variable),
+            minimum=-10_000.0,
+            maximum=10_000.0,
+        )
+        for name, variable in uncertainty_vars
+    }
+    quality_decoded = (
+        _quality_flag_slice(qualities, _quality_flag_spec(quality_var))
+        if qualities is not None and quality_var is not None
+        else None
+    )
+    time_results = _sif_time_results(
+        times,
+        time_var,
+        date_text,
+        spec=_time_variable_spec(time_var),
+    )
+    footprint_decoded = (
+        _decode_footprint_slice(
+            footprint_lon_var,
+            footprint_lat_var,
+            start_index,
+            end_index,
+            footprint_axis,
+            _numeric_variable_spec(footprint_lon_var),
+            _numeric_variable_spec(footprint_lat_var),
+        )
+        if footprint_axis is not None and footprint_lon_var is not None and footprint_lat_var is not None
+        else None
+    )
+    measurement_priority = sorted((name for name, _variable in measurement_vars), key=_measurement_sort_key)
     observations: list[CarbonSatelliteObservation] = []
     for offset in range(end_index - start_index):
         source_index = start_index + offset
-        lat = _finite_number(latitudes[offset], latitude_var, minimum=-90.0, maximum=90.0)
-        lon = _finite_number(longitudes[offset], longitude_var, minimum=-180.0, maximum=180.0)
+        lat = _numeric_value(lat_decoded, offset)
+        lon = _numeric_value(lon_decoded, offset)
         if lat is None or lon is None:
             continue
         measurement_values: dict[str, float] = {}
-        for name, variable in measurement_vars:
-            value = _finite_number(measurements[name][offset], variable, minimum=-10_000.0, maximum=10_000.0)
+        for name, decoded in measurement_decoded.items():
+            value = _numeric_value(decoded, offset)
             if value is not None:
                 measurement_values[name] = value
         if not measurement_values:
             continue
         uncertainty_values: dict[str, float] = {}
-        for name, variable in uncertainty_vars:
-            value = _finite_number(uncertainties[name][offset], variable, minimum=-10_000.0, maximum=10_000.0)
+        for name, decoded in uncertainty_decoded.items():
+            value = _numeric_value(decoded, offset)
             if value is not None:
                 uncertainty_values[name] = value
-        quality_flag = None
-        if qualities is not None and quality_var is not None:
-            quality_flag = _quality_flag_text(qualities[offset], quality_var)
-        acq_time, time_precision, time_source = _sif_time_with_metadata(
-            times[offset],
-            date_text,
-            time_var,
-        )
+        quality_flag = quality_decoded[offset] if quality_decoded is not None else None
+        acq_time, time_precision, time_source = time_results[offset]
         metadata: dict[str, Any] = {
             "source_format": source_format,
             "schema_kind": "oco2_sif_l2",
@@ -1534,6 +2183,18 @@ def _load_oco2_sif_slice_locked(
         if uncertainty_values:
             metadata["measurement_uncertainties"] = uncertainty_values
             metadata["uncertainty_units"] = uncertainty_units
+        if footprint_decoded is not None:
+            footprint = _decoded_footprint_points(footprint_decoded, offset)
+        elif footprint_axis is not None:
+            footprint = _dataset_footprint_value(
+                footprint_lon_var,
+                footprint_lat_var,
+                source_index,
+                axis=footprint_axis,
+            )
+        else:
+            footprint = None
+        default_name = next(name for name in measurement_priority if name in measurement_values)
         observations.append(
             CarbonSatelliteObservation(
                 satellite=satellite,
@@ -1541,14 +2202,9 @@ def _load_oco2_sif_slice_locked(
                 acq_time=acq_time,
                 lon=lon,
                 lat=lat,
-                xco2=measurement_values[_default_measurement_name(measurement_values)],
+                xco2=measurement_values[default_name],
                 quality_flag=quality_flag,
-                footprint=_dataset_footprint_value(
-                    footprint_lon_var,
-                    footprint_lat_var,
-                    source_index,
-                    axis=footprint_axis,
-                ),
+                footprint=footprint,
                 source_uri=source_ref,
                 source_index=source_index,
                 metadata=metadata,
@@ -1751,29 +2407,24 @@ def _load_tropomi_sif_slice_locked(
     row_start = start_index // ground_pixels
     row_stop = (end_index - 1) // ground_pixels + 1
     delta_times = _tropomi_scanline_slice(delta_time_var, row_start, row_stop)
-    scanline_time_cache: dict[int, tuple[str, str, str]] = {}
-
-    def scanline_time(scanline: int) -> tuple[str, str, str]:
-        cached = scanline_time_cache.get(scanline)
-        if cached is not None:
-            return cached
-        if reference_time is not None and delta_origin is not None:
-            try:
-                delta_iso = _dataset_time_iso(delta_times[scanline - row_start], delta_time_var)
-                actual = reference_time + (_parse_time(delta_iso) - delta_origin)
-                if abs(actual - base) <= timedelta(days=2):
-                    result = (
-                        actual.isoformat().replace("+00:00", "Z"),
-                        "second",
-                        "delta_time_reference_time",
-                    )
-                    scanline_time_cache[scanline] = result
-                    return result
-            except ValueError:
-                pass
-        result = (fallback_time, "date", "filename_date")
-        scanline_time_cache[scanline] = result
-        return result
+    fallback_time_result = (fallback_time, "date", "filename_date")
+    scanline_time_results: list[tuple[str, str, str]] = [fallback_time_result] * (row_stop - row_start)
+    if reference_time is not None and delta_origin is not None:
+        delta_isos, delta_dts = _decode_time_values(
+            delta_times,
+            delta_time_var,
+            spec=_time_variable_spec(delta_time_var),
+        )
+        for scanline_offset, (delta_iso, delta_dt) in enumerate(zip(delta_isos, delta_dts)):
+            if delta_iso is None or delta_dt is None:
+                continue
+            actual = reference_time + (delta_dt - delta_origin)
+            if abs(actual - base) <= timedelta(days=2):
+                scanline_time_results[scanline_offset] = (
+                    actual.isoformat().replace("+00:00", "Z"),
+                    "second",
+                    "delta_time_reference_time",
+                )
 
     latitudes = _tropomi_pixel_slice(latitude_var, start_index, end_index, shape)
     longitudes = _tropomi_pixel_slice(longitude_var, start_index, end_index, shape)
@@ -1789,11 +2440,53 @@ def _load_tropomi_sif_slice_locked(
         name: _tropomi_pixel_slice(variable, start_index, end_index, shape)
         for name, variable in qa_vars
     }
-    qa_by_wavelength: dict[str, tuple[str, Any]] = {}
+    qa_by_wavelength: dict[str, str] = {}
     for name, variable in qa_vars:
         match = _TROPOMI_QA_RE.fullmatch(name)
         if match:
-            qa_by_wavelength[match.group(1)] = (name, variable)
+            qa_by_wavelength[match.group(1)] = name
+    measurement_qa_name: dict[str, str | None] = {}
+    for name, _variable in measurement_vars:
+        wavelength_match = re.search(r"(\d+)", name)
+        measurement_qa_name[name] = (
+            qa_by_wavelength.get(wavelength_match.group(1)) if wavelength_match is not None else None
+        )
+
+    lat_decoded = _numeric_slice(
+        latitudes,
+        _numeric_variable_spec(latitude_var),
+        minimum=-90.0,
+        maximum=90.0,
+    )
+    lon_decoded = _numeric_slice(
+        longitudes,
+        _numeric_variable_spec(longitude_var),
+        minimum=-180.0,
+        maximum=180.0,
+    )
+    measurement_decoded = {
+        name: _numeric_slice(
+            measurement_slices[name],
+            _numeric_variable_spec(variable),
+            minimum=-10_000.0,
+            maximum=10_000.0,
+        )
+        for name, variable in measurement_vars
+    }
+    error_decoded = {
+        name: _numeric_slice(
+            error_slices[name],
+            _numeric_variable_spec(variable),
+            minimum=-10_000.0,
+            maximum=10_000.0,
+        )
+        for name, variable in error_vars
+    }
+    qa_decoded = {
+        name: _quality_flag_slice(qa_slices[name], _quality_flag_spec(variable))
+        for name, variable in qa_vars
+    }
+    measurement_priority = sorted((name for name, _variable in measurement_vars), key=_measurement_sort_key)
 
     source_ref = source_uri or str(path)
     source_token = _source_identity_token(source_ref)
@@ -1801,46 +2494,34 @@ def _load_tropomi_sif_slice_locked(
     observations: list[CarbonSatelliteObservation] = []
     for local_index in range(end_index - start_index):
         source_index = start_index + local_index
-        lat = _finite_number(latitudes[local_index], latitude_var, minimum=-90.0, maximum=90.0)
-        lon = _finite_number(longitudes[local_index], longitude_var, minimum=-180.0, maximum=180.0)
+        lat = _numeric_value(lat_decoded, local_index)
+        lon = _numeric_value(lon_decoded, local_index)
         if lat is None or lon is None:
             continue
         measurement_values: dict[str, float] = {}
-        for name, variable in measurement_vars:
-            value = _finite_number(
-                measurement_slices[name][local_index],
-                variable,
-                minimum=-10_000.0,
-                maximum=10_000.0,
-            )
+        for name, _variable in measurement_vars:
+            value = _numeric_value(measurement_decoded[name], local_index)
             if value is not None:
                 measurement_values[name] = value
         if not measurement_values:
             continue
         uncertainty_values: dict[str, float] = {}
-        for name, variable in error_vars:
-            value = _finite_number(
-                error_slices[name][local_index],
-                variable,
-                minimum=-10_000.0,
-                maximum=10_000.0,
-            )
+        for name, _variable in error_vars:
+            value = _numeric_value(error_decoded[name], local_index)
             if value is not None:
                 uncertainty_values[name] = value
         measurement_quality: dict[str, str] = {}
         for measurement_name in measurement_values:
-            wavelength_match = re.search(r"(\d+)", measurement_name)
-            if not wavelength_match:
+            qa_name = measurement_qa_name.get(measurement_name)
+            if qa_name is None:
                 continue
-            qa_info = qa_by_wavelength.get(wavelength_match.group(1))
-            if qa_info is None:
-                continue
-            qa_name, qa_variable = qa_info
-            qa_value = _quality_flag_text(qa_slices[qa_name][local_index], qa_variable)
+            qa_value = qa_decoded[qa_name][local_index]
             if qa_value is not None:
                 measurement_quality[measurement_name] = qa_value
-        default_name = _default_measurement_name(measurement_values)
-        acq_time, time_precision, time_source = scanline_time(source_index // ground_pixels)
+        default_name = next(name for name in measurement_priority if name in measurement_values)
+        acq_time, time_precision, time_source = scanline_time_results[
+            source_index // ground_pixels - row_start
+        ]
         metadata: dict[str, Any] = {
             "source_format": source_format,
             "schema_kind": "tropomi_sif_l2",
@@ -1896,8 +2577,7 @@ def _load_tansat_sif_slice_locked(
     if missing:
         raise ValueError("TanSat SIF L2 file is missing variables: " + ", ".join(missing))
     measurement_vars = _sif_measurement_variables(ds)
-    for name, _variable in measurement_vars:
-        _sif_unit(_variable)
+    units_map = {name: _sif_unit(variable) for name, variable in measurement_vars}
     count = _require_one_dimensional(latitude_var, "Latitude")
     _require_one_dimensional(longitude_var, "Longitude", expected_length=count)
     _require_one_dimensional(time_var, "Time", expected_length=count)
@@ -1919,29 +2599,75 @@ def _load_tansat_sif_slice_locked(
     longitudes = longitude_var[selection]
     times = time_var[selection]
     measurements = {name: variable[selection] for name, variable in measurement_vars}
-    units_map = {name: _sif_unit(variable) for name, variable in measurement_vars}
     source_ref = source_uri or str(path)
     source_token = _source_identity_token(source_ref)
     source_format = _sif_source_format(path)
+    lat_decoded = _numeric_slice(
+        latitudes,
+        _numeric_variable_spec(latitude_var),
+        minimum=-90.0,
+        maximum=90.0,
+    )
+    lon_decoded = _numeric_slice(
+        longitudes,
+        _numeric_variable_spec(longitude_var),
+        minimum=-180.0,
+        maximum=180.0,
+    )
+    measurement_decoded = {
+        name: _numeric_slice(
+            measurements[name],
+            _numeric_variable_spec(variable),
+            minimum=-10_000.0,
+            maximum=10_000.0,
+        )
+        for name, variable in measurement_vars
+    }
+    time_results = _sif_time_results(
+        times,
+        time_var,
+        date_text,
+        spec=_time_variable_spec(time_var),
+    )
+    footprint_decoded = (
+        _decode_footprint_slice(
+            footprint_lon_var,
+            footprint_lat_var,
+            start_index,
+            end_index,
+            footprint_axis,
+            _numeric_variable_spec(footprint_lon_var),
+            _numeric_variable_spec(footprint_lat_var),
+        )
+        if footprint_axis is not None
+        else None
+    )
+    measurement_priority = sorted((name for name, _variable in measurement_vars), key=_measurement_sort_key)
     observations: list[CarbonSatelliteObservation] = []
     for offset in range(end_index - start_index):
-        lat = _finite_number(latitudes[offset], latitude_var, minimum=-90.0, maximum=90.0)
-        lon = _finite_number(longitudes[offset], longitude_var, minimum=-180.0, maximum=180.0)
+        lat = _numeric_value(lat_decoded, offset)
+        lon = _numeric_value(lon_decoded, offset)
         if lat is None or lon is None:
             continue
         measurement_values: dict[str, float] = {}
         for name, _variable in measurement_vars:
-            value = _finite_number(measurements[name][offset], _variable, minimum=-10_000.0, maximum=10_000.0)
+            value = _numeric_value(measurement_decoded[name], offset)
             if value is not None:
                 measurement_values[name] = value
         if not measurement_values:
             continue
         source_index = start_index + offset
-        acq_time, time_precision, time_source = _sif_time_with_metadata(
-            times[offset],
-            date_text,
-            time_var,
-        )
+        acq_time, time_precision, time_source = time_results[offset]
+        if footprint_decoded is not None:
+            footprint = _decoded_footprint_points(footprint_decoded, offset)
+        else:
+            footprint = _dataset_footprint_value(
+                footprint_lon_var,
+                footprint_lat_var,
+                source_index,
+                axis=footprint_axis,
+            )
+        default_name = next(name for name in measurement_priority if name in measurement_values)
         observations.append(
             CarbonSatelliteObservation(
                 satellite="TanSat",
@@ -1949,14 +2675,9 @@ def _load_tansat_sif_slice_locked(
                 acq_time=acq_time,
                 lon=lon,
                 lat=lat,
-                xco2=measurement_values[_default_measurement_name(measurement_values)],
+                xco2=measurement_values[default_name],
                 quality_flag=None,
-                footprint=_dataset_footprint_value(
-                    footprint_lon_var,
-                    footprint_lat_var,
-                    source_index,
-                    axis=footprint_axis,
-                ),
+                footprint=footprint,
                 source_uri=source_ref,
                 source_index=source_index,
                 metadata={
@@ -2104,7 +2825,13 @@ def _load_oco2_lite_with_netcdf4(
             )
 
 
-def _oco2_lite_observation_count(path: Path) -> int | None:
+def carbon_observation_count(path: Path, *, product_type: str) -> int | None:
+    normalize_carbon_product_type(product_type)
+    suffix = path.suffix.lower()
+    if suffix not in {".nc", ".nc4", ".h5", ".hdf", ".hdf5", ".sif"}:
+        return None
+    if not get_carbon_product_adapter(product_type).supports_file(path):
+        return None
     Dataset = _netcdf4_dataset_class()
     if Dataset is None:
         return None
@@ -2165,7 +2892,34 @@ def _load_oco2_lite_observation_slice_locked(
         )
 
 
-def _load_carbon_observation_slice(
+def _validate_product_observations(
+    observations: list[CarbonSatelliteObservation],
+    product_type: str,
+) -> None:
+    if product_type == "tansat":
+        unsupported = sorted(
+            {
+                observation.satellite
+                for observation in observations
+                if _normalize_satellite_name(observation.satellite).casefold() != "tansat"
+            }
+        )
+        if unsupported:
+            raise ValueError(f"TanSat product requires TanSat observations, found: {', '.join(unsupported)}")
+    elif product_type == "sif":
+        allowed_sif_satellites = {"tansat", "oco2", "tropomi"}
+        unsupported = sorted(
+            {
+                observation.satellite
+                for observation in observations
+                if _normalize_satellite_name(observation.satellite).casefold() not in allowed_sif_satellites
+            }
+        )
+        if unsupported:
+            raise ValueError(f"SIF product requires supported SIF observations, found: {', '.join(unsupported)}")
+
+
+def load_carbon_observation_slice(
     path: Path,
     start_index: int,
     stop_index: int,
@@ -2173,9 +2927,13 @@ def _load_carbon_observation_slice(
     product_type: str,
     source_uri: str | None = None,
 ) -> list[CarbonSatelliteObservation]:
-    if normalize_carbon_product_type(product_type) == "sif":
-        return _load_sif_observation_slice(path, start_index, stop_index, source_uri=source_uri)
-    return _load_oco2_lite_observation_slice(path, start_index, stop_index, source_uri=source_uri)
+    normalized_product_type = normalize_carbon_product_type(product_type)
+    if normalized_product_type == "sif":
+        observations = _load_sif_observation_slice(path, start_index, stop_index, source_uri=source_uri)
+    else:
+        observations = _load_oco2_lite_observation_slice(path, start_index, stop_index, source_uri=source_uri)
+    _validate_product_observations(observations, normalized_product_type)
+    return observations
 
 
 _NUMBER_RE = re.compile(r"[-+]?(?:\d+\.\d*|\.\d+|\d+)(?:[eE][-+]?\d+)?")
@@ -2341,7 +3099,9 @@ def _resolve_oco2_lite_source_path(source_uri: str) -> Path:
 
 
 def _oco2_lite_observation_count_for_source(source_uri: str) -> int | None:
-    return _oco2_lite_observation_count(_resolve_oco2_lite_source_path(source_uri))
+    resolved = _resolve_oco2_lite_source_path(source_uri)
+    product_type = "sif" if resolved.suffix.lower() == ".sif" else "xco2"
+    return carbon_observation_count(resolved, product_type=product_type)
 
 
 def _resolve_partition_chunk_size(requested_chunk_size: int, total_observations: int, worker_count: int) -> int:
@@ -2477,8 +3237,9 @@ def _partition_observation_chunk(
     )
     rows: list[dict[str, Any]] = []
     for observation, address, timestamp, st_code in zip(observations, addresses, timestamps, st_codes):
-        for measurement_name in _measurement_names(observation):
-            selected = _select_measurement(observation, measurement_name)
+        values = _measurement_values(observation)
+        if not values:
+            selected = _select_measurement(observation, None)
             if selected is None:
                 continue
             selected_name, selected_value, selected_unit = selected
@@ -2495,6 +3256,32 @@ def _partition_observation_chunk(
                     selected_unit=selected_unit,
                 )
             )
+            continue
+        normalized_by_name = {name: _normalize_measurement_name(name) for name in values}
+        names_by_normalized: dict[str, list[str]] = {}
+        for name in values:
+            names_by_normalized.setdefault(normalized_by_name[name], []).append(name)
+        for measurement_name in sorted(values, key=_measurement_sort_key):
+            matches = names_by_normalized[normalized_by_name[measurement_name]]
+            if len(matches) > 1:
+                raise ValueError(
+                    f"carbon observation measurement {measurement_name!r} is ambiguous; "
+                    f"matches={sorted(matches)}"
+                )
+            selected_name = matches[0]
+            rows.append(
+                _partition_observation_row(
+                    observation,
+                    config,
+                    product_type=product_type,
+                    address=address,
+                    timestamp=timestamp,
+                    st_code=st_code,
+                    selected_name=selected_name,
+                    selected_value=values[selected_name],
+                    selected_unit=_measurement_unit(observation, selected_name),
+                )
+            )
     return rows
 
 
@@ -2505,34 +3292,13 @@ def _partition_source_slice_chunk(
     resolved_source_path: str | None = None,
 ) -> list[dict[str, Any]]:
     normalized_product_type = normalize_carbon_product_type(config.product_type)
-    observations = _load_carbon_observation_slice(
+    observations = load_carbon_observation_slice(
         Path(resolved_source_path or _resolve_oco2_lite_source_path(chunk.source_uri)),
         chunk.start_index,
         chunk.stop_index,
         product_type=normalized_product_type,
         source_uri=chunk.source_uri,
     )
-    if normalized_product_type == "tansat":
-        unsupported = sorted(
-            {
-                observation.satellite
-                for observation in observations
-                if _normalize_satellite_name(observation.satellite).casefold() != "tansat"
-            }
-        )
-        if unsupported:
-            raise ValueError(f"TanSat product requires TanSat observations, found: {', '.join(unsupported)}")
-    elif normalized_product_type == "sif":
-        allowed_sif_satellites = {"tansat", "oco2", "tropomi"}
-        unsupported = sorted(
-            {
-                observation.satellite
-                for observation in observations
-                if _normalize_satellite_name(observation.satellite).casefold() not in allowed_sif_satellites
-            }
-        )
-        if unsupported:
-            raise ValueError(f"SIF product requires supported SIF observations, found: {', '.join(unsupported)}")
     return _partition_observation_chunk(observations, config)
 
 

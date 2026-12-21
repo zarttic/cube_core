@@ -211,11 +211,15 @@ def _errors_from_findings(quality_run_id: UUID, rule_code: str, findings: tuple[
 
 
 def _write_findings(tx, *, lease: QualityLease, rule_code: str, findings: tuple[QualityFinding, ...]) -> None:
-    errors = _errors_from_findings(lease.quality_run_id, rule_code, findings)
-    for offset in range(0, len(errors), ERROR_BATCH_SIZE):
+    for offset in range(0, len(findings), ERROR_BATCH_SIZE):
+        errors = _errors_from_findings(
+            lease.quality_run_id,
+            rule_code,
+            findings[offset : offset + ERROR_BATCH_SIZE],
+        )
         if not heartbeat_quality_run(tx, lease=lease, now=datetime.now(UTC)):
             raise RuntimeError(f"quality run lease expired: {lease.quality_run_id}")
-        write_quality_error_batch(tx, quality_run_id=lease.quality_run_id, errors=errors[offset : offset + ERROR_BATCH_SIZE])
+        write_quality_error_batch(tx, quality_run_id=lease.quality_run_id, errors=errors)
 
 
 def _evaluate_carbon_rule_group(

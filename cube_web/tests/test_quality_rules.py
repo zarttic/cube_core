@@ -1002,3 +1002,72 @@ def test_carbon_group_respects_rule_selectability_and_cancellation() -> None:
     assert repository.cursors[0].closed is False
     events.close()
     assert repository.cursors[0].closed is True
+
+
+def test_time_bucket_consistency_reports_missing_and_mismatch_rows() -> None:
+    rule = default_rule_registry().get("time_bucket_consistency")
+    assert rule is not None
+    context = RuleContext(
+        "carbon-a", "output-a", "carbon", None,
+        _RowsRepository(
+            ("output_id", "acquisition_time", "time_bucket"),
+            [
+                ("index-missing", datetime(2021, 1, 1, tzinfo=UTC), ""),
+                ("index-mismatch", datetime(2021, 1, 2, tzinfo=UTC), "20210101-000000000"),
+                ("index-no-time", None, "20210101-000000000"),
+            ],
+        ),
+        None,
+    )
+
+    assert [(finding.index_id, finding.error_code) for finding in rule.evaluate(context)] == [
+        ("index-missing", "missing_time_bucket"),
+        ("index-mismatch", "time_bucket_mismatch"),
+    ]
+
+
+def test_carbon_rules_keep_alias_precedence_and_missing_field_order() -> None:
+    registry = default_rule_registry()
+    coordinates = registry.get("carbon_coordinates")
+    schema = registry.get("carbon_schema")
+    assert coordinates is not None and schema is not None
+    explicit = RuleContext(
+        "carbon-a", "v1", "carbon", None,
+        _RowsRepository(
+            ("output_id", "source_asset_id", "attributes"),
+            [(
+                "index-explicit",
+                "asset-1",
+                {"observation_id": "obs-1", "lon": 181, "center_lon": 116, "lat": 40, "center_lat": 40, "xco2": 417},
+            )],
+        ),
+        None,
+    )
+    assert [finding.error_code for finding in coordinates.evaluate(explicit)] == ["invalid_coordinates"]
+
+    missing = RuleContext(
+        "carbon-a", "v1", "carbon", None,
+        _RowsRepository(
+            ("output_id", "source_asset_id", "attributes"),
+            [("index-missing", "asset-1", {"xco2": 417})],
+        ),
+        None,
+    )
+    findings = list(schema.evaluate(missing))
+    assert [finding.message for finding in findings] == ["missing carbon fields: lat, lon, observation_id"]
+
+
+def test_carbon_rules_report_missing_indexes_for_empty_output() -> None:
+    context, _repository = _carbon_stream_context([])
+
+    events = list(evaluate_carbon_index_rules(context, ("carbon_schema", "carbon_coordinates")))
+
+    assert [(code, finding.error_code) for code, finding in events] == [
+        ("carbon_schema", "missing_carbon_indexes"),
+    ]
+
+
+def test_carbon_rules_do_not_report_missing_indexes_for_other_selected_rules_only() -> None:
+    context, _repository = _carbon_stream_context([])
+
+    assert list(evaluate_carbon_index_rules(context, ("carbon_coordinates",))) == []

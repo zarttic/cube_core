@@ -237,7 +237,9 @@ class PartitionWorkflowService:
                     if any(item["status"] != "completed" for item in scene_outcomes):
                         completed_result["status"] = "partial_failure"
                 results.append(completed_result)
+                result = None
             except PartitionCancelledError:
+                result = None
                 if started:
                     self._safe_fail_output(
                         selected_domain_store,
@@ -254,6 +256,7 @@ class PartitionWorkflowService:
                     **({"selection_id": dataset.selection_id} if dataset.selection_id is not None else {}),
                 })
             except Exception as exc:
+                result = None
                 message = _safe_dataset_error(exc)
                 if started:
                     self._safe_fail_output(
@@ -391,6 +394,7 @@ class PartitionWorkflowService:
             dataset = item["dataset"]
             try:
                 result, scene_outcomes = _combine_batch_unit_outcomes(item)
+                _release_unit_results(item)
                 if (
                     result.dataset_id != item["dataset_id"]
                     or result.task_id != item["task_id"]
@@ -424,7 +428,10 @@ class PartitionWorkflowService:
                     if any(outcome["status"] != "completed" for outcome in scene_outcomes):
                         completed["status"] = "partial_failure"
                 results.append(completed)
+                result = None
             except PartitionCancelledError:
+                result = None
+                _release_unit_results(item)
                 self._safe_fail_output(
                     domain_store,
                     item["dataset_id"],
@@ -434,6 +441,8 @@ class PartitionWorkflowService:
                 )
                 results.append(_cancelled_batch_dataset(item))
             except Exception as exc:
+                result = None
+                _release_unit_results(item)
                 message = _safe_dataset_error(exc)
                 self._safe_fail_output(
                     domain_store,
@@ -1535,6 +1544,14 @@ def _scene_execution_units(dataset: Any) -> tuple[list[dict[str, Any]], bool]:
     ], True
 
 
+def _release_unit_results(item: dict[str, Any]) -> None:
+    """Drop inline Ray result payloads once they have been assembled."""
+    for unit in item.get("units", ()):
+        outcome = unit.get("outcome")
+        if isinstance(outcome, dict):
+            outcome.pop("result", None)
+
+
 def _combine_batch_unit_outcomes(item: dict[str, Any]) -> tuple[PartitionDatasetResult, list[dict[str, Any]] | None]:
     successful: list[PartitionDatasetResult] = []
     scene_outcomes: list[dict[str, Any]] | None = [] if item["track_scenes"] else None
@@ -1553,6 +1570,7 @@ def _combine_batch_unit_outcomes(item: dict[str, Any]) -> tuple[PartitionDataset
         if not isinstance(raw, dict):
             raise RuntimeError("batch runner outcome is missing result")
         result = PartitionDatasetResult.model_validate(raw)
+        raw = None
         successful.append(result)
         if scene_outcomes is not None:
             scene_outcomes.append({
@@ -1565,13 +1583,14 @@ def _combine_batch_unit_outcomes(item: dict[str, Any]) -> tuple[PartitionDataset
             raise _ScenePartitionFailure(scene_outcomes)
         raise RuntimeError("batch runner did not produce a dataset result")
     first = successful[0]
+    timings = {"units": [result.timings for result in successful if result.timings]}
     return first.model_copy(update={
         "tiles": _merge_scene_rows(successful, "tiles"),
         "indexes": _merge_scene_rows(successful, "indexes"),
         "grid_cells": _merge_scene_rows(successful, "grid_cells"),
         "chunks": tuple(chunk for result in successful for chunk in result.chunks),
         "planned_chunk_ids": merge_planned_chunk_ids(successful),
-        "timings": {"units": [result.timings for result in successful if result.timings]},
+        "timings": timings,
     }), scene_outcomes
 
 
@@ -1637,12 +1656,15 @@ def _run_dataset_by_scene(runner: Any, *, dataset: Any, **kwargs: Any) -> tuple[
                 "bands": (band,),
             }
         )
+        raw = None
         try:
             raw = _run_dataset_runner(runner, dataset=band_dataset, **kwargs)
             result = PartitionDatasetResult.model_validate(raw)
+            raw = None
             results.append(result)
             outcomes.append({"scene_id": scene_id, "band_unit_id": band_unit_id, "status": "completed"})
         except Exception as exc:
+            raw = None
             outcomes.append(
                 {
                     "scene_id": scene_id,
@@ -1654,6 +1676,7 @@ def _run_dataset_by_scene(runner: Any, *, dataset: Any, **kwargs: Any) -> tuple[
     if not results:
         raise _ScenePartitionFailure(outcomes)
     first = results[0]
+    timings = {"units": [result.timings for result in results if result.timings]}
     combined = first.model_copy(
         update={
             "tiles": _merge_scene_rows(results, "tiles"),
@@ -1661,7 +1684,7 @@ def _run_dataset_by_scene(runner: Any, *, dataset: Any, **kwargs: Any) -> tuple[
             "grid_cells": _merge_scene_rows(results, "grid_cells"),
             "chunks": tuple(chunk for result in results for chunk in result.chunks),
             "planned_chunk_ids": merge_planned_chunk_ids(results),
-            "timings": {"units": [result.timings for result in results if result.timings]},
+            "timings": timings,
         }
     )
     return combined, outcomes
@@ -1675,6 +1698,7 @@ def _band_unit_id(band: Any) -> str:
 
 def _merge_scene_rows(results: list[PartitionDatasetResult], field: str) -> tuple[dict[str, Any], ...]:
     rows: dict[Any, dict[str, Any]] = {}
+    duplicates = False
     for result in results:
         for row in getattr(result, field):
             if field == "grid_cells":
@@ -1688,14 +1712,24 @@ def _merge_scene_rows(results: list[PartitionDatasetResult], field: str) -> tupl
                     prior = {key: value for key, value in existing.items() if key not in {"output_id", "tile_count", "index_count"}}
                     if comparable != prior:
                         raise ValueError(f"conflicting grid cell geometry across scenes: {identity}")
-                    existing["tile_count"] = int(existing.get("tile_count") or 0) + int(row.get("tile_count") or 0)
-                    existing["index_count"] = int(existing.get("index_count") or 0) + int(row.get("index_count") or 0)
+                    duplicates = True
+                    rows[identity] = {
+                        **existing,
+                        "tile_count": int(existing.get("tile_count") or 0) + int(row.get("tile_count") or 0),
+                        "index_count": int(existing.get("index_count") or 0) + int(row.get("index_count") or 0),
+                    }
                     continue
             else:
                 identity = str(row.get("output_id") or "")
-                if identity in rows and rows[identity] != row:
-                    raise ValueError(f"conflicting {field} output_id across scenes: {identity}")
-            rows[identity] = dict(row)
+                existing = rows.get(identity)
+                if existing is not None:
+                    if existing != row:
+                        raise ValueError(f"conflicting {field} output_id across scenes: {identity}")
+                    duplicates = True
+                    continue
+            rows[identity] = row
+    if not duplicates and len(results) == 1:
+        return getattr(results[0], field)
     return tuple(rows.values())
 
 

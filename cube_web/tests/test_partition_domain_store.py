@@ -377,6 +377,96 @@ def test_opengauss_complete_accepts_strict_attempt_for_reused_dataset(monkeypatc
         store.complete_output(result)
 
 
+class _StreamingCopyCursor:
+    def __init__(self, statements: list[tuple[str, tuple[object, ...]]]) -> None:
+        self.statements = statements
+        self.copied: list[tuple[object, ...]] = []
+        self.copy_open = False
+
+    def execute(self, sql: str, params: tuple[object, ...] = ()) -> None:
+        self.statements.append((sql, params))
+
+    def copy(self, sql: str):
+        cursor = self
+
+        class _Copy:
+            def __enter__(self):
+                cursor.statements.append((sql, ()))
+                cursor.copy_open = True
+                return self
+
+            def __exit__(self, *_args: object) -> bool:
+                cursor.copy_open = False
+                return False
+
+            def write_row(self, row: tuple[object, ...]) -> None:
+                cursor.copied.append(row)
+
+        return _Copy()
+
+
+def test_copy_insert_many_streams_constraints_to_single_temp_table() -> None:
+    statements: list[tuple[str, tuple[object, ...]]] = []
+    cursor = _StreamingCopyCursor(statements)
+    connection = SimpleNamespace(cursor=lambda: cursor)
+    store = OpenGaussPartitionDomainStore()
+
+    def rows():
+        yield ("id-1", "value-1")
+        yield ("id-2", "value-2")
+
+    store._copy_insert_many(
+        connection,
+        table="partition_tiles",
+        columns=("output_id", "tile_uri"),
+        rows=rows(),
+        key_columns=("output_id",),
+    )
+
+    creates = [sql for sql, _ in statements if "CREATE TEMP TABLE" in sql]
+    inserts = [sql for sql, _ in statements if sql.startswith("INSERT INTO partition_tiles")]
+    drops = [sql for sql, _ in statements if sql.startswith("DROP TABLE IF EXISTS")]
+    assert len(creates) == 1 and len(inserts) == 1 and len(drops) == 1
+    assert cursor.copied == [("id-1", "value-1", 1, 0), ("id-2", "value-2", 2, 0)]
+    assert "DISTINCT ON (output_id)" in inserts[0]
+    assert "__seq DESC" in inserts[0]
+    assert "__batch ASC" in inserts[0]
+    assert "WHERE NOT EXISTS" in inserts[0]
+
+    statements.clear()
+    store._copy_insert_many(
+        connection,
+        table="partition_tiles",
+        columns=("output_id", "tile_uri"),
+        rows=iter(()),
+        key_columns=("output_id",),
+    )
+    assert statements == []
+
+
+def test_copy_insert_many_pulls_lazy_rows_outside_copy_context() -> None:
+    statements: list[tuple[str, tuple[object, ...]]] = []
+    cursor = _StreamingCopyCursor(statements)
+    connection = SimpleNamespace(cursor=lambda: cursor)
+    store = OpenGaussPartitionDomainStore()
+
+    def rows():
+        assert not cursor.copy_open
+        yield ("id-1", "value-1")
+        assert not cursor.copy_open
+        yield ("id-2", "value-2")
+
+    store._copy_insert_many(
+        connection,
+        table="partition_tiles",
+        columns=("output_id", "tile_uri"),
+        rows=rows(),
+        key_columns=("output_id",),
+    )
+
+    assert cursor.copied == [("id-1", "value-1", 1, 0), ("id-2", "value-2", 2, 0)]
+
+
 def test_opengauss_complete_persists_index_attributes_as_jsonb(monkeypatch) -> None:
     connection = _RecordingConnection()
     store = OpenGaussPartitionDomainStore(connection_factory=lambda: connection)

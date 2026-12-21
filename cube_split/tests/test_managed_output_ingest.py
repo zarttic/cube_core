@@ -351,6 +351,111 @@ def test_carbon_keeps_explicit_managed_sif_band_code_exact(capture):
     assert json.loads(row.metadata_json)["measurement_name"] == "SIF_758nm"
 
 
+def test_carbon_ingest_lean_flattened_rows_match_attributes_dict(monkeypatch):
+    metadata = {
+        "source_format": "netcdf",
+        "schema_kind": "tansat_sif_l2",
+        "measurement_values": {"SIF_758nm": 1.25, "SIF_771nm": 0.25},
+        "measurement_units": {"SIF_758nm": "mw/m^2/sr/nm", "SIF_771nm": "mw/m^2/sr/nm"},
+        "measurement_name": "SIF_758nm",
+        "measurement_value": 1.25,
+        "measurement_unit": "mw/m^2/sr/nm",
+    }
+    attrs = {
+        "satellite": "TanSat",
+        "product_type": "sif",
+        "observation_id": "20170209-00000000:SIF_758nm",
+        "xco2": 1.25,
+        "quality_flag": "0",
+        "center_lon": 116.4,
+        "center_lat": 39.9,
+        "footprint_geojson": {"type": "Point", "coordinates": [116.4, 39.9]},
+        "source_index": 11,
+        "metadata_json": json.dumps(metadata, ensure_ascii=False),
+    }
+    legacy_snapshot = _snapshot("carbon", attributes=attrs)
+    legacy_snapshot["dataset"]["product_type"] = "sif"
+    legacy_snapshot["indexes"][0]["band_code"] = "SIF_758nm"
+    captured: list[list] = []
+    monkeypatch.setattr(managed, "upsert_carbon_facts_postgres", lambda _conn, rows: captured.append(list(rows)))
+
+    result = managed._ingest_carbon(_Conn(), legacy_snapshot, "output-v9", "job-a")
+    legacy_rows = captured.pop()
+
+    lean_snapshot = json.loads(json.dumps(legacy_snapshot))
+    lean_row = lean_snapshot["indexes"][0]
+    lean_row.pop("attributes")
+    lean_row.update({
+        "satellite": attrs["satellite"],
+        "observation_id": attrs["observation_id"],
+        "xco2": attrs["xco2"],
+        "quality_flag": attrs["quality_flag"],
+        "center_lon": attrs["center_lon"],
+        "center_lat": attrs["center_lat"],
+        "footprint_geojson": json.dumps(attrs["footprint_geojson"], ensure_ascii=False),
+        "source_index": attrs["source_index"],
+        "metadata_json": attrs["metadata_json"],
+        "product_type": attrs["product_type"],
+        "attributes": None,
+    })
+    lean_result = managed._ingest_carbon(_Conn(), lean_snapshot, "output-v9", "job-a")
+
+    assert lean_result == result
+    assert captured.pop() == legacy_rows
+    assert [row.observation_id for row in legacy_rows] == ["20170209-00000000:SIF_758nm"]
+    assert legacy_rows[0].metadata_json == attrs["metadata_json"]
+
+
+def test_carbon_ingest_normalizes_product_type_once_per_distinct_alias(monkeypatch):
+    base = {
+        "satellite": "OCO2", "product_type": "oco2_xco2", "observation_id": "obs-0", "xco2": 411.2,
+        "quality_flag": "0", "center_lon": 116.1, "center_lat": 39.9,
+        "footprint_geojson": {"type": "Point", "coordinates": [116.1, 39.9]},
+        "source_index": 0, "metadata_json": "{}",
+    }
+    snapshot = _snapshot("carbon", attributes=base)
+    snapshot["dataset"]["product_type"] = "xco2"
+    template = dict(snapshot["indexes"][0])
+    snapshot["indexes"] = []
+    for index in range(20):
+        row = dict(template)
+        attrs = dict(base, observation_id=f"obs-{index}", source_index=index)
+        if index == 10:
+            attrs["product_type"] = "xco2"
+        row["attributes"] = attrs
+        snapshot["indexes"].append(row)
+    calls: list[str] = []
+
+    def normalize(value: str) -> str:
+        calls.append(value)
+        return "xco2" if value == "oco2_xco2" else value
+
+    monkeypatch.setattr(managed, "normalize_carbon_product_type", normalize)
+    monkeypatch.setattr(managed, "upsert_carbon_facts_postgres", lambda *_args: None)
+
+    managed._ingest_carbon(_Conn(), snapshot, "output-v1", "job-a")
+
+    assert calls == ["oco2_xco2", "xco2"]
+
+
+def test_carbon_ingest_rejects_missing_required_attributes_from_legacy_fallback(monkeypatch):
+    snapshot = _snapshot("carbon", attributes={"satellite": "OCO2", "observation_id": "obs-1"})
+    snapshot["dataset"]["product_type"] = "xco2"
+    snapshot["indexes"][0]["attributes"] = json.dumps({"satellite": "OCO2", "observation_id": "obs-1"})
+    monkeypatch.setattr(managed, "upsert_carbon_facts_postgres", lambda *_args: pytest.fail("must not write"))
+
+    with pytest.raises(RuntimeError, match="lacks observation attributes: center_lat, center_lon, xco2"):
+        managed._ingest_carbon(_Conn(), snapshot, "output-v1", "job-a")
+    empty_fallback = _snapshot("carbon", attributes={})
+    empty_fallback["dataset"]["product_type"] = "xco2"
+    empty_fallback["indexes"][0].update({
+        "attributes": "{}", "satellite": None, "observation_id": None, "xco2": None,
+        "center_lon": None, "center_lat": None,
+    })
+    with pytest.raises(RuntimeError, match="lacks observation attributes: center_lat, center_lon, observation_id, satellite, xco2"):
+        managed._ingest_carbon(_Conn(), empty_fallback, "output-v1", "job-a")
+
+
 def test_carbon_requires_and_writes_lossless_observation_attributes(capture):
     attrs = {
         "satellite": "OCO2", "product_type": "xco2", "observation_id": "obs-1", "xco2": 411.2,
@@ -409,10 +514,10 @@ def test_load_snapshot_fetches_cell_geometry_once_per_cell() -> None:
     from cube_split.ingest.managed_output_ingest import _load_snapshot
 
     index_rows = [
-        {"grid_type": "isea4h", "grid_level": 4, "space_code": "A1", "topology_code": None, "output_id": 1,
-         "dataset_id": "ds", "source_asset_id": "asset-1", "band_code": "B01", "time_bucket": "2026-01", "st_code": "st", "value_ref_uri": "s3://cube/v/1"},
         {"grid_type": "isea4h", "grid_level": 4, "space_code": "A2", "topology_code": None, "output_id": 2,
          "dataset_id": "ds", "source_asset_id": "asset-1", "band_code": "B01", "time_bucket": "2026-01", "st_code": "st", "value_ref_uri": "s3://cube/v/2"},
+        {"grid_type": "isea4h", "grid_level": 4, "space_code": "A1", "topology_code": None, "output_id": 1,
+         "dataset_id": "ds", "source_asset_id": "asset-1", "band_code": "B01", "time_bucket": "2026-01", "st_code": "st", "value_ref_uri": "s3://cube/v/1"},
     ]
     cell_rows = [
         {"grid_type": "isea4h", "grid_level": 4, "space_code": "A1", "topology_code": None, "bbox": "[1,2,3,4]", "geometry": '{"type":"Polygon","coordinates":[]}'},
@@ -462,9 +567,91 @@ def test_load_snapshot_fetches_cell_geometry_once_per_cell() -> None:
     assert "cell_bbox" not in main_sql and "cell_geometry" not in main_sql
     assert "g.geometry" not in main_sql
     assert "JOIN partition_grid_cells g" in main_sql  # JOIN 仍作为"索引行必须有格元"的过滤语义
+    assert "i.*" not in main_sql
+    assert "ORDER BY i.output_id" not in main_sql  # 排序移到客户端，避免数据库百兆级外部排序
+    assert "CAST(i.attributes AS TEXT) AS attributes" in main_sql
+    assert "a.attributes" not in main_sql and "b.band_name" not in main_sql
     assert any(sql.startswith("SELECT grid_type, grid_level, space_code, topology_code, bbox, geometry FROM partition_grid_cells") for sql in conn.cursor_obj.executed)
+    assert [row["output_id"] for row in snapshot["indexes"]] == [1, 2]
     assert snapshot["indexes"][0]["cell_bbox"] == "[1,2,3,4]"
     assert snapshot["indexes"][1]["cell_geometry"] == {"type": "Polygon", "coordinates": [[[5, 6]]]}
+
+
+def test_load_snapshot_extracts_lean_carbon_attribute_columns() -> None:
+    """carbon 快照不再取整块 attributes JSONB，也不在 SQL 中做外部排序。"""
+    from cube_split.ingest.managed_output_ingest import _load_snapshot
+
+    index_rows = [
+        {"output_id": "2", "dataset_id": "ds", "output_version": "v1", "source_asset_id": "asset-1",
+         "band_code": "SIF_758nm", "acquisition_time": "2017-02-09T00:00:00Z", "time_bucket": "20170209",
+         "grid_type": "isea4h", "grid_level": 6, "space_code": "cell-a", "topology_code": None, "st_code": "st-a",
+         "value_ref_uri": "s3://cube/source.nc4", "satellite": "TanSat", "observation_id": "obs-2",
+         "xco2": "1.25", "quality_flag": "0", "center_lon": "116.4", "center_lat": "39.9",
+         "footprint_geojson": '{"type": "Point", "coordinates": [116.4, 39.9]}',
+         "source_index": "2", "metadata_json": '{"source_format": "netcdf"}', "product_type": "sif",
+         "attributes": None, "cog_uri": None, "source_uri": "s3://cube/source.nc4", "time_start": None,
+         "band_unit_id": "bu-758", "width": None, "height": None, "tile_checksum": None},
+        {"output_id": "1", "dataset_id": "ds", "output_version": "v1", "source_asset_id": "asset-1",
+         "band_code": "SIF_758nm", "acquisition_time": "2017-02-09T00:00:00Z", "time_bucket": "20170209",
+         "grid_type": "isea4h", "grid_level": 6, "space_code": "cell-a", "topology_code": None, "st_code": "st-a",
+         "value_ref_uri": "s3://cube/source.nc4", "satellite": "TanSat", "observation_id": "obs-1",
+         "xco2": "1.25", "quality_flag": "0", "center_lon": "116.4", "center_lat": "39.9",
+         "footprint_geojson": '{"type": "Point", "coordinates": [116.4, 39.9]}',
+         "source_index": "1", "metadata_json": '{"source_format": "netcdf"}', "product_type": "sif",
+         "attributes": None, "cog_uri": None, "source_uri": "s3://cube/source.nc4", "time_start": None,
+         "band_unit_id": "bu-758", "width": None, "height": None, "tile_checksum": None},
+    ]
+
+    class FakeCursor:
+        def __init__(self) -> None:
+            self.executed: list[str] = []
+
+        def __enter__(self):
+            return self
+
+        def __exit__(self, *exc):
+            return False
+
+        def execute(self, sql, params=None):
+            self.executed.append(" ".join(sql.split()))
+            return self
+
+        def fetchone(self):
+            sql = self.executed[-1]
+            if sql.startswith("SELECT * FROM datasets"):
+                return {"dataset_id": "ds", "data_type": "carbon"}
+            if sql.startswith("SELECT * FROM partition_output_versions"):
+                return {"output_version": "v1", "partition_method": "logical"}
+            return None
+
+        def fetchall(self):
+            sql = self.executed[-1]
+            if "FROM partition_indexes" in sql:
+                return index_rows
+            if "FROM partition_grid_cells" in sql:
+                return [{"grid_type": "isea4h", "grid_level": 6, "space_code": "cell-a", "topology_code": None,
+                         "bbox": [116, 39, 117, 40], "geometry": {"type": "Polygon", "coordinates": []}}]
+            return [{"scene_id": "S1", "asset_id": "asset-1"}]
+
+    class FakeConn:
+        def __init__(self) -> None:
+            self.cursor_obj = FakeCursor()
+
+        def cursor(self, **_kwargs):
+            return self.cursor_obj
+
+    conn = FakeConn()
+    snapshot = _load_snapshot(conn, "ds", "ds", "v1", ("S1",))
+    main_sql = next(sql for sql in conn.cursor_obj.executed if "FROM partition_indexes" in sql)
+    assert "i.*" not in main_sql
+    assert "ORDER BY" not in main_sql
+    assert "i.attributes->>'satellite' AS satellite" in main_sql
+    assert "i.attributes->>'metadata_json' AS metadata_json" in main_sql
+    assert "CAST(i.attributes AS TEXT) ELSE NULL END AS attributes" in main_sql
+    assert "a.attributes" not in main_sql and "b.band_name" not in main_sql
+    assert [row["output_id"] for row in snapshot["indexes"]] == ["1", "2"]
+    assert snapshot["indexes"][0]["attributes"] is None
+    assert snapshot["indexes"][0]["satellite"] == "TanSat"
 
 
 def test_load_snapshot_rejects_index_without_grid_cell() -> None:

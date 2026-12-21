@@ -338,7 +338,7 @@ def test_quality_reader_and_carbon_loader_share_netcdf_lock(
 
     def count_carbon_observations() -> int | None:
         barrier.wait(timeout=5)
-        return carbon._oco2_lite_observation_count(source)
+        return carbon.carbon_observation_count(source, product_type="xco2")
 
     with ThreadPoolExecutor(max_workers=2) as pool:
         quality_future = pool.submit(inspect_quality)

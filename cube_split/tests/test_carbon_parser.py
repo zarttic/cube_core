@@ -21,10 +21,11 @@ from cube_split.partition.carbon import (
     CarbonSatelliteObservation,
     _dataset_time_iso,
     _default_measurement_name,
-    _load_oco2_lite_observation_slice,
     _measurement_names,
     _partition_observation_chunk,
     _select_measurement,
+    carbon_observation_count,
+    load_carbon_observation_slice,
     load_observations_from_file,
     partition_observation,
 )
@@ -375,7 +376,13 @@ def test_generic_cci_units_flags_cross_midnight_and_unique_duplicate_ids(tmp_pat
     copied_observations = load_observations_from_file(copied, product_type="xco2", source_uri=source_uri)
     assert [obs.observation_id for obs in copied_observations] == [obs.observation_id for obs in observations]
 
-    slice_observations = _load_oco2_lite_observation_slice(source, 2, 4, source_uri=source_uri)
+    slice_observations = load_carbon_observation_slice(
+        source,
+        2,
+        4,
+        product_type="xco2",
+        source_uri=source_uri,
+    )
     assert [obs.source_index for obs in slice_observations] == [2, 3]
     assert [obs.observation_id for obs in slice_observations] == [obs.observation_id for obs in observations if obs.source_index >= 2]
 
@@ -420,6 +427,45 @@ def test_generic_rejects_footprint_with_wrong_vertex_count(tmp_path: Path) -> No
 
     with pytest.raises(ValueError, match="footprint shape"):
         load_observations_from_file(source, product_type="xco2")
+
+
+def test_carbon_observation_count_counts_raw_rows_and_returns_none_when_not_sliceable(tmp_path: Path) -> None:
+    source = tmp_path / "ESACCI-GHG-L2-CO2-GOSAT2-SRFP-20190205.nc"
+    _write_generic_xco2(source)
+    assert carbon_observation_count(source, product_type="xco2") == 4
+
+    jsonl = tmp_path / "observations.jsonl"
+    jsonl.write_text("{}\n", encoding="utf-8")
+    assert carbon_observation_count(jsonl, product_type="xco2") is None
+
+    with pytest.raises(ValueError, match="Unsupported carbon product_type"):
+        carbon_observation_count(source, product_type="unknown-product")
+
+
+def test_carbon_slice_crosses_boundaries_with_global_index_and_original_uri(tmp_path: Path) -> None:
+    source = tmp_path / "ESACCI-GHG-L2-CO2-GOSAT2-SRFP-20190205.nc"
+    _write_generic_xco2(source)
+    source_uri = "s3://bucket/co2/ESACCI-GHG-L2-CO2-GOSAT2-SRFP-20190205.nc"
+    observations = load_observations_from_file(source, product_type="xco2", source_uri=source_uri)
+
+    for start, stop in ((0, 2), (1, 3), (2, 4), (3, 4)):
+        sliced = load_carbon_observation_slice(
+            source,
+            start,
+            stop,
+            product_type="xco2",
+            source_uri=source_uri,
+        )
+        assert sliced == [obs for obs in observations if start <= obs.source_index < stop]
+        assert all(obs.source_uri == source_uri for obs in sliced)
+
+    assert load_carbon_observation_slice(
+        source, 4, 4, product_type="xco2", source_uri=source_uri
+    ) == []
+    with pytest.raises(ValueError, match="invalid"):
+        load_carbon_observation_slice(source, -1, 1, product_type="xco2", source_uri=source_uri)
+    with pytest.raises(ValueError, match="TanSat product requires TanSat observations"):
+        load_carbon_observation_slice(source, 0, 1, product_type="tansat", source_uri=source_uri)
 
 
 def _write_sif(
@@ -684,6 +730,24 @@ def test_oco2_sif_rejects_unsupported_units(tmp_path: Path) -> None:
         load_observations_from_file(source, product_type="sif")
 
 
+def test_oco2_sif_count_and_slice_preserve_global_index_and_uri(tmp_path: Path) -> None:
+    source = tmp_path / "oco2_LtSIF_190319_B10206r_200729235724s.nc4"
+    _write_oco2_sif(source)
+    source_uri = "s3://bucket/sif/oco2_LtSIF_190319_B10206r_200729235724s.nc4"
+    observations = load_observations_from_file(source, product_type="sif", source_uri=source_uri)
+
+    assert carbon_observation_count(source, product_type="sif") == 3
+    sliced = load_carbon_observation_slice(
+        source,
+        1,
+        3,
+        product_type="sif",
+        source_uri=source_uri,
+    )
+    assert sliced == [obs for obs in observations if 1 <= obs.source_index < 3]
+    assert all(obs.source_uri == source_uri for obs in sliced)
+
+
 def _write_tropomi_sif(path: Path, *, units: str = "mW/m2/sr/nm") -> None:
     fill = float(np.float32(9.969209968386869e36))
     with Dataset(path, "w") as dataset:
@@ -778,6 +842,26 @@ def test_tropomi_sif_rejects_unsupported_units(tmp_path: Path) -> None:
 
     with pytest.raises(ValueError, match="Unsupported SIF units"):
         load_observations_from_file(source, product_type="sif")
+
+
+def test_tropomi_sif_count_and_cross_slices_preserve_fill_global_index_and_uri(tmp_path: Path) -> None:
+    source = tmp_path / "tropomi_troposif_20180430_orbit2818.nc"
+    _write_tropomi_sif(source)
+    source_uri = "s3://bucket/sif/tropomi_troposif_20180430_orbit2818.nc"
+    observations = load_observations_from_file(source, product_type="sif", source_uri=source_uri)
+    assert [obs.source_index for obs in observations] == [1, 2, 4]
+
+    assert carbon_observation_count(source, product_type="sif") == 6
+    for start, stop in ((0, 3), (3, 6), (1, 5), (4, 5)):
+        sliced = load_carbon_observation_slice(
+            source,
+            start,
+            stop,
+            product_type="sif",
+            source_uri=source_uri,
+        )
+        assert sliced == [obs for obs in observations if start <= obs.source_index < stop]
+        assert all(obs.source_uri == source_uri for obs in sliced)
 
 
 def test_optional_real_carbon_samples() -> None:

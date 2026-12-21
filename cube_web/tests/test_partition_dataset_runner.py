@@ -629,13 +629,20 @@ def test_carbon_worker_parity_one_locate_per_observation_and_geometry_reuse(
         def __init__(self) -> None:
             self.inner = real_sdk_class()
             self.locate_calls = 0
+            self.locate_space_codes_calls = 0
             self.locate_space_code_calls = 0
+            self.generate_st_code_calls = 0
+            self.generate_st_codes_calls = 0
             self.geometry_calls = 0
             created.append(self)
 
         def locate(self, **kwargs):
             self.locate_calls += 1
             return self.inner.locate(**kwargs)
+
+        def locate_space_codes(self, grid_type, requested_grid_level, points):
+            self.locate_space_codes_calls += 1
+            return self.inner.locate_space_codes(grid_type, requested_grid_level, points)
 
         def locate_space_code(self, **kwargs):
             self.locate_space_code_calls += 1
@@ -646,7 +653,14 @@ def test_carbon_worker_parity_one_locate_per_observation_and_geometry_reuse(
             return self.inner.code_to_geometry(**kwargs)
 
         def generate_st_code(self, **kwargs):
+            self.generate_st_code_calls += 1
             return self.inner.generate_st_code(**kwargs)
+
+        def generate_st_codes(self, grid_type, grid_level, space_codes, timestamps, time_granularity="minute"):
+            self.generate_st_codes_calls += 1
+            return self.inner.generate_st_codes(
+                grid_type, grid_level, space_codes, timestamps, time_granularity
+            )
 
     _install_carbon_worker_stubs(monkeypatch, observations)
     monkeypatch.setattr(sdk_module, "CubeEncoderSDK", CountingSDK)
@@ -656,8 +670,11 @@ def test_carbon_worker_parity_one_locate_per_observation_and_geometry_reuse(
 
     assert len(created) == 1
     sdk = created[0]
-    assert sdk.locate_calls == len(observations)
+    assert sdk.locate_space_codes_calls == 1
+    assert sdk.locate_calls == 0
     assert sdk.locate_space_code_calls == 0
+    assert sdk.generate_st_codes_calls == 1
+    assert sdk.generate_st_code_calls == 0
     unique_cells = len({
         (item.space_code, item.grid_level, item.topology_code)
         for item in (
@@ -665,10 +682,7 @@ def test_carbon_worker_parity_one_locate_per_observation_and_geometry_reuse(
             for observation in observations
         )
     })
-    if grid_type == "geohash":
-        assert sdk.geometry_calls == unique_cells
-    else:
-        assert sdk.geometry_calls == 0
+    assert sdk.geometry_calls == unique_cells
     assert len(result["tiles"]) == len(observations)
     assert len(result["indexes"]) == len(observations)
     assert len(result["grid_cells"]) == unique_cells == 3
@@ -845,6 +859,7 @@ def test_carbon_worker_scaled_counts_reuse_cells_without_dropping_rows(monkeypat
         class FakeSDK:
             def __init__(self) -> None:
                 self.locate_calls = 0
+                self.locate_space_codes_calls = 0
                 self.geometry_calls = 0
                 sdk_instances.append(self)
 
@@ -855,6 +870,23 @@ def test_carbon_worker_scaled_counts_reuse_cells_without_dropping_rows(monkeypat
                     grid_level=requested_grid_level,
                     topology_code=None,
                 )
+
+            def locate_space_codes(self, grid_type, requested_grid_level, points):
+                self.locate_space_codes_calls += 1
+                return [
+                    SimpleNamespace(
+                        space_code=f"cell-{point[0]:.1f}",
+                        grid_level=requested_grid_level,
+                        topology_code=None,
+                    )
+                    for point in points
+                ]
+
+            def generate_st_codes(self, grid_type, grid_level, space_codes, timestamps, time_granularity="minute"):
+                return [f"st-{space_code}" for space_code in space_codes]
+
+            def generate_st_code(self, *, address, timestamp, time_granularity):
+                return SimpleNamespace(st_code=f"st-{address.space_code}")
 
             def code_to_geometry(self, address):
                 self.geometry_calls += 1
@@ -871,37 +903,6 @@ def test_carbon_worker_scaled_counts_reuse_cells_without_dropping_rows(monkeypat
 
         monkeypatch.setattr(sdk_module, "CubeEncoderSDK", FakeSDK)
 
-        def fake_partition_observation(
-            observation, config, sdk=None, measurement_name=None, *, address=None,
-        ):
-            assert address is not None
-            return {
-                "data_type": "carbon",
-                "satellite": observation.satellite,
-                "product_type": "sif",
-                "observation_id": (
-                    observation.observation_id
-                    if measurement_name is None
-                    else f"{observation.observation_id}:{measurement_name}"
-                ),
-                "acq_time": observation.acq_time,
-                "time_bucket": "20260424",
-                "grid_type": config.grid_type,
-                "grid_level": int(address.grid_level),
-                "space_code": address.space_code,
-                "st_code": f"st-{observation.observation_id}",
-                "xco2": float(observation.xco2),
-                "quality_flag": "0",
-                "center_lon": float(observation.lon),
-                "center_lat": float(observation.lat),
-                "footprint_geojson": {"type": "Point", "coordinates": [observation.lon, observation.lat]},
-                "source_index": observation.source_index,
-                "metadata_json": json.dumps(observation.metadata),
-            }
-
-        import cube_split.partition.carbon as carbon_module
-
-        monkeypatch.setattr(carbon_module, "partition_observation", fake_partition_observation)
         observations = [
             CarbonSatelliteObservation(
                 satellite="OCO2",
@@ -911,6 +912,10 @@ def test_carbon_worker_scaled_counts_reuse_cells_without_dropping_rows(monkeypat
                 lat=39.0,
                 xco2=420.0 + index,
                 source_index=index,
+                metadata={
+                    "measurement_values": {"xco2": 420.0 + index, "sif": 0.25},
+                    "measurement_units": {"xco2": "ppm", "sif": "W/m2/sr/um"},
+                },
             )
             for index in range(count)
         ]
@@ -922,13 +927,14 @@ def test_carbon_worker_scaled_counts_reuse_cells_without_dropping_rows(monkeypat
 
         sdk = sdk_instances[0]
         output_ids = [tile["output_id"] for tile in result["tiles"]]
-        assert sdk.locate_calls == count
+        assert sdk.locate_space_codes_calls == 1
+        assert sdk.locate_calls == 0
         assert sdk.geometry_calls == 10
         assert len(output_ids) == count * 2
         assert len(set(output_ids)) == count * 2
         assert len(result["indexes"]) == count * 2
         assert len(result["grid_cells"]) == 10
-        counts.append((sdk.locate_calls, sdk.geometry_calls, len(output_ids), len(result["grid_cells"])))
+        counts.append((sdk.locate_space_codes_calls, sdk.geometry_calls, len(output_ids), len(result["grid_cells"])))
 
-    assert counts == [(50, 10, 100, 10), (200, 10, 400, 10)]
+    assert counts == [(1, 10, 100, 10), (1, 10, 400, 10)]
     assert timings[1] < 10.0

@@ -708,6 +708,92 @@ def test_combine_batch_unit_outcomes_keeps_legacy_missing_plan_absent() -> None:
     assert result.planned_chunk_ids is None
 
 
+def test_scene_grid_cells_merge_shared_counts_without_mutating_inputs() -> None:
+    row = {
+        "output_id": "cell-a", "grid_type": "geohash", "grid_level": 5,
+        "space_code": "whrx4", "topology_code": "t",
+        "bbox": [1, 2, 3, 4], "tile_count": 2, "index_count": 3,
+    }
+    first = PartitionDatasetResult.model_validate({
+        "dataset_id": "dataset-a", "task_id": "task-a", "output_version": "v1",
+        "grid_type": "geohash", "requested_grid_level": 5, "partition_method": "logical",
+        "object_prefix": "", "tiles": [], "indexes": [], "grid_cells": [row],
+    })
+    second = first.model_copy(update={
+        "grid_cells": ({**row, "output_id": "cell-b", "tile_count": 4, "index_count": 5},)
+    })
+
+    merged = _merge_scene_rows([first, second], "grid_cells")
+
+    assert len(merged) == 1
+    assert merged[0]["tile_count"] == 6
+    assert merged[0]["index_count"] == 8
+    assert first.grid_cells[0]["tile_count"] == 2
+
+
+def test_single_scene_grid_merge_validates_and_dedupes_identical_rows() -> None:
+    result = PartitionDatasetResult.model_validate({
+        "dataset_id": "dataset-a", "task_id": "task-a", "output_version": "v1",
+        "grid_type": "geohash", "requested_grid_level": 5, "partition_method": "logical",
+        "object_prefix": "", "tiles": [
+            {"output_id": "tile-a", "tile_uri": "s3://cube/a.tif"},
+            {"output_id": "tile-a", "tile_uri": "s3://cube/a.tif"},
+        ], "indexes": [], "grid_cells": [],
+    })
+
+    merged = _merge_scene_rows([result], "tiles")
+
+    assert len(merged) == 1
+    assert merged[0]["tile_uri"] == "s3://cube/a.tif"
+
+
+def test_single_scene_grid_merge_rejects_conflicting_duplicate_keys() -> None:
+    result = PartitionDatasetResult.model_validate({
+        "dataset_id": "dataset-a", "task_id": "task-a", "output_version": "v1",
+        "grid_type": "geohash", "requested_grid_level": 5, "partition_method": "logical",
+        "object_prefix": "", "tiles": [
+            {"output_id": "tile-a", "tile_uri": "s3://cube/a.tif"},
+            {"output_id": "tile-a", "tile_uri": "s3://cube/b.tif"},
+        ], "indexes": [], "grid_cells": [],
+    })
+
+    with pytest.raises(ValueError, match="conflicting tiles output_id"):
+        _merge_scene_rows([result], "tiles")
+
+
+def test_combine_single_unit_rejects_conflicting_duplicate_tiles() -> None:
+    item = {
+        "track_scenes": False,
+        "units": [{
+            "scene_id": None,
+            "band_unit_id": None,
+            "outcome": {"result": {
+                "dataset_id": "dataset-a", "task_id": "task-a", "output_version": "v1",
+                "grid_type": "geohash", "requested_grid_level": 5, "partition_method": "logical",
+                "object_prefix": "", "tiles": [
+                    {"output_id": "tile-a", "tile_uri": "s3://cube/a.tif"},
+                    {"output_id": "tile-a", "tile_uri": "s3://cube/b.tif"},
+                ], "indexes": [], "grid_cells": [],
+            }},
+        }],
+    }
+
+    with pytest.raises(ValueError, match="conflicting tiles output_id"):
+        _combine_batch_unit_outcomes(item)
+
+
+def test_single_scene_grid_merge_reuses_rows_without_copying() -> None:
+    result = PartitionDatasetResult.model_validate({
+        "dataset_id": "dataset-a", "task_id": "task-a", "output_version": "v1",
+        "grid_type": "geohash", "requested_grid_level": 5, "partition_method": "logical",
+        "object_prefix": "", "tiles": [{"output_id": "tile-a"}], "indexes": [], "grid_cells": [],
+    })
+
+    merged = _merge_scene_rows([result], "tiles")
+
+    assert merged is result.tiles
+
+
 def test_scene_grid_cells_merge_by_database_natural_key() -> None:
     first = PartitionDatasetResult.model_validate(
         {
