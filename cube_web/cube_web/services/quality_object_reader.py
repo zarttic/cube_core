@@ -2,13 +2,17 @@ from __future__ import annotations
 
 import hashlib
 import threading
+import time
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Hashable
 
 import numpy as np
 import rasterio
-from cube_split.jobs.ray_partition_core import resolve_asset_source_path
+from cube_split.jobs.ray_partition_core import (
+    _DOWNLOAD_INTERVAL_OBSERVER_OPTION,
+    resolve_asset_source_path,
+)
 
 # (resolved path, device, inode, size, mtime_ns, ctime_ns)
 _FileIdentity = tuple[str, int, int, int, int, int]
@@ -22,6 +26,46 @@ class AssetInspection:
     sample_pixels: int | None = None
     valid_pixels: int | None = None
     nonzero_pixels: int | None = None
+
+
+def _merged_intervals(intervals: list[tuple[float, float]]) -> list[tuple[float, float]]:
+    merged: list[tuple[float, float]] = []
+    for start, end in sorted(intervals):
+        if end <= start:
+            continue
+        if merged and start <= merged[-1][1]:
+            if end > merged[-1][1]:
+                merged[-1] = (merged[-1][0], end)
+        else:
+            merged.append((start, end))
+    return merged
+
+
+def _uncovered_duration(
+    downloads: list[tuple[float, float]],
+    work: list[tuple[float, float]],
+) -> float:
+    """Measure the union of download intervals not covered by inspect work."""
+    total = 0.0
+    work_index = 0
+    for start, end in downloads:
+        cursor = start
+        while work_index < len(work) and work[work_index][1] <= cursor:
+            work_index += 1
+        index = work_index
+        while index < len(work) and work[index][0] < end:
+            work_start, work_end = work[index]
+            if work_start > cursor:
+                total += work_start - cursor
+            if work_end >= end:
+                cursor = end
+                break
+            cursor = max(cursor, work_end)
+            index += 1
+        if cursor < end:
+            total += end - cursor
+        work_index = index
+    return total
 
 
 def _file_identity(path: Path) -> _FileIdentity:
@@ -56,6 +100,9 @@ class QualityObjectReader:
         self._key_locks: dict[Hashable, threading.Lock] = {}
         self._verified_checksums: dict[_ChecksumKey, str] = {}
         self._raster_metadata: dict[_RasterKey, AssetInspection] = {}
+        self._download_wait_lock = threading.Lock()
+        self._download_intervals: list[tuple[float, float]] = []
+        self._inspect_work_intervals: list[tuple[float, float]] = []
 
     def inspect(
         self,
@@ -66,24 +113,61 @@ class QualityObjectReader:
         sample_band_index: int = 1,
         expected_checksum: str | None = None,
     ) -> AssetInspection:
-        local_path = Path(resolve_asset_source_path(uri, self._resolve_options))
-        if not local_path.is_file():
-            raise FileNotFoundError(local_path)
-        identity = _file_identity(local_path)
-        if expected_checksum is not None:
-            self._verify_checksum(local_path, expected_checksum, identity=identity)
-        if source_format == "cog":
-            return self._inspect_cog(
-                local_path,
-                identity=identity,
-                sample_pixels=sample_pixels,
-                sample_band_index=sample_band_index,
-            )
-        if source_format in {"netcdf", "hdf5", "sif"}:
-            self._inspect_scientific_container(local_path, source_format)
-            self._ensure_unchanged(local_path, identity)
-            return AssetInspection()
-        raise ValueError(f"unsupported source format: {source_format}")
+        download_intervals: list[tuple[float, float]] = []
+
+        def observe_download(started: float, ended: float) -> None:
+            download_intervals.append((started, ended))
+
+        resolve_options = {
+            **self._resolve_options,
+            _DOWNLOAD_INTERVAL_OBSERVER_OPTION: observe_download,
+        }
+        work_started: float | None = None
+        try:
+            local_path = Path(resolve_asset_source_path(uri, resolve_options))
+            work_started = time.perf_counter()
+            if not local_path.is_file():
+                raise FileNotFoundError(local_path)
+            identity = _file_identity(local_path)
+            if expected_checksum is not None:
+                self._verify_checksum(local_path, expected_checksum, identity=identity)
+            if source_format == "cog":
+                return self._inspect_cog(
+                    local_path,
+                    identity=identity,
+                    sample_pixels=sample_pixels,
+                    sample_band_index=sample_band_index,
+                )
+            if source_format in {"netcdf", "hdf5", "sif"}:
+                self._inspect_scientific_container(local_path, source_format)
+                self._ensure_unchanged(local_path, identity)
+                return AssetInspection()
+            raise ValueError(f"unsupported source format: {source_format}")
+        finally:
+            work_ended = time.perf_counter() if work_started is not None else None
+            self._record_inspect_timings(download_intervals, work_started, work_ended)
+
+    def _record_inspect_timings(
+        self,
+        download_intervals: list[tuple[float, float]],
+        work_started: float | None,
+        work_ended: float | None,
+    ) -> None:
+        with self._download_wait_lock:
+            self._download_intervals.extend(download_intervals)
+            if (
+                work_started is not None
+                and work_ended is not None
+                and work_ended > work_started
+            ):
+                self._inspect_work_intervals.append((work_started, work_ended))
+
+    def download_wait_seconds(self) -> float:
+        """Cumulative cold source download time not overlapped by inspect work."""
+        with self._download_wait_lock:
+            downloads = _merged_intervals(self._download_intervals)
+            work = _merged_intervals(self._inspect_work_intervals)
+        return _uncovered_duration(downloads, work)
 
     def _inspect_cog(
         self,

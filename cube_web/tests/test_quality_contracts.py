@@ -84,6 +84,14 @@ def test_quality_run_metrics_reports_checked_grids_and_throughput() -> None:
         "quality_elapsed_sec": 120.0,
         "grid_throughput_per_sec": 1.0,
     }
+    measured = quality_run_metrics(
+        checked_grid_count=8, download_wait_sec=5.0,
+        started_at=datetime(2026, 8, 25, 10, 0, tzinfo=timezone.utc),
+        completed_at=datetime(2026, 8, 25, 10, 0, 9, tzinfo=timezone.utc),
+    )
+    assert measured["quality_elapsed_sec"] == 4
+    assert measured["wall_elapsed_sec"] == 9
+    assert measured["grid_throughput_per_sec"] == 2
     assert quality_run_metrics(checked_grid_count=0, started_at=None, completed_at=None)["grid_throughput_per_sec"] is None
     assert quality_run_metrics(
         checked_grid_count=0,

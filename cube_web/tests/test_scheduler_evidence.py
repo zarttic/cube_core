@@ -84,6 +84,18 @@ def test_metrics_keep_worker_and_end_to_end_separate_and_dedupe_quality_grids():
     assert scene["end_to_end_seconds"] == 9
 
 
+def test_quality_gate_excludes_only_measured_download_wait():
+    evidence = sample()
+    quality = evidence["independent_runs"][0]["quality"]
+    quality.update(persisted_at=20, download_wait_sec=4)
+    row = assess_evidence(evidence)["independent_runs"][0]
+    assert row["quality_wall_seconds"] == 5
+    assert row["quality_grids_per_second"] == 2
+    quality["download_wait_sec"] = 5
+    with pytest.raises(EvidenceError, match="download_wait_sec"):
+        assess_evidence(evidence)
+
+
 def test_entity_compute_union_drives_the_window_gate_and_worker_window_stays_diagnostic():
     result = assess_evidence(sample())
     assert result["observed_independent_gates_pass"]

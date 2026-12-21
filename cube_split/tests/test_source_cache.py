@@ -146,6 +146,37 @@ def _concurrent_cache_worker(cache_dir_text, downloads, barrier, results, index)
     results.put((index, str(path), bool(metrics.get("cache_hit"))))
 
 
+def test_cache_source_cog_reports_actual_cold_download_interval_only(tmp_path: Path) -> None:
+    cache_dir = tmp_path / "cube_split_source_cache"
+    client = RecordingMinio(delay=0.05)
+    intervals: list[tuple[float, float]] = []
+    started = time.perf_counter()
+
+    cached = rpc.cache_source_cog(
+        SOURCE_URI,
+        cache_dir,
+        client,
+        "cube",
+        download_interval_observer=lambda start, end: intervals.append((start, end)),
+    )
+
+    finished = time.perf_counter()
+    assert len(intervals) == 1
+    transfer_started, transfer_finished = intervals[0]
+    assert started <= transfer_started <= transfer_finished <= finished
+    assert transfer_finished - transfer_started >= 0.03
+
+    intervals.clear()
+    assert rpc.cache_source_cog(
+        SOURCE_URI,
+        cache_dir,
+        client,
+        "cube",
+        download_interval_observer=lambda start, end: intervals.append((start, end)),
+    ) == cached
+    assert intervals == []
+
+
 def test_cache_download_and_hit_do_not_read_source_bytes_for_digest(tmp_path: Path, monkeypatch) -> None:
     cache_dir = tmp_path / "cube_split_source_cache"
     client = RecordingMinio()

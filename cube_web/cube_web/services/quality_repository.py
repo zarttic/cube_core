@@ -202,6 +202,7 @@ def _quality_run(row: dict[str, Any], *, is_current: bool) -> QualityRun:
         is_current=is_current,
         metrics=quality_run_metrics(
             checked_grid_count=row.get("checked_grid_count", row.get("grid_cell_count", 0)),
+            download_wait_sec=row.get("download_wait_sec"),
             started_at=row.get("started_at"),
             completed_at=row.get("completed_at"),
         ),
@@ -769,6 +770,8 @@ def get_quality_run(tx: PartitionDomainTransaction, *, quality_run_id: UUID) -> 
         cur.execute(
             "SELECT q.*, d.dataset_code, d.dataset_title, d.batch_id, pb.batch_name, d.data_type, d.product_type, d.partition_status, "
             "o.grid_type, o.requested_grid_level AS grid_level, o.grid_cell_count AS checked_grid_count, "
+            "(SELECT SUM((r.metrics->>'download_wait_sec')::float8) FROM partition_quality_results r "
+            "WHERE r.quality_run_id=q.quality_run_id) AS download_wait_sec, "
             "q.quality_run_id = d.current_quality_run_id AS is_current "
             "FROM partition_quality_runs q JOIN partition_datasets d ON d.dataset_id = q.dataset_id "
             "LEFT JOIN partition_batches pb ON pb.batch_id = d.batch_id "
@@ -831,6 +834,8 @@ def list_quality_runs(
         cur.execute(
             "SELECT q.*, d.dataset_code, d.dataset_title, d.batch_id, pb.batch_name, d.data_type, d.product_type, d.partition_status, "
             "o.grid_type, o.requested_grid_level AS grid_level, o.grid_cell_count AS checked_grid_count, "
+            "(SELECT SUM((r.metrics->>'download_wait_sec')::float8) FROM partition_quality_results r "
+            "WHERE r.quality_run_id=q.quality_run_id) AS download_wait_sec, "
             "q.quality_run_id = d.current_quality_run_id AS is_current "
             "FROM partition_quality_runs q JOIN partition_datasets d ON d.dataset_id = q.dataset_id "
             "LEFT JOIN partition_batches pb ON pb.batch_id = d.batch_id "

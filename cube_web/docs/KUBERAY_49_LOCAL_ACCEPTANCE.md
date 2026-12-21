@@ -58,6 +58,7 @@
   `last_worker_finished_at`、`output_visible_at`、`ingested`、`published`，
   以及 `quality` 对象的 `status`、`submitted_at`、`persisted_at`、`unique_grid_ids`。
   质检按规范格网 ID 去重，不把波段、规则或重复的结果行算成独立格网。
+  `quality.download_wait_sec` 只填实测的纯下载等待秒数；并发下载重叠只扣一次，与校验、读取重叠的时间不扣。缺少记录时保留原耗时，不估算。
   失败的剖分不填成功的输出时间，未成功入库或发布要分别记录，不能把完成剖分视为产物已发布。
 
 用 [合成回归样例](../tests/test_scheduler_evidence.py) 检查数据格式即可，样例不是生产成绩。

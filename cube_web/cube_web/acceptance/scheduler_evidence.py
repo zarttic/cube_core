@@ -321,7 +321,7 @@ def _single_report(row: dict[str, Any]) -> dict[str, Any]:
         raise EvidenceError("publication requires successful ingest of a successful partition")
     quality = row.get("quality")
     unique_grid_count = 0
-    quality_seconds = rate = None
+    quality_wall = quality_seconds = rate = None
     quality_pass = False
     if quality is not None or state == "succeeded":
         if not isinstance(quality, dict):
@@ -332,7 +332,11 @@ def _single_report(row: dict[str, Any]) -> dict[str, Any]:
         if not isinstance(identifiers, list):
             raise EvidenceError("quality.unique_grid_ids must be an array of canonical grid identifiers")
         unique_grid_count = len({_label(x, "quality grid id") for x in identifiers})
-        quality_seconds = _elapsed(quality, "submitted_at", "persisted_at", allow_equal=False)
+        quality_wall = _elapsed(quality, "submitted_at", "persisted_at", allow_equal=False)
+        wait = _seconds(quality.get("download_wait_sec", 0), "quality.download_wait_sec")
+        if wait >= quality_wall:
+            raise EvidenceError("quality.download_wait_sec must be less than the quality window")
+        quality_seconds = quality_wall - wait
         rate = unique_grid_count / quality_seconds
         quality_status = quality.get("status")
         if quality_status not in ("pass", "warn", "fail", "error", "cancelled"):
@@ -355,6 +359,7 @@ def _single_report(row: dict[str, Any]) -> dict[str, Any]:
         "entity_worker_count": entity_compute["worker_count"] if entity_compute is not None else None,
         "partition_window_at_most_10_seconds": window_gate,
         "quality_unique_grid_count": unique_grid_count,
+        "quality_wall_seconds": quality_wall,
         "quality_seconds": quality_seconds,
         "quality_grids_per_second": rate,
         "quality_at_least_2_grids_per_second": quality_pass,

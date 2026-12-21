@@ -16,7 +16,7 @@ from dataclasses import dataclass
 from datetime import UTC, datetime
 from pathlib import Path
 from types import SimpleNamespace
-from typing import Any, Iterator, Optional
+from typing import Any, Callable, Iterator, Optional
 from urllib.parse import unquote, urlparse
 from uuid import uuid4
 
@@ -106,6 +106,7 @@ def _clear_source_cache(cache_dir: Path) -> None:
 
 _SOURCE_CACHE_LOCAL_LOCKS: dict[str, threading.Lock] = {}
 _SOURCE_CACHE_LOCAL_LOCKS_GUARD = threading.Lock()
+_DOWNLOAD_INTERVAL_OBSERVER_OPTION = "_source_download_interval_observer"
 
 
 def _source_cache_local_lock(path: Path) -> threading.Lock:
@@ -259,6 +260,7 @@ def cache_source_cog(
     bucket: str,
     *,
     metrics: dict[str, Any] | None = None,
+    download_interval_observer: Callable[[float, float], None] | None = None,
 ) -> Path:
     """Cache one loader-owned COG locally without altering its content."""
     parsed = urlparse(cog_uri)
@@ -326,15 +328,24 @@ def cache_source_cog(
                 _identity_sidecar_path(target).unlink(missing_ok=True)
                 temporary = target.with_suffix(f"{target.suffix}.part")
                 download_started = time.perf_counter()
+
+                def _download_once() -> None:
+                    transfer_started = time.perf_counter()
+                    try:
+                        _download_source_object(
+                            minio_client,
+                            source_bucket,
+                            key,
+                            temporary,
+                            size=remote_size,
+                            etag=remote_etag,
+                        )
+                    finally:
+                        if download_interval_observer is not None:
+                            download_interval_observer(transfer_started, time.perf_counter())
+
                 try:
-                    _download_source_object(
-                        minio_client,
-                        source_bucket,
-                        key,
-                        temporary,
-                        size=remote_size,
-                        etag=remote_etag,
-                    )
+                    _download_once()
                 except OSError as exc:
                     if exc.errno != errno.ENOSPC:
                         raise
@@ -344,14 +355,7 @@ def cache_source_cog(
                     fcntl.flock(cache_lock.fileno(), fcntl.LOCK_EX)
                     _clear_source_cache(cache_dir)
                     target.parent.mkdir(parents=True, exist_ok=True)
-                    _download_source_object(
-                        minio_client,
-                        source_bucket,
-                        key,
-                        temporary,
-                        size=remote_size,
-                        etag=remote_etag,
-                    )
+                    _download_once()
                 download_elapsed = time.perf_counter() - download_started
                 temporary.replace(target)
                 # Hash lazily: preview/quality caches never need a content
@@ -556,7 +560,18 @@ def resolve_asset_source_path(source_uri: str, options: dict[str, Any] | None = 
     bucket = str(minio_settings(options).bucket)
     if not bucket:
         raise ValueError("MinIO bucket is required for loader COG cache")
-    return str(cache_source_cog(text, cache_root, _minio_client(options), bucket).resolve())
+    observer = (options or {}).get(_DOWNLOAD_INTERVAL_OBSERVER_OPTION)
+    if callable(observer):
+        cached = cache_source_cog(
+            text,
+            cache_root,
+            _minio_client(options),
+            bucket,
+            download_interval_observer=observer,
+        )
+    else:
+        cached = cache_source_cog(text, cache_root, _minio_client(options), bucket)
+    return str(cached.resolve())
 
 
 def _load_manifest_records(manifest_path: Path, default_data_type: str) -> list[AssetRecord]:

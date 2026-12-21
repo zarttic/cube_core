@@ -1,8 +1,10 @@
 import hashlib
 import os
 import threading
+import time
 from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
+from types import SimpleNamespace
 
 import numpy as np
 import pytest
@@ -10,6 +12,8 @@ import rasterio
 from netCDF4 import Dataset
 from rasterio.transform import from_origin
 
+import cube_web.services.quality_object_reader as quality_object_reader_module
+from cube_split.jobs import ray_partition_core
 from cube_web.jobs.postprocess_source_identity import DirectSourceReader
 from cube_web.services.quality_object_reader import AssetInspection, QualityObjectReader
 
@@ -389,6 +393,146 @@ def test_new_reader_instance_does_not_reuse_another_readers_cache(
     assert first == second
     assert hash_calls == 2
     assert raster_calls == 2
+
+
+def test_reader_download_wait_counts_cold_cache_download_once_and_keeps_checksum(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    source = tmp_path / "source.tif"
+    _write_raster(source, np.full((16, 16), 7, dtype=np.uint16))
+    payload = source.read_bytes()
+    checksum = hashlib.sha256(payload).hexdigest()
+
+    class Client:
+        def __init__(self) -> None:
+            self.downloads = 0
+
+        def stat_object(self, _bucket: str, _key: str) -> SimpleNamespace:
+            return SimpleNamespace(etag="etag-1", size=len(payload))
+
+        def fget_object(self, _bucket: str, _key: str, target: str) -> None:
+            self.downloads += 1
+            time.sleep(0.05)
+            Path(target).write_bytes(payload)
+
+    client = Client()
+    cache_dir = tmp_path / "cube_split_source_cache"
+    monkeypatch.setattr(ray_partition_core, "_minio_client", lambda _options: client)
+    reader = QualityObjectReader(source_cache_dir=str(cache_dir))
+    uri = "s3://source/objects/source.tif"
+
+    local_reader = QualityObjectReader()
+    local_reader.inspect(str(source), "cog", sample_pixels=True)
+    assert local_reader.download_wait_seconds() == 0.0
+
+    first = reader.inspect(uri, "cog", sample_pixels=True, expected_checksum=checksum)
+    waited = reader.download_wait_seconds()
+    assert client.downloads == 1
+    assert waited >= 0.03
+    assert first.valid_pixels == first.nonzero_pixels == 16 * 16
+
+    second = reader.inspect(uri, "cog", sample_pixels=True, expected_checksum=checksum)
+    assert second == first
+    assert client.downloads == 1
+    assert reader.download_wait_seconds() == waited
+
+    with pytest.raises(ValueError, match="checksum mismatch"):
+        reader.inspect(uri, "cog", expected_checksum="0" * 64)
+    assert reader.download_wait_seconds() == waited
+
+
+def test_reader_download_wait_uses_interval_union_not_sum(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    source = tmp_path / "source.tif"
+    _write_raster(source, np.ones((16, 16), dtype=np.uint16))
+    monkeypatch.setattr(quality_object_reader_module.time, "perf_counter", lambda: 100.0)
+    intervals = {
+        "s3://bucket/one.tif": (0.0, 10.0),
+        "s3://bucket/two.tif": (2.0, 12.0),
+    }
+
+    def fake_resolve(uri: str, options: dict) -> str:
+        observer = options[ray_partition_core._DOWNLOAD_INTERVAL_OBSERVER_OPTION]
+        observer(*intervals[uri])
+        return str(source)
+
+    monkeypatch.setattr(quality_object_reader_module, "resolve_asset_source_path", fake_resolve)
+    reader = QualityObjectReader()
+
+    reader.inspect("s3://bucket/one.tif", "cog")
+    reader.inspect("s3://bucket/two.tif", "cog")
+
+    assert reader.download_wait_seconds() == pytest.approx(12.0)
+
+
+def test_reader_download_wait_excludes_overlapping_non_download_inspect_work(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    source_a = tmp_path / "a.tif"
+    source_b = tmp_path / "b.tif"
+    _write_raster(source_a, np.ones((16, 16), dtype=np.uint16))
+    _write_raster(source_b, np.ones((16, 16), dtype=np.uint16))
+    now = {"value": 0.0}
+    monkeypatch.setattr(quality_object_reader_module.time, "perf_counter", lambda: now["value"])
+
+    a_in_resolve = threading.Event()
+    release_a = threading.Event()
+    b_in_work = threading.Event()
+    release_b = threading.Event()
+
+    def fake_resolve(uri: str, options: dict) -> str:
+        if uri == "s3://bucket/a.tif":
+            observer = options[ray_partition_core._DOWNLOAD_INTERVAL_OBSERVER_OPTION]
+            observer(0.0, 10.0)
+            a_in_resolve.set()
+            assert release_a.wait(5)
+            now["value"] = 10.0
+            return str(source_a)
+        return str(source_b)
+
+    def fake_inspect_raster(path: Path, *, sample_pixels: bool, sample_band_index: int = 1) -> AssetInspection:
+        if path.name == "b.tif":
+            b_in_work.set()
+            assert release_b.wait(5)
+        return AssetInspection()
+
+    monkeypatch.setattr(quality_object_reader_module, "resolve_asset_source_path", fake_resolve)
+    monkeypatch.setattr(QualityObjectReader, "_inspect_raster", staticmethod(fake_inspect_raster))
+    reader = QualityObjectReader()
+    errors: list[BaseException] = []
+
+    def run(uri: str) -> None:
+        try:
+            reader.inspect(uri, "cog")
+        except BaseException as exc:
+            errors.append(exc)
+
+    thread_a = threading.Thread(target=run, args=("s3://bucket/a.tif",))
+    thread_b: threading.Thread | None = None
+    thread_a.start()
+    try:
+        assert a_in_resolve.wait(5)
+        now["value"] = 2.0
+        thread_b = threading.Thread(target=run, args=(str(source_b),))
+        thread_b.start()
+        assert b_in_work.wait(5)
+        now["value"] = 8.0
+        release_b.set()
+        thread_b.join(timeout=5)
+        assert not thread_b.is_alive()
+        release_a.set()
+        thread_a.join(timeout=5)
+        assert not thread_a.is_alive()
+    finally:
+        release_b.set()
+        release_a.set()
+        thread_a.join(timeout=5)
+        if thread_b is not None:
+            thread_b.join(timeout=5)
+
+    assert not errors
+    assert reader.download_wait_seconds() == pytest.approx(4.0)
 
 
 def test_direct_source_reader_inherits_inspection_without_stale_cache(tmp_path: Path) -> None:

@@ -159,6 +159,7 @@ def validate_sort(sort_by: str, sort_order: str, allowed: set[str]) -> tuple[str
 def quality_run_metrics(
     *,
     checked_grid_count: Any = 0,
+    download_wait_sec: float | None = None,
     started_at: datetime | None = None,
     completed_at: datetime | None = None,
 ) -> dict[str, Any]:
@@ -174,10 +175,18 @@ def quality_run_metrics(
         duration = (completed - started).total_seconds()
         if duration >= 0:
             elapsed_sec = round(duration, 6)
+    diagnostics = {}
+    if download_wait_sec is not None and elapsed_sec is not None:
+        if 0 <= download_wait_sec <= elapsed_sec:
+            diagnostics = {"download_wait_sec": download_wait_sec, "wall_elapsed_sec": elapsed_sec}
+            elapsed_sec = round(elapsed_sec - download_wait_sec, 6)
+        else:
+            elapsed_sec = None
     throughput = None
     if grid_count > 0 and elapsed_sec is not None and elapsed_sec > 0:
         throughput = round(grid_count / elapsed_sec, 6)
     return {
+        **diagnostics,
         "checked_grid_count": grid_count,
         "quality_elapsed_sec": elapsed_sec,
         "grid_throughput_per_sec": throughput,

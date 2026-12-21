@@ -21,7 +21,7 @@ from cube_web.services.ingest_worker import _resolve_ingest_max_workers, process
 from cube_web.services.partition_domain_store import get_partition_domain_store
 from cube_web.services.quality_contracts import QualityResult
 from cube_web.services.quality_ingest_bridge import create_ingest_runs_after_quality
-from cube_web.services.quality_object_reader import quality_object_reader
+from cube_web.services.quality_object_reader import QualityObjectReader, quality_object_reader
 from cube_web.services.quality_repository import (
     ERROR_BATCH_SIZE,
     NewQualityError,
@@ -172,6 +172,19 @@ def dispatch_quality_events(*, worker_id: str, limit: int = 100, now: datetime |
     if allocated:
         logger.info("quality.events_dispatched count=%s worker_id=%s", allocated, worker_id)
     return allocated
+
+
+def _download_wait_clock(reader: Any) -> Callable[[], float] | None:
+    if not isinstance(reader, QualityObjectReader):
+        return None
+    clock = getattr(reader, "download_wait_seconds", None)
+    return clock if callable(clock) else None
+
+
+def _rule_metrics(clock: Callable[[], float] | None, started: float | None) -> dict[str, Any]:
+    if clock is None or started is None:
+        return {}
+    return {"download_wait_sec": round(max(0.0, clock() - started), 6)}
 
 
 def _errors_from_findings(quality_run_id: UUID, rule_code: str, findings: tuple[QualityFinding, ...]) -> tuple[NewQualityError, ...]:
@@ -389,14 +402,17 @@ def execute_quality_run(lease: QualityLease, *, readability_executor: Readabilit
                 raise RuntimeError(f"quality dataset disappeared: {run.dataset_id}")
             registry = default_rule_registry()
             object_reader = quality_object_reader()
+            download_clock = _download_wait_clock(object_reader)
             for snapshot in run.rule_snapshot:
                 rule = registry.get(snapshot.code)
                 if rule is None or rule.implementation_version != snapshot.implementation_version:
                     raise RuntimeError(f"quality rule implementation unavailable: {snapshot.code}")
                 started = datetime.now(UTC)
+                download_wait_started = download_clock() if download_clock is not None else None
                 try:
                     if prefetched is not None and snapshot.code == "asset_readability":
                         started, findings = prefetched.started_at, prefetched.findings
+                        download_wait_started = None
                     else:
                         findings = tuple(
                             rule.evaluate(
@@ -426,7 +442,7 @@ def execute_quality_run(lease: QualityLease, *, readability_executor: Readabilit
                                 finding_count=0,
                                 error_count=0,
                                 warning_count=0,
-                                metrics={},
+                                metrics=_rule_metrics(download_clock, download_wait_started),
                                 execution_error=_safe_execution_error(rule_error, "quality rule execution failed"),
                                 started_at=started,
                                 completed_at=datetime.now(UTC),
@@ -441,7 +457,7 @@ def execute_quality_run(lease: QualityLease, *, readability_executor: Readabilit
                     finding_count=len(findings),
                     error_count=errors,
                     warning_count=warnings,
-                    metrics={},
+                    metrics=_rule_metrics(download_clock, download_wait_started),
                     execution_error=execution_error,
                     started_at=started,
                     completed_at=datetime.now(UTC),

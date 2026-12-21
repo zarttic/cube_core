@@ -376,6 +376,7 @@ class OpenGaussSceneRepository:
                     SELECT q.quality_run_id, q.dataset_id, q.output_version, q.status AS quality_status,
                            q.result_complete, q.last_error AS execution_error, q.started_at, q.completed_at,
                            o.grid_cell_count AS checked_grid_count,
+                           SUM((r.metrics->>'download_wait_sec')::float8) OVER (PARTITION BY q.quality_run_id) AS download_wait_sec,
                            COALESCE((
                                SELECT json_agg(
                                    json_build_object(
@@ -507,6 +508,7 @@ class OpenGaussSceneRepository:
                     "completed_at": row["completed_at"],
                     "metrics": quality_run_metrics(
                         checked_grid_count=row.get("checked_grid_count", 0),
+                        download_wait_sec=row.get("download_wait_sec"),
                         started_at=row["started_at"],
                         completed_at=row["completed_at"],
                     ),

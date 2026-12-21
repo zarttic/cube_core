@@ -176,6 +176,125 @@ def test_stale_quality_completion_does_not_enqueue_auto_ingest(monkeypatch) -> N
     assert not any("UPDATE partition_data_unit_grid_status" in sql for sql in statements)
 
 
+def test_download_wait_metrics_are_incremental_per_rule_including_error_path(monkeypatch) -> None:
+    from cube_web.services import quality_worker as worker
+    from cube_web.services.quality_object_reader import QualityObjectReader
+
+    class InstrumentedReader(QualityObjectReader):
+        def __init__(self) -> None:
+            self.wait = 0.0
+
+        def download_wait_seconds(self) -> float:
+            return self.wait
+
+    reader = InstrumentedReader()
+    tx = _QualityTransaction()
+    lease = QualityLease(uuid4(), "quality-worker", 1)
+    snapshots = (
+        SimpleNamespace(code="first", implementation_version="v1", mandatory=True),
+        SimpleNamespace(code="second", implementation_version="v1", mandatory=True),
+    )
+    run = SimpleNamespace(dataset_id="dataset-a", output_version="output-v1", rule_snapshot=snapshots)
+
+    def first(_context):
+        reader.wait += 0.25
+        return ()
+
+    def second(_context):
+        reader.wait += 0.5
+        raise ValueError("broken rule")
+
+    rules = {
+        "first": SimpleNamespace(implementation_version="v1", evaluate=first),
+        "second": SimpleNamespace(implementation_version="v1", evaluate=second),
+    }
+    completed = []
+    finalized = []
+
+    monkeypatch.setattr(worker, "require_open_gauss_domain_store", lambda: _QualityStore(tx))
+    monkeypatch.setattr(worker, "start_quality_run", lambda *_args, **_kwargs: run)
+    monkeypatch.setattr(worker, "default_rule_registry", lambda: SimpleNamespace(get=rules.get))
+    monkeypatch.setattr(worker, "quality_object_reader", lambda: reader)
+    monkeypatch.setattr(worker, "_write_findings", lambda *_args, **_kwargs: None)
+    monkeypatch.setattr(worker, "finish_quality_result", lambda _tx, *, result: completed.append(result) or result)
+    monkeypatch.setattr(worker, "_finalize_failed_quality_run", lambda _store, **kwargs: finalized.append(kwargs))
+
+    execute_quality_run(lease)
+
+    assert [result.metrics for result in completed] == [
+        {"download_wait_sec": 0.25},
+        {"download_wait_sec": 0.5},
+    ]
+    assert completed[1].status == "error"
+    assert finalized and len(finalized[0]["results"]) == 2
+
+
+def test_fake_reader_and_prefetched_readability_leave_download_wait_metrics_empty(monkeypatch) -> None:
+    from cube_web.services import quality_worker as worker
+    from cube_web.services.quality_object_reader import QualityObjectReader
+
+    class InstrumentedReader(QualityObjectReader):
+        def __init__(self) -> None:
+            self.wait = 0.0
+
+        def download_wait_seconds(self) -> float:
+            return self.wait
+
+        def inspect(self, *_args, **_kwargs):
+            return None
+
+    class ReadabilityTransaction(_QualityTransaction):
+        def fetchall(self):
+            return [{
+                "dataset_id": "dataset",
+                "output_version": "v1",
+                "source_asset_id": "asset-1",
+                "checksum": "before",
+            }]
+
+    tx = _QualityTransaction()
+    lease = QualityLease(uuid4(), "quality-worker", 1)
+    snapshot = SimpleNamespace(code="rule", implementation_version="v1", mandatory=True)
+    run = SimpleNamespace(dataset_id="dataset-a", output_version="output-v1", rule_snapshot=(snapshot,))
+    rule = SimpleNamespace(implementation_version="v1", evaluate=lambda _context: ())
+    completed = []
+
+    monkeypatch.setattr(worker, "require_open_gauss_domain_store", lambda: _QualityStore(tx))
+    monkeypatch.setattr(worker, "start_quality_run", lambda *_args, **_kwargs: run)
+    monkeypatch.setattr(worker, "default_rule_registry", lambda: SimpleNamespace(get=lambda _code: rule))
+    monkeypatch.setattr(worker, "quality_object_reader", lambda: SimpleNamespace(inspect=lambda *_a, **_kw: None))
+    monkeypatch.setattr(worker, "_write_findings", lambda *_args, **_kwargs: None)
+    monkeypatch.setattr(worker, "finish_quality_result", lambda _tx, *, result: completed.append(result) or result)
+    monkeypatch.setattr(worker, "assert_quality_result_totals", lambda *_args, **_kwargs: None)
+    monkeypatch.setattr(worker, "reduce_quality_status", lambda *_args: "pass")
+    monkeypatch.setattr(worker, "complete_quality_run_if_current", lambda *_args, **_kwargs: True)
+    monkeypatch.setattr(worker, "auto_ingest_after_quality_enabled", lambda: False)
+
+    execute_quality_run(lease)
+    assert completed[-1].metrics == {}
+
+    completed.clear()
+    readability_tx = ReadabilityTransaction()
+    readability_snapshot = SimpleNamespace(code="asset_readability", implementation_version="1.0.0", mandatory=True)
+    readability_run = SimpleNamespace(
+        dataset_id="dataset", output_version="v1", rule_snapshot=(readability_snapshot,),
+    )
+    readability_rule = SimpleNamespace(
+        implementation_version="1.0.0", evaluate=lambda _context: pytest.fail("must use prefetched findings"),
+    )
+    monkeypatch.setattr(worker, "require_open_gauss_domain_store", lambda: _QualityStore(readability_tx))
+    monkeypatch.setattr(worker, "start_quality_run", lambda *_args, **_kwargs: readability_run)
+    monkeypatch.setattr(worker, "default_rule_registry", lambda: SimpleNamespace(get=lambda _code: readability_rule))
+    monkeypatch.setattr(worker, "quality_object_reader", lambda: InstrumentedReader())
+    monkeypatch.setattr(worker, "heartbeat_quality_run", lambda *_args, **_kwargs: True)
+
+    execute_quality_run(
+        lease,
+        readability_executor=lambda _request, _pulse: (),
+    )
+    assert completed[-1].metrics == {}
+
+
 def test_execution_transaction_reestablishes_the_quality_lease(monkeypatch) -> None:
     """Execution must carry its own lease marker instead of relying on the
     pooled connection that committed the running transition."""
