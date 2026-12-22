@@ -95,7 +95,7 @@ def tied_detail_dataset(dsn):
                 "'logical_reference','ready',%s)",
                 (f"tile-page-{token}-{number:03d}", ids["dataset_id"], ids["output_version"],
                  ids["asset_id"], ids["band_code"], space_code,
-                 f"s3://cube/source/page.tif#window=0,0,1,1", created_at),
+                 "s3://cube/source/page.tif#window=0,0,1,1", created_at),
             )
             connection.execute(
                 "INSERT INTO partition_indexes "
@@ -104,7 +104,7 @@ def tied_detail_dataset(dsn):
                 "VALUES (%s,%s,%s,%s,%s,%s,'2026-01-01','geohash',4,'Geohash precision 4',%s,%s,%s,%s)",
                 (f"index-page-{token}-{number:03d}", ids["dataset_id"], ids["output_version"],
                  ids["asset_id"], ids["band_code"], created_at, space_code,
-                 f"{space_code}-2026", f"s3://cube/source/page.tif#window=0,0,1,1", created_at),
+                 f"{space_code}-2026", "s3://cube/source/page.tif#window=0,0,1,1", created_at),
             )
         connection.commit()
     ids["total"] = total

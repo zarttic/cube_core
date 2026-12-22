@@ -21,7 +21,6 @@ from cube_split.jobs.logical_chunk_checkpoint import (
     assert_chunk_write_allowed,
     build_checkpoint_record,
     checkpoint_object_metadata,
-    chunk_input_fingerprint,
     is_missing_object_error,
     normalize_metadata,
     recover_existing_chunk,
@@ -458,7 +457,6 @@ def _plan_logical_chunk(value: dict[str, Any]) -> dict[str, Any]:
         dataset_id=dataset_id, output_version=output_version, task_id=str(task_id) if task_id else None,
     )
     chunk_id = logical_chunk_id_for_value(value)
-    fingerprint = chunk_input_fingerprint(value)
     timing = _worker_timing(value)
     settings = runtime_config.minio_settings()
     object_key = f"partition/{dataset_id}/versions/{output_version}/logical-chunks/{chunk_id}.jsonl.gz"

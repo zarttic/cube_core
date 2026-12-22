@@ -8,8 +8,6 @@ import time
 from pathlib import Path
 from types import SimpleNamespace
 
-import pytest
-
 import cube_web.services.partition_dataset_runner as runner_module
 from cube_split.jobs.cancellation import PartitionCancelledError
 from cube_web.services.partition_dataset_runner import (

@@ -9,6 +9,7 @@ from types import SimpleNamespace
 import numpy as np
 import pytest
 import rasterio
+from cube_split.jobs import ray_partition_core
 from netCDF4 import Dataset
 from rasterio.transform import from_origin
 
