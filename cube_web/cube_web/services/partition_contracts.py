@@ -360,3 +360,43 @@ def make_output_version(dataset_id: str, task_id: str) -> str:
 def make_output_id(identity: OutputIdentity) -> str:
     canonical = identity.model_dump_json(exclude_none=False)
     return sha256(canonical.encode("utf-8")).hexdigest()
+
+
+def normalize_grid_topology_code(value: Any) -> str | None:
+    """Match the stored normalized topology key (``coalesce(topology_code, '')``)."""
+    if value is None:
+        return None
+    text = str(value)
+    return None if text == "" else text
+
+
+def make_grid_cell_output_id(
+    *,
+    dataset_id: str,
+    output_version: str,
+    grid_type: GridType,
+    grid_level: int,
+    space_code: str,
+    topology_code: str | None,
+) -> str:
+    """Stable grid-cell id for one dataset version and canonical grid identity.
+
+    Tiles and indexes are associated with grid cells only by
+    ``(grid_type, grid_level, normalized_topology_code, space_code)``.  The cell
+    output id must therefore depend on exactly that identity plus the version,
+    never on the contributing source asset, band or observation slice.
+    """
+    return make_output_id(
+        OutputIdentity(
+            dataset_id=dataset_id,
+            output_version=output_version,
+            source_asset_id="_grid",
+            band_code="_cell",
+            grid_type=grid_type,
+            grid_level=int(grid_level),
+            space_code=space_code,
+            topology_code=normalize_grid_topology_code(topology_code),
+            time_bucket="_",
+            window_identity="cell",
+        )
+    )

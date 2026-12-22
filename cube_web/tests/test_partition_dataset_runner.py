@@ -325,10 +325,17 @@ def test_single_runner_passes_through_logical_planned_chunk_ids(monkeypatch) -> 
 
 
 class _FakeRef:
-    def __init__(self, index: int, payload: dict[str, object], options: dict[str, object] | None) -> None:
+    def __init__(
+        self,
+        index: int,
+        payload: dict[str, object],
+        options: dict[str, object] | None,
+        function: object = None,
+    ) -> None:
         self.index = index
         self.payload = payload
         self.options = options or {}
+        self.function = function
         self.result: object = None
         self.error: BaseException | None = None
 
@@ -345,7 +352,9 @@ class _FakeRemote:
         return clone
 
     def remote(self, payload: dict[str, object]) -> _FakeRef:
-        reference = _FakeRef(len(self._ray.submitted), payload, self.options_value)
+        reference = _FakeRef(
+            len(self._ray.submitted), payload, self.options_value, self._function,
+        )
         self._ray.submitted.append(reference)
         return reference
 
@@ -1002,3 +1011,96 @@ def test_carbon_worker_scaled_counts_reuse_cells_without_dropping_rows(monkeypat
 
     assert counts == [(1, 10, 100, 10), (1, 10, 400, 10)]
     assert timings[1] < 10.0
+
+
+def test_carbon_multi_asset_shards_share_canonical_grid_cells(monkeypatch) -> None:
+    from cube_split.partition.carbon import CarbonSatelliteObservation
+    from cube_web.services.partition_contracts import make_grid_cell_output_id
+
+    _clear_dispatch_env(monkeypatch)
+    first_uri = "s3://bucket/one.nc4"
+    second_uri = "s3://bucket/two.nc4"
+
+    def observation(prefix: str, index: int, lon: float, lat: float) -> CarbonSatelliteObservation:
+        return CarbonSatelliteObservation(
+            satellite="OCO2",
+            observation_id=f"{prefix}-{index}",
+            acq_time="2026-04-24T03:04:05Z",
+            lon=lon,
+            lat=lat,
+            xco2=420.0 + index,
+            metadata={
+                "measurement_values": {"xco2": 420.0 + index, "sif": 0.25},
+                "measurement_units": {"xco2": "ppm", "sif": "W/m2/sr/um"},
+            },
+        )
+
+    observations_by_uri = {
+        first_uri: [
+            observation("first", 0, 116.391, 39.907),
+            observation("first", 1, 116.391, 39.907),
+            observation("first", 2, 117.5, 40.8),
+        ],
+        second_uri: [
+            observation("second", 0, 116.391, 39.907),
+            observation("second", 1, 118.9, 41.2),
+        ],
+    }
+    _install_carbon_worker_stubs(monkeypatch, observations_by_uri[first_uri])
+    import cube_split.partition.carbon as carbon_module
+
+    def fake_load(_path, max_observations=None, product_type="xco2", source_uri=None):
+        rows = list(observations_by_uri[str(source_uri)])
+        return rows if max_observations is None else rows[:max_observations]
+
+    def fake_slice(_path, start_index, stop_index, *, product_type, source_uri=None):
+        return list(observations_by_uri[str(source_uri)])[start_index:stop_index]
+
+    monkeypatch.setattr(carbon_module, "load_observations_from_file", fake_load)
+    monkeypatch.setattr(carbon_module, "load_carbon_observation_slice", fake_slice, raising=False)
+    monkeypatch.setattr(runner_module, "_carbon_plan_asset_payload", lambda _payload: {"count": 5})
+    ray = _FakeRay(lambda reference: reference.function(reference.payload), completion="lifo")
+    monkeypatch.setitem(sys.modules, "ray", ray)
+
+    payload = _carbon_worker_payload(bands=("xco2",))
+    payload["dataset"]["assets"] = [
+        {
+            "source_asset_id": "asset-1",
+            "source_uri": first_uri,
+            "source_format": "netcdf",
+            "checksum": "a" * 64,
+        },
+        {
+            "source_asset_id": "asset-2",
+            "source_uri": second_uri,
+            "source_format": "netcdf",
+            "checksum": "a" * 64,
+        },
+    ]
+    payload["dataset"]["bands"] = [
+        {"source_asset_id": "asset-1", "band_code": "xco2"},
+        {"source_asset_id": "asset-1", "band_code": "sif"},
+        {"source_asset_id": "asset-2", "band_code": "xco2"},
+        {"source_asset_id": "asset-2", "band_code": "sif"},
+    ]
+
+    outcomes = _run_carbon_dataset_jobs([payload], None, None)
+    assert "result" in outcomes[0], outcomes[0]
+    result = outcomes[0]["result"]
+    cells = result["grid_cells"]
+    assert len(cells) == 3
+    assert len({cell["output_id"] for cell in cells}) == 3
+    for cell in cells:
+        assert cell["output_id"] == make_grid_cell_output_id(
+            dataset_id="carbon-dataset",
+            output_version="v1",
+            grid_type="isea4h",
+            grid_level=cell["grid_level"],
+            space_code=cell["space_code"],
+            topology_code=cell["topology_code"],
+        )
+    assert len(result["tiles"]) == 10
+    assert len(result["indexes"]) == 10
+    assert sum(cell["tile_count"] for cell in cells) == 10
+    assert sum(cell["index_count"] for cell in cells) == 10
+    assert max(cell["tile_count"] for cell in cells) == 6

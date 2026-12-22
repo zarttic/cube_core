@@ -19,7 +19,12 @@ from cube_split.jobs.ray_entity_dataset_job import (
 from cube_split.logging_config import ray_logging_level
 from cube_split.partition_timing import TimingRecorder
 
-from cube_web.services.partition_contracts import OutputIdentity, make_output_id
+from cube_web.services.partition_contracts import (
+    OutputIdentity,
+    make_grid_cell_output_id,
+    make_output_id,
+    normalize_grid_topology_code,
+)
 
 logger = logging.getLogger(__name__)
 
@@ -484,7 +489,11 @@ def _execute_carbon_dataset_payload(value: dict[str, Any]) -> dict[str, Any]:
             new_cells: list[tuple[tuple[str, int, str | None], Any]] = []
             seen_cell_keys: set[tuple[str, int, str | None]] = set()
             for address in addresses:
-                cell_key = (address.space_code, int(address.grid_level), address.topology_code)
+                cell_key = (
+                    address.space_code,
+                    int(address.grid_level),
+                    normalize_grid_topology_code(address.topology_code),
+                )
                 if cell_key in geometry_cache or cell_key in seen_cell_keys:
                     continue
                 seen_cell_keys.add(cell_key)
@@ -499,19 +508,26 @@ def _execute_carbon_dataset_payload(value: dict[str, Any]) -> dict[str, Any]:
                 for ordinal, (observation, address, timestamp, st_code) in enumerate(
                     zip(observations, addresses, timestamps, st_codes, strict=True)
                 ):
-                    cell_key = (address.space_code, int(address.grid_level), address.topology_code)
+                    cell_key = (
+                        address.space_code,
+                        int(address.grid_level),
+                        normalize_grid_topology_code(address.topology_code),
+                    )
                     _record_asset_cell(asset_cell_keys, cell_key, int(value["max_cells_per_asset"]))
                     geometry_bbox = geometry_cache[cell_key]
                     if cell_key in cells:
                         timing.add_counter("grid_geometry_reuse_count")
                     else:
-                        cell_identity = OutputIdentity(
-                            dataset_id=dataset["dataset_id"], output_version=value["output_version"], source_asset_id=asset["source_asset_id"],
-                            band_code="_cell", grid_type=grid_type, grid_level=int(address.grid_level), space_code=address.space_code,
-                            topology_code=address.topology_code, time_bucket="_", window_identity="cell",
-                        )
                         cells[cell_key] = {
-                            "output_id": make_output_id(cell_identity), "grid_type": grid_type, "grid_level": int(address.grid_level),
+                            "output_id": make_grid_cell_output_id(
+                                dataset_id=dataset["dataset_id"],
+                                output_version=value["output_version"],
+                                grid_type=grid_type,
+                                grid_level=int(address.grid_level),
+                                space_code=address.space_code,
+                                topology_code=address.topology_code,
+                            ),
+                            "grid_type": grid_type, "grid_level": int(address.grid_level),
                             "space_code": address.space_code, "topology_code": address.topology_code,
                             "bbox": geometry_bbox[1], "geometry": geometry_bbox[0],
                         }
@@ -994,8 +1010,35 @@ def _carbon_cell_identity(row: dict[str, Any]) -> tuple[Any, ...]:
         row.get("grid_type"),
         level,
         row.get("space_code"),
-        row.get("topology_code"),
+        normalize_grid_topology_code(row.get("topology_code")),
     )
+
+
+def _carbon_cell_static(row: dict[str, Any]) -> dict[str, Any]:
+    static = {
+        key: value for key, value in row.items()
+        if key not in ("output_id", "tile_count", "index_count")
+    }
+    static["grid_level"] = _carbon_cell_identity(row)[1]
+    static["topology_code"] = _carbon_cell_identity(row)[3]
+    return static
+
+
+def _merge_carbon_grid_cell(
+    existing: dict[str, Any] | None,
+    incoming: dict[str, Any],
+    *,
+    key: tuple[Any, ...],
+    context: str,
+) -> dict[str, Any]:
+    """Deduplicate one canonical grid cell and reject conflicting duplicates."""
+    if existing is None:
+        return dict(incoming)
+    if str(existing.get("output_id") or "") != str(incoming.get("output_id") or ""):
+        raise ValueError(f"conflicting carbon grid cell output_id {context}: {key}")
+    if _carbon_cell_static(existing) != _carbon_cell_static(incoming):
+        raise ValueError(f"conflicting carbon grid cell metadata {context}: {key}")
+    return existing
 
 
 def _carbon_apply_grid_cell_counts(
@@ -1034,13 +1077,20 @@ def _carbon_apply_grid_cell_counts(
         key = _carbon_cell_identity(row)
         index_counts[key] = index_counts.get(key, 0) + 1
     updated: list[dict[str, Any]] = []
+    seen_cells: dict[tuple[Any, ...], dict[str, Any]] = {}
     for cell in grid_cells:
         if not isinstance(cell, dict):
             raise TypeError("carbon grid_cells row must be a dict")
         key = _carbon_cell_identity(cell)
+        _merge_carbon_grid_cell(
+            seen_cells.get(key), cell, key=key, context="across slices",
+        )
+        if key in seen_cells:
+            continue
         copy = dict(cell)
         copy["tile_count"] = tile_counts.get(key, 0)
         copy["index_count"] = index_counts.get(key, 0)
+        seen_cells[key] = copy
         updated.append(copy)
     return updated
 
@@ -1125,6 +1175,7 @@ def _validate_carbon_direct_grid_cells(
     if not isinstance(grid_cells, list):
         raise TypeError(f"carbon direct grid_cells for band {band_code} must be a list")
     seen: set[tuple[Any, ...]] = set()
+    seen_ids: set[str] = set()
     tile_total = 0
     index_total = 0
     for cell in grid_cells:
@@ -1133,6 +1184,9 @@ def _validate_carbon_direct_grid_cells(
         output_id = cell.get("output_id")
         if not isinstance(output_id, str) or not output_id:
             raise ValueError(f"carbon direct grid cell for band {band_code} is missing output_id")
+        if output_id in seen_ids:
+            raise ValueError(f"carbon direct grid cell output_id is duplicated for band {band_code}")
+        seen_ids.add(output_id)
         if cell.get("grid_type") != grid_type:
             raise ValueError(f"carbon direct grid cell grid_type mismatch for band {band_code}")
         raw_level = cell.get("grid_level")
@@ -1148,7 +1202,10 @@ def _validate_carbon_direct_grid_cells(
             raise TypeError(f"carbon direct grid cell topology_code must be a string or None: {band_code}")
         tile_count = _carbon_direct_nonnegative_int(cell.get("tile_count"), "grid cell tile_count")
         index_count = _carbon_direct_nonnegative_int(cell.get("index_count"), "grid cell index_count")
-        cell_key = (grid_type, raw_level, space_code, topology_code)
+        cell_key = (
+            grid_type, raw_level, space_code,
+            normalize_grid_topology_code(topology_code),
+        )
         if cell_key in seen:
             raise ValueError(f"carbon direct grid_cells contains a duplicate cell for band {band_code}")
         seen.add(cell_key)
@@ -1738,18 +1795,9 @@ def _run_carbon_dataset_jobs(
                         merged_cell["index_count"] = index_count
                         cells_by_key[cell_key] = merged_cell
                         continue
-                    existing_static = {
-                        key: value for key, value in existing.items()
-                        if key not in ("tile_count", "index_count")
-                    }
-                    incoming_static = {
-                        key: value for key, value in cell.items()
-                        if key not in ("tile_count", "index_count")
-                    }
-                    if existing_static != incoming_static:
-                        raise ValueError(
-                            f"conflicting carbon direct grid cell metadata: {cell_key}"
-                        )
+                    _merge_carbon_grid_cell(
+                        existing, cell, key=cell_key, context="in carbon direct result",
+                    )
                     existing["tile_count"] = int(existing["tile_count"]) + tile_count
                     existing["index_count"] = int(existing["index_count"]) + index_count
             for timing in record.get("worker_timings") or []:
@@ -1808,7 +1856,7 @@ def _run_carbon_dataset_jobs(
         grid_cells: list[dict[str, Any]] = []
         seen_tiles: dict[Any, dict[str, Any]] = {}
         seen_indexes: dict[Any, dict[str, Any]] = {}
-        seen_cells: set[tuple[Any, ...]] = set()
+        seen_cells: dict[tuple[Any, ...], dict[str, Any]] = {}
         worker_timings: list[dict[str, Any]] = []
         sample: dict[str, Any] | None = None
 
@@ -1891,19 +1939,14 @@ def _run_carbon_dataset_jobs(
                     for cell in record["result"].get("grid_cells") or []:
                         if not isinstance(cell, dict):
                             raise TypeError("carbon grid_cells row must be a dict")
-                        try:
-                            cell_level: Any = int(cell.get("grid_level") or 0)
-                        except (TypeError, ValueError):
-                            cell_level = cell.get("grid_level")
-                        cell_key = (
-                            cell.get("grid_type"),
-                            cell_level,
-                            cell.get("space_code"),
-                            cell.get("topology_code"),
+                        cell_key = _carbon_cell_identity(cell)
+                        existing = seen_cells.get(cell_key)
+                        _merge_carbon_grid_cell(
+                            existing, cell, key=cell_key, context="across slices",
                         )
-                        if cell_key in seen_cells:
+                        if existing is not None:
                             continue
-                        seen_cells.add(cell_key)
+                        seen_cells[cell_key] = cell
                         grid_cells.append(cell)
 
         if not isinstance(sample, dict):

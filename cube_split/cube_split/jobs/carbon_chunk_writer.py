@@ -156,6 +156,13 @@ def carbon_chunk_id(value: dict[str, Any], band_code: str) -> str:
     return sha256(canonical.encode("utf-8")).hexdigest()[:32]
 
 
+def _normalized_topology_code(value: Any) -> str | None:
+    if value is None:
+        return None
+    text = str(value)
+    return None if text == "" else text
+
+
 def _cell_identity(row: dict[str, Any]) -> tuple[Any, ...]:
     try:
         level: Any = int(row.get("grid_level") or 0)
@@ -165,8 +172,19 @@ def _cell_identity(row: dict[str, Any]) -> tuple[Any, ...]:
         row.get("grid_type"),
         level,
         row.get("space_code"),
-        row.get("topology_code"),
+        _normalized_topology_code(row.get("topology_code")),
     )
+
+
+def _cell_static(row: dict[str, Any]) -> dict[str, Any]:
+    static = {
+        key: value for key, value in row.items()
+        if key not in ("tile_count", "index_count")
+    }
+    identity = _cell_identity(row)
+    static["grid_level"] = identity[1]
+    static["topology_code"] = identity[3]
+    return static
 
 
 def _dedupe_rows(
@@ -219,7 +237,12 @@ def _dedupe_cells(grid_cells: Any) -> tuple[list[dict[str, Any]], dict[tuple[Any
         if not str(cell.get("output_id") or ""):
             raise ValueError("carbon grid_cells row is missing output_id")
         key = _cell_identity(cell)
-        if key in by_key:
+        existing = by_key.get(key)
+        if existing is not None:
+            if _cell_static(existing) != _cell_static(cell):
+                raise CarbonChunkConflictError(
+                    f"conflicting carbon grid_cells duplicate cell: {key}"
+                )
             continue
         by_key[key] = cell
         ordered.append(cell)

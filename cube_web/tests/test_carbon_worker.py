@@ -202,6 +202,25 @@ def _counting_sdk(monkeypatch: pytest.MonkeyPatch) -> list[_CountingSDK]:
     return created
 
 
+def _expected_cell_id(
+    cell: dict[str, object],
+    *,
+    dataset_id: str = "carbon-dataset",
+    output_version: str = "v1",
+    grid_type: str = "isea4h",
+) -> str:
+    from cube_web.services.partition_contracts import make_grid_cell_output_id
+
+    return make_grid_cell_output_id(
+        dataset_id=dataset_id,
+        output_version=output_version,
+        grid_type=grid_type,
+        grid_level=int(cell["grid_level"]),
+        space_code=str(cell["space_code"]),
+        topology_code=cell.get("topology_code"),
+    )
+
+
 def _merged_cells(parts: list[dict[str, object]]) -> list[dict[str, object]]:
     cells: dict[str, dict[str, object]] = {}
     for part in parts:
@@ -237,6 +256,10 @@ def test_carbon_worker_slices_merge_to_full_output(
     assert [index for part in parts for index in part["indexes"]] == full["indexes"]
     assert _merged_cells(parts) == full["grid_cells"]
     assert len(full["tiles"]) == len(observations) * 2
+    assert all(
+        cell["output_id"] == _expected_cell_id(cell, grid_type=grid_type)
+        for cell in full["grid_cells"]
+    )
     assert [index["attributes"]["source_index"] for index in full["indexes"][::2]] == list(range(len(observations)))
     for index, entry in enumerate(full["indexes"]):
         assert entry["time_bucket"] == full["tiles"][index]["time_bucket"].rsplit("-", 1)[0] + f"-{index // 2:09d}"
@@ -246,6 +269,120 @@ def test_carbon_worker_slices_merge_to_full_output(
     slice_events = [event for event in stubs.events if event[0] == "slice"]
     assert len(slice_events) == 3
     assert all(event[1][2] == "xco2" and event[1][3] == source_uri for event in slice_events)
+
+
+def test_carbon_worker_multi_asset_bands_share_canonical_grid_cells(monkeypatch: pytest.MonkeyPatch) -> None:
+    from cube_split.partition.carbon import CarbonSatelliteObservation
+    from grid_core.sdk import CubeEncoderSDK
+
+    first_uri = "s3://bucket/one.nc4"
+    second_uri = "s3://bucket/two.nc4"
+    first_observations = _observations(3, prefix="first")
+    second_observations = [
+        *_observations(1, prefix="second"),
+        CarbonSatelliteObservation(
+            satellite="OCO2",
+            observation_id="second-extra",
+            acq_time="2026-04-24T03:04:05Z",
+            lon=118.9,
+            lat=41.2,
+            xco2=418.5,
+            metadata={
+                "measurement_values": {"xco2": 418.5, "sif": 0.5},
+                "measurement_units": {"xco2": "ppm", "sif": "W/m2/sr/um"},
+            },
+        ),
+    ]
+    _install_worker_stubs(
+        monkeypatch,
+        {first_uri: first_observations, second_uri: second_observations},
+    )
+    payload = _payload(
+        assets=[
+            _asset("asset-1", first_uri),
+            _asset("asset-2", second_uri),
+        ],
+        bands=[
+            {"source_asset_id": "asset-1", "band_code": "xco2"},
+            {"source_asset_id": "asset-1", "band_code": "sif"},
+            {"source_asset_id": "asset-2", "band_code": "xco2"},
+            {"source_asset_id": "asset-2", "band_code": "sif"},
+        ],
+    )
+
+    result = runner_module._execute_carbon_dataset_payload(payload)
+
+    cells = result["grid_cells"]
+    assert len(cells) == 3
+    assert len({cell["output_id"] for cell in cells}) == 3
+    assert all(cell["output_id"] == _expected_cell_id(cell) for cell in cells)
+    cell_keys = {
+        (cell["grid_type"], int(cell["grid_level"]), cell["space_code"], cell["topology_code"])
+        for cell in cells
+    }
+    assert {
+        (row["grid_type"], int(row["grid_level"]), row["space_code"], row["topology_code"])
+        for row in [*result["tiles"], *result["indexes"]]
+    } == cell_keys
+    assert len(result["tiles"]) == 10
+    assert len(result["indexes"]) == 10
+    sdk = CubeEncoderSDK()
+    shared_space = sdk.locate("isea4h", 6, [116.391, 39.907]).space_code
+    second_space = sdk.locate("isea4h", 6, [117.5, 40.8]).space_code
+    third_space = sdk.locate("isea4h", 6, [118.9, 41.2]).space_code
+    assert {cell["space_code"] for cell in cells} == {shared_space, second_space, third_space}
+    assert sum(row["space_code"] == shared_space for row in result["tiles"]) == 6
+    assert sum(row["space_code"] == shared_space for row in result["indexes"]) == 6
+    assert sum(row["space_code"] == second_space for row in result["tiles"]) == 2
+    assert sum(row["space_code"] == third_space for row in result["tiles"]) == 2
+
+
+def test_carbon_apply_grid_cell_counts_rejects_conflicting_duplicate_cells() -> None:
+    cell = {
+        "output_id": "cell-a",
+        "grid_type": "isea4h",
+        "grid_level": 6,
+        "space_code": "space-a",
+        "topology_code": None,
+        "bbox": [100.0, 20.0, 101.0, 21.0],
+        "geometry": {"type": "Polygon", "coordinates": []},
+    }
+    tile = {
+        "output_id": "tile-a",
+        "source_asset_id": "asset-1",
+        "band_code": "xco2",
+        "grid_type": "isea4h",
+        "grid_level": 6,
+        "space_code": "space-a",
+        "topology_code": None,
+        "time_bucket": "20260424-000000000",
+    }
+    index = {
+        "output_id": "index-a",
+        "source_asset_id": "asset-1",
+        "band_code": "xco2",
+        "grid_type": "isea4h",
+        "grid_level": 6,
+        "space_code": "space-a",
+        "topology_code": None,
+        "time_bucket": "20260424-000000000",
+    }
+
+    deduped = runner_module._carbon_apply_grid_cell_counts(
+        [tile], [index], [cell, dict(cell, topology_code="")],
+    )
+    assert len(deduped) == 1
+    assert deduped[0]["tile_count"] == 1
+    assert deduped[0]["index_count"] == 1
+
+    with pytest.raises(ValueError, match="conflicting carbon grid cell output_id"):
+        runner_module._carbon_apply_grid_cell_counts(
+            [tile], [index], [cell, dict(cell, output_id="cell-b")],
+        )
+    with pytest.raises(ValueError, match="conflicting carbon grid cell metadata"):
+        runner_module._carbon_apply_grid_cell_counts(
+            [tile], [index], [cell, dict(cell, bbox=[0.0, 0.0, 1.0, 1.0])],
+        )
 
 
 def test_carbon_worker_slice_respects_shared_observation_limit(monkeypatch: pytest.MonkeyPatch) -> None:
@@ -304,6 +441,32 @@ def test_carbon_worker_rejects_invalid_slice_payloads(monkeypatch: pytest.Monkey
     assert stubs.downloads == []
 
 
+def test_carbon_worker_rejects_duplicate_conflicting_grid_cells(monkeypatch: pytest.MonkeyPatch) -> None:
+    source_uri = "s3://bucket/duplicate.nc4"
+    observations = _observations(1)
+    _install_worker_stubs(monkeypatch, {source_uri: observations})
+    payload = _payload(
+        assets=[_asset("asset-1", source_uri)],
+        bands=[{"source_asset_id": "asset-1", "band_code": "xco2"}],
+    )
+
+    result = runner_module._execute_carbon_dataset_payload(payload)
+    cell = result["grid_cells"][0]
+
+    with pytest.raises(ValueError, match="conflicting carbon grid cell output_id"):
+        runner_module._carbon_apply_grid_cell_counts(
+            [],
+            [],
+            [cell, dict(cell, output_id="different-cell-id")],
+        )
+    with pytest.raises(ValueError, match="conflicting carbon grid cell metadata"):
+        runner_module._carbon_apply_grid_cell_counts(
+            [],
+            [],
+            [cell, dict(cell, geometry={"type": "Polygon", "coordinates": [[[0, 0]]]})],
+        )
+
+
 def test_carbon_worker_batches_location_st_encode_and_download_across_bands(monkeypatch: pytest.MonkeyPatch) -> None:
     observations = _observations(4)
     source_uri = "s3://bucket/oco2.nc4"
@@ -331,6 +494,8 @@ def test_carbon_worker_batches_location_st_encode_and_download_across_bands(monk
 
     assert len(result["tiles"]) == len(observations) * 2
     assert len(result["indexes"]) == len(observations) * 2
+    assert len(result["grid_cells"]) == 3
+    assert all(cell["output_id"] == _expected_cell_id(cell) for cell in result["grid_cells"])
     for observation_index in range(len(observations)):
         first = result["indexes"][observation_index * 2]
         second = result["indexes"][observation_index * 2 + 1]
@@ -343,6 +508,33 @@ def test_carbon_worker_batches_location_st_encode_and_download_across_bands(monk
         assert first["output_id"] != second["output_id"]
         assert json.loads(first["attributes"]["metadata_json"])["measurement_name"] == "xco2"
         assert json.loads(second["attributes"]["metadata_json"])["measurement_name"] == "sif"
+
+
+def test_carbon_worker_single_asset_canonical_grid_cell_ids_are_stable(monkeypatch: pytest.MonkeyPatch) -> None:
+    source_uri = "s3://bucket/single.nc4"
+    _install_worker_stubs(monkeypatch, {source_uri: _observations(3, prefix="single")})
+    payload = _payload(
+        assets=[_asset("asset-1", source_uri)],
+        bands=[
+            {"source_asset_id": "asset-1", "band_code": "xco2"},
+            {"source_asset_id": "asset-1", "band_code": "sif"},
+        ],
+    )
+
+    full = runner_module._execute_carbon_dataset_payload(payload)
+    slices = [
+        runner_module._execute_carbon_dataset_payload({**payload, "_carbon_slice": bounds})
+        for bounds in ((0, 1), (1, 3))
+    ]
+
+    assert len(full["grid_cells"]) == 2
+    assert all(cell["output_id"] == _expected_cell_id(cell) for cell in full["grid_cells"])
+    slice_cells = [cell for part in slices for cell in part["grid_cells"]]
+    assert len(slice_cells) == 3
+    assert {cell["output_id"] for cell in slice_cells} == {
+        cell["output_id"] for cell in full["grid_cells"]
+    }
+    assert len({cell["output_id"] for cell in slice_cells}) == 2
 
 
 def test_carbon_worker_checksum_failure_still_raises_before_loading(monkeypatch: pytest.MonkeyPatch) -> None:

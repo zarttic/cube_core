@@ -454,6 +454,35 @@ def test_write_carbon_chunks_splits_bands_uploads_and_direct_writes(monkeypatch)
     assert lock_index < first_copy
 
 
+def test_prepare_bands_dedupes_identical_cells_and_rejects_conflicts() -> None:
+    from cube_split.jobs.carbon_chunk_writer import _prepare_bands
+
+    value = _value(bands=("xco2",))
+    result = _rows(("xco2",), ["cell-a"])
+    cell = result["grid_cells"][0]
+
+    bands, _tiles, _indexes, cells, cell_map = _prepare_bands(
+        value,
+        {**result, "grid_cells": [cell, dict(cell)]},
+    )
+    assert bands == ["xco2"]
+    assert len(cells) == 1
+    assert cell_map[
+        ("isea4h", 6, "cell-a", None)
+    ]["output_id"] == "cell-cell-a"
+
+    with pytest.raises(CarbonChunkConflictError, match="conflicting carbon grid_cells duplicate cell"):
+        _prepare_bands(
+            value,
+            {**result, "grid_cells": [cell, dict(cell, output_id="cell-other")]},
+        )
+    with pytest.raises(CarbonChunkConflictError, match="conflicting carbon grid_cells duplicate cell"):
+        _prepare_bands(
+            value,
+            {**result, "grid_cells": [cell, dict(cell, bbox=[0.0, 0.0, 1.0, 1.0])]},
+        )
+
+
 def test_write_carbon_chunks_rejects_conflicting_duplicate_rows(monkeypatch) -> None:
     store = _FakeMinioStore()
     log: list = []
