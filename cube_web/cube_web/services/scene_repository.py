@@ -9,6 +9,8 @@ from typing import Any, Iterator
 from uuid import uuid4
 
 from cube_split.partition_timing import (
+    carbon_compute_intervals,
+    carbon_compute_window,
     entity_compute_window,
     finish_partition_timing,
     partition_timing_from_workers,
@@ -3135,6 +3137,8 @@ _PARTITION_METHOD_TIMING_SCOPES = {
         "worker": "raster_worker",
     },
 }
+_CARBON_DRIVER_SCOPE = "carbon_driver"
+_CARBON_WORKER_SCOPE = "carbon_worker"
 
 
 def _dedupe_timing_records(records: list[dict[str, Any]]) -> list[dict[str, Any]]:
@@ -3430,6 +3434,130 @@ def _entity_scene_timings(
     }]
 
 
+def _carbon_scene_compute_timings(
+    result: dict[str, Any] | None,
+    workers: list[dict[str, Any]],
+) -> list[dict[str, Any]] | None:
+    """Return per-scene carbon compute unions when scene ownership is complete."""
+    if not isinstance(result, dict) or not workers:
+        return None
+    datasets = result.get("datasets")
+    if isinstance(datasets, list):
+        if not datasets:
+            return None
+        dataset_entries = [dataset for dataset in datasets if isinstance(dataset, dict)]
+        if len(dataset_entries) != len(datasets):
+            return None
+    elif isinstance(result.get("scenes"), list):
+        dataset_entries = [result]
+    else:
+        dataset_entries = []
+
+    worker_datasets = {
+        str(
+            (worker.get("attributes") if isinstance(worker.get("attributes"), dict) else {}).get("dataset_id")
+            or worker.get("dataset_id")
+            or ""
+        ).strip()
+        for worker in workers
+    }
+    worker_datasets.discard("")
+    declared_order: list[str] = []
+    declared_owner: dict[str, str] = {}
+    for dataset_index, dataset in enumerate(dataset_entries):
+        dataset_id = str(dataset.get("dataset_id") or dataset_index)
+        if worker_datasets and dataset_id not in worker_datasets:
+            continue
+        scenes = dataset.get("scenes")
+        if scenes is None:
+            continue
+        if not isinstance(scenes, list):
+            return None
+        for scene in scenes:
+            if not isinstance(scene, dict):
+                return None
+            if scene.get("status") not in (None, "completed"):
+                return None
+            scene_id = str(scene.get("scene_id") or scene.get("scene_key") or "").strip()
+            if not scene_id:
+                return None
+            owner = declared_owner.get(scene_id)
+            if owner is not None and owner != dataset_id:
+                return None
+            if owner is None:
+                declared_order.append(scene_id)
+                declared_owner[scene_id] = dataset_id
+
+    grouped: dict[str, list[dict[str, Any]]] = {}
+    worker_dataset_ids: dict[str, str] = {}
+    for worker in workers:
+        attributes = worker.get("attributes") if isinstance(worker.get("attributes"), dict) else {}
+        scene_id = str(attributes.get("scene_id") or worker.get("scene_id") or "").strip()
+        if not scene_id:
+            return None
+        if declared_owner and scene_id not in declared_owner:
+            return None
+        dataset_id = str(attributes.get("dataset_id") or worker.get("dataset_id") or "").strip()
+        if dataset_id:
+            previous = worker_dataset_ids.setdefault(scene_id, dataset_id)
+            if previous != dataset_id:
+                return None
+            owner = declared_owner.get(scene_id)
+            if owner is not None and owner != dataset_id:
+                return None
+        grouped.setdefault(scene_id, []).append(worker)
+
+    if declared_owner:
+        if set(grouped) != set(declared_order):
+            return None
+        order = declared_order
+    else:
+        order = sorted(grouped)
+    scene_timings: list[dict[str, Any]] = []
+    for scene_id in order:
+        window = carbon_compute_window(grouped[scene_id])
+        if window is None:
+            return None
+        started, finished, elapsed = window
+        scene_timings.append({
+            "scene_id": scene_id,
+            "elapsed_sec": round(elapsed, 6),
+            "started_at": _format_timing_datetime(started),
+            "finished_at": _format_timing_datetime(finished),
+        })
+    return scene_timings or None
+
+
+def _carbon_compute_timing_fields(
+    result: dict[str, Any] | None,
+    workers: list[dict[str, Any]],
+    drivers: list[dict[str, Any]],
+) -> dict[str, Any]:
+    """Build additive pure-compute fields only for a purely carbon logical entry."""
+    if not workers or any(str(record.get("scope") or "") != _CARBON_WORKER_SCOPE for record in workers):
+        return {}
+    if any(str(record.get("scope") or "") != _CARBON_DRIVER_SCOPE for record in drivers):
+        return {}
+    carbon_workers = _dedupe_timing_records(workers)
+    if not carbon_workers:
+        return {}
+    window = carbon_compute_window(carbon_workers)
+    fields: dict[str, Any] = {
+        "compute_basis": "carbon_compute_union",
+        "compute_started_at": None,
+        "compute_finished_at": None,
+        "compute_elapsed_sec": None,
+        "compute_worker_count": len(carbon_workers),
+        "compute_scene_timings": _carbon_scene_compute_timings(result, carbon_workers),
+    }
+    if window is not None:
+        started, finished, elapsed = window
+        fields["compute_started_at"] = _format_timing_datetime(started)
+        fields["compute_finished_at"] = _format_timing_datetime(finished)
+        fields["compute_elapsed_sec"] = round(elapsed, 6)
+    return fields
+
+
 def _method_timing_entry(
     method: str,
     records: list[dict[str, Any]],
@@ -3440,20 +3568,26 @@ def _method_timing_entry(
 ) -> dict[str, Any] | None:
     scopes = _PARTITION_METHOD_TIMING_SCOPES[method]
     method_records = [record for record in records if _timing_partition_method(record) == method]
+    worker_scopes = {scopes["worker"]}
+    individual_driver_scopes = {scopes["driver"]}
+    if method == "logical":
+        worker_scopes.add(_CARBON_WORKER_SCOPE)
+        individual_driver_scopes.add(_CARBON_DRIVER_SCOPE)
     drivers = [
         record for record in method_records
-        if str(record.get("scope") or "") in {scopes["batch_driver"], scopes["driver"]}
+        if str(record.get("scope") or "") in {scopes["batch_driver"], *individual_driver_scopes}
     ]
     workers = [
         record for record in method_records
-        if str(record.get("scope") or "") == scopes["worker"]
+        if str(record.get("scope") or "") in worker_scopes
     ]
     if not drivers and not workers:
         return None
 
     batch_drivers = [record for record in drivers if str(record.get("scope") or "") == scopes["batch_driver"]]
     selected_drivers = batch_drivers or [
-        record for record in drivers if str(record.get("scope") or "") == scopes["driver"]
+        record for record in drivers
+        if str(record.get("scope") or "") in individual_driver_scopes
     ]
 
     driver_started: list[datetime] = []
@@ -3579,6 +3713,8 @@ def _method_timing_entry(
         timing["batch_elapsed_sec"] = compute_window[2]
     if scene_timings is not None:
         timing["scene_timings"] = scene_timings
+    if method == "logical":
+        timing.update(_carbon_compute_timing_fields(result, workers, selected_drivers))
     return timing
 
 
@@ -3604,7 +3740,7 @@ def _partition_method_timings(attempts: list[dict[str, Any]]) -> dict[str, dict[
         else:
             batch_scope = "unknown_scope"
         logical = _method_timing_entry(
-            "logical", records, batch_scope=batch_scope, scene_count=scene_count,
+            "logical", records, batch_scope=batch_scope, scene_count=scene_count, result=result,
         )
         entity = _method_timing_entry(
             "entity", records, batch_scope=batch_scope, scene_count=scene_count, result=result,
@@ -3612,14 +3748,31 @@ def _partition_method_timings(attempts: list[dict[str, Any]]) -> dict[str, dict[
         if logical is None and entity is None:
             continue
         if logical and entity and entity.get("batch_elapsed_sec") is not None:
-            # Merge the logical worker window with raster computation, excluding idle gaps.
-            start = _parse_timing_datetime(logical["worker_started_at"])
-            end = _parse_timing_datetime(logical["worker_finished_at"])
-            if start and end and end > start and logical["worker_count"] == logical["task_count"]:
-                raster = [r for r in records if r.get("scope") == "raster_worker"]
-                combined = entity_compute_window(raster, logical_window=(start, end))
-                if combined:
-                    entity["combined_elapsed_sec"] = combined[2]
+            raster = [r for r in records if r.get("scope") == "raster_worker"]
+            if logical.get("compute_basis") == "carbon_compute_union":
+                # Carbon pure-compute intervals replace its wall window so
+                # downloads, parsing and waits never enter the mixed union.
+                carbon_workers = [
+                    record for record in records
+                    if str(record.get("scope") or "") == _CARBON_WORKER_SCOPE
+                    and _timing_partition_method(record) == "logical"
+                ]
+                carbon_intervals = carbon_compute_intervals(carbon_workers)
+                combined = (
+                    entity_compute_window(raster, extra_intervals=carbon_intervals)
+                    if carbon_intervals else None
+                )
+            else:
+                # Merge the logical worker window with raster computation, excluding idle gaps.
+                start = _parse_timing_datetime(logical["worker_started_at"])
+                end = _parse_timing_datetime(logical["worker_finished_at"])
+                combined = (
+                    entity_compute_window(raster, logical_window=(start, end))
+                    if start and end and end > start and logical["worker_count"] == logical["task_count"]
+                    else None
+                )
+            if combined:
+                entity["combined_elapsed_sec"] = combined[2]
         return {"logical": logical, "entity": entity}
     return {"logical": None, "entity": None}
 

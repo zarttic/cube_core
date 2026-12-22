@@ -1872,7 +1872,11 @@ class OpenGaussDatasetManagementRepository:
             "grid": """
                 SELECT * FROM (
                   SELECT g.output_id,g.output_version,g.grid_type,g.grid_level,g.grid_level_name,g.space_code,g.bbox,g.geometry,g.created_at,'partition_grid_cell' AS source_kind
-                    FROM partition_grid_cells g JOIN datasets d ON d.dataset_id=g.dataset_id WHERE d.dataset_id=%s
+                    FROM partition_grid_cells g
+                    JOIN partition_output_versions ov
+                      ON ov.dataset_id=g.dataset_id AND ov.output_version=g.output_version
+                     AND ov.status='completed'
+                    JOIN datasets d ON d.dataset_id=g.dataset_id WHERE d.dataset_id=%s
                   UNION ALL SELECT 'partition-config:' || prs.partition_run_id || ':' || prs.scene_id,prs.output_version,
                          prs.grid_config->>'grid_type',NULLIF(prs.grid_config->>'requested_grid_level','')::int,
                          prs.grid_config->>'requested_grid_level_name',NULL::text,NULL::jsonb,NULL::jsonb,prs.created_at,'scene_grid_config'
@@ -1886,6 +1890,9 @@ class OpenGaussDatasetManagementRepository:
                        st.st_code,qr.quality_run_id,qr.status AS quality_status,
                        'partition_tile' AS source_kind,NULL::jsonb AS provenance
                   FROM partition_tiles t
+                  JOIN partition_output_versions ov
+                    ON ov.dataset_id=t.dataset_id AND ov.output_version=t.output_version
+                   AND ov.status='completed'
                   LEFT JOIN partition_datasets pd ON pd.dataset_id=t.dataset_id
                   LEFT JOIN LATERAL (
                     SELECT i.st_code
@@ -1910,7 +1917,11 @@ class OpenGaussDatasetManagementRepository:
             """,
             "indexes": """
                 SELECT i.output_id,i.output_version,i.space_code,i.value_ref_uri,i.st_code,i.created_at,'partition_index' AS source_kind,NULL::jsonb AS provenance
-                  FROM partition_indexes i JOIN datasets d ON d.dataset_id=i.dataset_id WHERE d.dataset_id=%s
+                  FROM partition_indexes i
+                  JOIN partition_output_versions ov
+                    ON ov.dataset_id=i.dataset_id AND ov.output_version=i.output_version
+                   AND ov.status='completed'
+                  JOIN datasets d ON d.dataset_id=i.dataset_id WHERE d.dataset_id=%s
                 ORDER BY i.created_at DESC, i.output_id DESC
             """,
             "ingest-records": "SELECT irs.*,irs.provenance->>'quality_run_id' AS quality_run_id,ir.dataset_id,ir.status AS run_status,ir.requested_by FROM ingest_run_scenes irs JOIN ingest_runs ir ON ir.ingest_run_id=irs.ingest_run_id WHERE ir.dataset_id=%s ORDER BY irs.updated_at DESC,irs.ingest_run_id DESC,irs.scene_id DESC",

@@ -1,6 +1,6 @@
 import pytest
 
-from cube_web.services.partition_defaults import default_grid_level_for_resolution
+from cube_web.services.partition_defaults import default_grid_level_for_resolution, normalize_partition_method
 
 
 def test_geohash_resolution_recommendations_coarsen_large_pixels() -> None:
@@ -20,3 +20,11 @@ def test_isea4h_resolution_recommendation_follows_production_mapping(
     expected_level: int,
 ) -> None:
     assert default_grid_level_for_resolution(resolution, grid_type="isea4h") == expected_level
+
+
+def test_normalize_partition_method_keeps_raster_entity_and_carbon_logical() -> None:
+    assert normalize_partition_method("entity", grid_type="isea4h") == "entity"
+    assert normalize_partition_method("logical", grid_type="isea4h", data_type="carbon") == "logical"
+    assert normalize_partition_method("entity", grid_type="isea4h", data_type="carbon") == "logical"
+    with pytest.raises(ValueError, match="requires partition_method=entity"):
+        normalize_partition_method("logical", grid_type="isea4h")

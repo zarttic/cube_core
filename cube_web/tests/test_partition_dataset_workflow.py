@@ -16,6 +16,7 @@ from cube_web.services.partition_service import PartitionService, PartitionTask
 from cube_web.services.partition_workflow import (
     PartitionWorkflowService,
     _combine_batch_unit_outcomes,
+    _dataset_partitions,
     _failed_band_unit_ids,
     _filter_retry_datasets,
     _merge_scene_rows,
@@ -997,6 +998,30 @@ def test_submit_mixed_persists_effective_dataset_partitions() -> None:
         ("dataset-radar", "mgrs", 1),
     ]
     assert workflow.get_batch("batch-01")["batch_id"] == "batch-01"
+
+
+def test_dataset_partitions_classify_carbon_isea4h_as_logical_and_raster_as_entity() -> None:
+    payload = _request().model_dump(mode="json")
+    payload["grid_type"] = "isea4h"
+    payload["requested_grid_level"] = 6
+    payload["partition_method"] = "entity"
+    payload["datasets"] = [
+        {**_dataset("dataset-optical", "optical"), "partition": {"partition_method": "entity"}},
+        {**_dataset("dataset-carbon", "carbon"), "partition": {"partition_method": "entity", "max_observations": 50}},
+    ]
+    request = StrictPartitionRequest.model_validate(payload)
+
+    assert request.partition_method == "entity"
+    assert _dataset_partitions(request) == [
+        {
+            "dataset_id": "dataset-optical", "data_type": "optical", "grid_type": "isea4h",
+            "requested_grid_level": 6, "partition_method": "entity", "max_observations": 0,
+        },
+        {
+            "dataset_id": "dataset-carbon", "data_type": "carbon", "grid_type": "isea4h",
+            "requested_grid_level": 6, "partition_method": "logical", "max_observations": 50,
+        },
+    ]
 
 
 def test_submit_mixed_rejects_homogeneous_and_completed_dataset_partition() -> None:

@@ -230,6 +230,8 @@ describe('PartitionQualityDrawer', () => {
       scene_timings: Array.from({ length: 10 }, (_, i) => ({ scene_id: `scene-${i}`, elapsed_sec: 4 })),
     } }, '17.250 秒'],
     ['logical', { logical: { worker_elapsed_sec: 5.5, driver_elapsed_sec: 9.99 } }, '5.500 秒'],
+    ['carbon', { logical: { compute_basis: 'carbon_compute_union', compute_elapsed_sec: 1.23, worker_elapsed_sec: 5.5 } }, '1.230 秒'],
+    ['missing carbon intervals', { logical: { compute_basis: 'carbon_compute_union', compute_elapsed_sec: null, worker_elapsed_sec: 5.5 } }, '无计时记录'],
     ['mixed', { logical: { worker_elapsed_sec: 3 }, entity: { batch_elapsed_sec: 4, combined_elapsed_sec: 6 } }, '6.000 秒'],
     ['missing union', { entity: { scene_timings: [{ scene_id: 'scene-a', elapsed_sec: 3 }], worker_elapsed_sec: 10 } }, '无计时记录'],
     ['missing compute', { entity: { worker_elapsed_sec: 7.25, driver_elapsed_sec: 2.5 } }, '无计时记录'],

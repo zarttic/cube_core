@@ -137,9 +137,55 @@ class StrictPartitionRequest(StrictModel):
     @model_validator(mode="after")
     def validate_grid_contract(self) -> "StrictPartitionRequest":
         validate_requested_grid_level(EncoderGridType(self.grid_type), self.requested_grid_level)
-        validate_partition_method(self.grid_type, self.partition_method)
-        for dataset in self.datasets:
+        if self.grid_type != "isea4h":
+            validate_partition_method(self.grid_type, self.partition_method)
+        # ISEA4H rasters remain entity while carbon observations are always
+        # logical on every grid; per-dataset resolution enforces the exact
+        # method for the supplied data type.
+        resolved = [
             resolve_dataset_partition(self, dataset)
+            for dataset in self.datasets
+        ]
+        if (
+            self.grid_type == "isea4h"
+            and self.partition_method == "logical"
+            and not any(
+                partition.grid_type == "isea4h" and partition.partition_method == "logical"
+                for partition in resolved
+            )
+        ):
+            raise ValueError("partition_method must be entity for grid_type=isea4h")
+        updates: dict[str, Any] = {}
+        normalized_datasets: list[DatasetInput] = []
+        datasets_changed = False
+        for dataset, partition in zip(self.datasets, resolved, strict=True):
+            override = dataset.partition
+            if (
+                override is not None
+                and override.partition_method is not None
+                and override.partition_method != partition.partition_method
+            ):
+                normalized_dataset = dataset.model_copy(
+                    update={
+                        "partition": override.model_copy(
+                            update={"partition_method": partition.partition_method}
+                        ),
+                    }
+                )
+                normalized_datasets.append(normalized_dataset)
+                datasets_changed = True
+            else:
+                normalized_datasets.append(dataset)
+        if datasets_changed:
+            updates["datasets"] = tuple(normalized_datasets)
+        if (
+            self.grid_type == "isea4h"
+            and self.partition_method != "logical"
+            and all(partition.partition_method == "logical" for partition in resolved)
+        ):
+            updates["partition_method"] = "logical"
+        if updates:
+            return self.model_copy(update=updates)
         return self
 
 
@@ -221,15 +267,26 @@ def merge_planned_chunk_ids(results: Iterable[Any]) -> tuple[str, ...] | None:
     return tuple(merged)
 
 
-def derive_partition_method(grid_type: GridType) -> PartitionMethod:
+def derive_partition_method(grid_type: GridType, data_type: str | None = None) -> PartitionMethod:
+    if data_type == "carbon":
+        return "logical"
     return "entity" if grid_type == "isea4h" else "logical"
 
 
-def validate_partition_method(grid_type: GridType, supplied: PartitionMethod) -> PartitionMethod:
-    derived = derive_partition_method(grid_type)
-    if supplied != derived:
-        raise ValueError(f"partition_method must be {derived} for grid_type={grid_type}")
-    return derived
+def validate_partition_method(
+    grid_type: GridType,
+    supplied: PartitionMethod,
+    data_type: str | None = None,
+) -> PartitionMethod:
+    derived = derive_partition_method(grid_type, data_type)
+    if supplied == derived:
+        return derived
+    if data_type == "carbon" and grid_type == "isea4h" and supplied == "entity":
+        # Older carbon requests and clients derive entity from ISEA4H.  Carbon
+        # observations are always logical, so accept that legacy shape and
+        # normalize the resolved contract to logical.
+        return derived
+    raise ValueError(f"partition_method must be {derived} for grid_type={grid_type}")
 
 
 def group_datasets(request: StrictPartitionRequest) -> dict[str, DatasetInput]:
@@ -270,7 +327,13 @@ def resolve_dataset_partition(
         max_observations=None if override is None else override.max_observations,
     )
     validate_requested_grid_level(EncoderGridType(resolved.grid_type), resolved.requested_grid_level)
-    validate_partition_method(resolved.grid_type, resolved.partition_method)
+    resolved = resolved.model_copy(
+        update={
+            "partition_method": validate_partition_method(
+                resolved.grid_type, resolved.partition_method, dataset.data_type
+            ),
+        }
+    )
     return resolved
 
 

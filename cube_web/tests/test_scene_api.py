@@ -978,8 +978,41 @@ def test_scene_partition_run_uses_distinct_run_and_source_batch_ids(api) -> None
     assert repository.bound == ("partition-run-001", "partition-task-001")
     assert repository.run_request.datasets[0].band_unit_ids == ("band-scene-optical-b04",)
     assert [dataset.dataset_id for dataset in workflow.request.datasets] == ["dataset-optical", "dataset-carbon"]
+    assert workflow.request.datasets[0].partition.partition_method == "entity"
     assert workflow.request.datasets[1].partition.grid_type == "isea4h"
+    assert workflow.request.datasets[1].partition.partition_method == "logical"
+    assert workflow.request.partition_method == "entity"
     assert workflow.request.worker_container_limit == 2
+
+
+def test_build_partition_execution_request_canonicalizes_legacy_carbon_first() -> None:
+    request = ScenePartitionRunRequest.model_validate({
+        "partition_run_id": "partition-run-carbon-first",
+        "source_batch_ids": ["load-001"],
+        "datasets": [
+            {
+                "dataset_id": "dataset-carbon",
+                "scene_ids": ["scene-carbon"],
+                "partition": {"grid_type": "isea4h", "requested_grid_level": 6, "partition_method": "entity"},
+            },
+            {
+                "dataset_id": "dataset-optical",
+                "scene_ids": ["scene-optical"],
+                "partition": {"grid_type": "isea4h", "requested_grid_level": 6, "partition_method": "entity"},
+            },
+        ],
+    })
+    datasets = (
+        _dataset("dataset-carbon", "carbon", "scene-carbon"),
+        _dataset("dataset-optical", "optical", "scene-optical"),
+    )
+
+    strict = build_partition_execution_request(request, datasets)
+
+    assert strict.grid_type == "isea4h"
+    assert strict.partition_method == "logical"
+    assert [dataset.partition.partition_method for dataset in strict.datasets] == ["logical", "entity"]
+    assert strict.datasets[1].partition.grid_type == "isea4h"
 
 
 def test_scene_partition_run_requires_admin(api) -> None:
@@ -3412,3 +3445,236 @@ def test_projected_scene_resolution_keeps_meters_and_recommends_mgrs() -> None:
     assert dataset["resolution_m"] == 10
     assert dataset["suggested_grid_type"] == "mgrs"
     assert dataset["suggested_grid_levels"] == {"geohash": 5, "mgrs": 0, "isea4h": 6}
+
+
+def _carbon_worker_timing(
+    scene_id: str,
+    asset_id: str,
+    started_at: str,
+    finished_at: str,
+    intervals: list[list[str]],
+    *,
+    dataset_id: str = "carbon-ds",
+) -> dict[str, Any]:
+    return {
+        "scope": "carbon_worker",
+        "started_at": started_at,
+        "finished_at": finished_at,
+        "elapsed_sec": 1.0,
+        "phases": {"carbon.measurement_partition": {"count": 1, "elapsed_sec": 0.1}},
+        "counters": {"observation_count": 1, "grid_cell_count": 1},
+        "attributes": {
+            "partition_method": "logical",
+            "dataset_id": dataset_id,
+            "scene_id": scene_id,
+            "asset_id": asset_id,
+            "worker_hostname": f"host-{scene_id}",
+            "carbon_compute_intervals": intervals,
+        },
+    }
+
+
+def _carbon_batch_attempt(*, scene_b_status: str = "completed") -> dict[str, Any]:
+    driver = {
+        "scope": "carbon_driver",
+        "started_at": "2026-08-25T09:59:59Z",
+        "finished_at": "2026-08-25T10:00:10Z",
+        "elapsed_sec": 11.0,
+        "attributes": {"partition_method": "logical", "in_flight_peak": 2, "in_flight_budget": 4},
+        "counters": {"ray_task_completed_count": 3, "ray_task_submit_count": 3},
+    }
+    shared_a = _carbon_worker_timing(
+        "scene-a", "asset-a",
+        "2026-08-25T10:00:00.100000Z", "2026-08-25T10:00:07.000000Z",
+        [["2026-08-25T10:00:01.100000Z", "2026-08-25T10:00:04.200000Z"]],
+    )
+    other_a = _carbon_worker_timing(
+        "scene-a", "asset-a",
+        "2026-08-25T10:00:02.000000Z", "2026-08-25T10:00:08.000000Z",
+        [["2026-08-25T10:00:03.700000Z", "2026-08-25T10:00:05.200000Z"]],
+    )
+    worker_b = _carbon_worker_timing(
+        "scene-b", "asset-b",
+        "2026-08-25T10:00:04.000000Z", "2026-08-25T10:00:09.000000Z",
+        [["2026-08-25T10:00:04.500000Z", "2026-08-25T10:00:06.200000Z"]],
+    )
+
+    def unit(workers):
+        return {"driver": deepcopy(driver), "workers": deepcopy(workers)}
+
+    shared_workers = [shared_a, other_a]
+    return {
+        "status": "succeeded",
+        "runner_result": {
+            "datasets": [{
+                "dataset_id": "carbon-ds",
+                "status": "completed",
+                "scenes": [
+                    {"scene_id": "scene-a", "band_unit_id": "asset-a:xco2", "status": "completed"},
+                    {"scene_id": "scene-a", "band_unit_id": "asset-a:sif", "status": "completed"},
+                    {"scene_id": "scene-b", "band_unit_id": "asset-b:xco2", "status": scene_b_status},
+                ],
+                "timings": {
+                    "units": [
+                        unit(shared_workers),
+                        unit(shared_workers),
+                        unit([worker_b]),
+                    ],
+                },
+            }],
+        },
+    }
+
+
+def test_partition_method_timings_carbon_unions_deduped_shared_shards_per_scene_and_total() -> None:
+    timing = _partition_method_timings([_carbon_batch_attempt()])
+
+    assert timing["entity"] is None
+    logical = timing["logical"]
+    assert logical is not None
+    assert logical["partition_method"] == "logical"
+    assert logical["batch_scope"] == "multi_scene_batch"
+    assert logical["scene_count"] == 2
+    assert logical["basis"] == "driver_compute_diagnostic"
+    # Legacy wall fields stay intact.
+    assert logical["elapsed_sec"] is None
+    assert logical["driver_elapsed_sec"] == 11.0
+    assert logical["driver_scopes"] == ["carbon_driver"]
+    assert logical["driver_count"] == 1
+    assert logical["driver_started_at"] == "2026-08-25T09:59:59Z"
+    assert logical["driver_finished_at"] == "2026-08-25T10:00:10Z"
+    assert logical["worker_started_at"] == "2026-08-25T10:00:00.100000Z"
+    assert logical["worker_finished_at"] == "2026-08-25T10:00:09Z"
+    assert logical["worker_elapsed_sec"] == 8.9
+    assert logical["worker_count"] == 3
+    assert logical["task_count"] == 3
+    # Pure compute: shared band shard counted once; overlapping shards unioned.
+    assert logical["compute_basis"] == "carbon_compute_union"
+    assert logical["compute_worker_count"] == 3
+    assert logical["compute_started_at"] == "2026-08-25T10:00:01.100000Z"
+    assert logical["compute_finished_at"] == "2026-08-25T10:00:06.200000Z"
+    assert logical["compute_elapsed_sec"] == pytest.approx(5.1)
+    assert logical["compute_scene_timings"] == [
+        {
+            "scene_id": "scene-a",
+            "elapsed_sec": 4.1,
+            "started_at": "2026-08-25T10:00:01.100000Z",
+            "finished_at": "2026-08-25T10:00:05.200000Z",
+        },
+        {
+            "scene_id": "scene-b",
+            "elapsed_sec": 1.7,
+            "started_at": "2026-08-25T10:00:04.500000Z",
+            "finished_at": "2026-08-25T10:00:06.200000Z",
+        },
+    ]
+
+
+def test_partition_method_timings_carbon_omits_untrustworthy_scene_or_interval_compute() -> None:
+    failed_scene = _partition_method_timings([_carbon_batch_attempt(scene_b_status="failed")])
+    logical = failed_scene["logical"]
+    assert logical is not None
+    assert logical["compute_elapsed_sec"] == pytest.approx(5.1)
+    assert logical["compute_scene_timings"] is None
+    assert logical["worker_elapsed_sec"] == 8.9
+
+    attempt = _carbon_batch_attempt()
+    malformed = attempt["runner_result"]["datasets"][0]["timings"]["units"][0]["workers"][0]
+    malformed["attributes"]["carbon_compute_intervals"] = [[
+        "2026-08-25T10:00:01.100000Z", "2026-08-25T10:00:08.000000Z",
+    ]]
+    timing = _partition_method_timings([attempt])["logical"]
+    assert timing is not None
+    assert timing["compute_basis"] == "carbon_compute_union"
+    assert timing["compute_started_at"] is None
+    assert timing["compute_finished_at"] is None
+    assert timing["compute_elapsed_sec"] is None
+    assert timing["compute_scene_timings"] is None
+    # Wall timing is still available when compute evidence is malformed.
+    assert timing["worker_elapsed_sec"] == 8.9
+    assert timing["driver_elapsed_sec"] == 11.0
+
+
+def test_partition_method_timings_mixed_logical_workers_do_not_report_carbon_basis() -> None:
+    attempt = _carbon_batch_attempt()
+    attempt["runner_result"]["datasets"].append({
+        "dataset_id": "optical-ds",
+        "status": "completed",
+        "scenes": [{"scene_id": "optical-scene", "band_unit_id": "optical:b1", "status": "completed"}],
+        "timings": {
+            "units": [{
+                "workers": [
+                    _method_worker(
+                        "logical_worker",
+                        "2026-08-25T10:00:01Z",
+                        "2026-08-25T10:00:02Z",
+                        "logical",
+                        "logical-host",
+                    ),
+                ],
+            }],
+        },
+    })
+
+    logical = _partition_method_timings([attempt])["logical"]
+
+    assert logical is not None
+    assert logical["worker_count"] == 4
+    assert logical["driver_elapsed_sec"] == 11.0
+    assert logical["worker_elapsed_sec"] == 8.9
+    # Carbon-only compute fields would understate the mixed logical batch.
+    for key in (
+        "compute_basis",
+        "compute_started_at",
+        "compute_finished_at",
+        "compute_elapsed_sec",
+        "compute_worker_count",
+        "compute_scene_timings",
+    ):
+        assert key not in logical
+
+
+def test_partition_method_timings_mixed_entity_and_carbon_combined_uses_carbon_compute_intervals() -> None:
+    attempt = _carbon_batch_attempt()
+    entity_worker_1 = _method_worker(
+        "raster_worker",
+        "2026-08-25T10:00:00Z",
+        "2026-08-25T10:00:10Z",
+        "entity",
+        "entity-host-a",
+        [["2026-08-25T10:00:00.000000Z", "2026-08-25T10:00:01.500000Z"]],
+    )
+    entity_worker_2 = _method_worker(
+        "raster_worker",
+        "2026-08-25T10:00:00Z",
+        "2026-08-25T10:00:10Z",
+        "entity",
+        "entity-host-b",
+        [["2026-08-25T10:00:06.000000Z", "2026-08-25T10:00:07.500000Z"]],
+    )
+    attempt["runner_result"]["timings"] = {
+        "driver": {
+            "scope": "raster_batch_driver",
+            "started_at": "2026-08-25T10:00:00Z",
+            "finished_at": "2026-08-25T10:00:10Z",
+            "elapsed_sec": 10.0,
+            "attributes": {"partition_method": "entity"},
+            "counters": {"ray_task_completed_count": 2},
+        },
+        "workers": [entity_worker_1, entity_worker_2],
+    }
+
+    timing = _partition_method_timings([attempt])
+    logical = timing["logical"]
+    entity = timing["entity"]
+
+    assert logical is not None and entity is not None
+    assert logical["batch_scope"] == "mixed_method_batch"
+    assert logical["compute_basis"] == "carbon_compute_union"
+    assert logical["compute_elapsed_sec"] == pytest.approx(5.1)
+    assert logical["worker_elapsed_sec"] == 8.9
+    assert entity["batch_elapsed_sec"] == pytest.approx(3.0)
+    # Carbon intervals [1.1, 4.2], [3.7, 5.2], [4.5, 6.2] plus entity
+    # [0, 1.5], [6, 7.5] union to [0, 7.5] = 7.5s. The old wall logical
+    # window [0.1, 9.0] would have produced 8.9s and included idle gaps.
+    assert entity["combined_elapsed_sec"] == pytest.approx(7.5)

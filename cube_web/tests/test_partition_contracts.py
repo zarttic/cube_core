@@ -338,6 +338,105 @@ def test_strict_request_allows_mixed_grid_configuration_across_datasets(second_p
     assert resolve_dataset_partition(request, request.datasets[1]).grid_type == second_partition["grid_type"]
 
 
+def _carbon_dataset(payload: dict) -> dict:
+    dataset = payload["datasets"][0]
+    dataset["data_type"] = "carbon"
+    dataset["product_type"] = "xco2"
+    asset = dataset["assets"][0]
+    asset.pop("cog_uri")
+    asset.pop("bbox")
+    asset.pop("crs")
+    asset.update({"source_uri": "s3://cube/cube/source/carbon/oco2.nc4", "source_kind": "raw", "source_format": "netcdf"})
+    return payload
+
+
+@pytest.mark.parametrize("grid_type", ["geohash", "mgrs", "isea4h"])
+def test_carbon_partition_method_is_logical_on_every_grid(grid_type: str) -> None:
+    payload = _carbon_dataset(normalized_request())
+    payload["grid_type"] = grid_type
+    payload["requested_grid_level"] = {"geohash": 5, "mgrs": 1, "isea4h": 6}[grid_type]
+    payload["partition_method"] = "logical"
+    request = StrictPartitionRequest.model_validate(payload)
+    assert resolve_dataset_partition(request, request.datasets[0]).partition_method == "logical"
+    assert effective_dataset_request(request, request.datasets[0]).partition_method == "logical"
+    assert derive_partition_method(grid_type, "carbon") == "logical"
+
+
+def test_non_carbon_isea4h_raster_still_requires_entity() -> None:
+    payload = normalized_request()
+    payload["grid_type"] = "isea4h"
+    payload["requested_grid_level"] = 6
+    payload["partition_method"] = "entity"
+    request = StrictPartitionRequest.model_validate(payload)
+    assert resolve_dataset_partition(request, request.datasets[0]).partition_method == "entity"
+    assert derive_partition_method("isea4h") == "entity"
+
+    payload["partition_method"] = "logical"
+    with pytest.raises(ValidationError, match="must be entity"):
+        StrictPartitionRequest.model_validate(payload)
+
+
+def test_legacy_carbon_isea4h_entity_request_is_accepted_and_normalized() -> None:
+    payload = _carbon_dataset(normalized_request())
+    payload["grid_type"] = "isea4h"
+    payload["requested_grid_level"] = 6
+    payload["partition_method"] = "entity"
+
+    request = StrictPartitionRequest.model_validate(payload)
+
+    assert request.partition_method == "logical"
+    assert resolve_dataset_partition(request, request.datasets[0]).partition_method == "logical"
+    assert effective_dataset_request(request, request.datasets[0]).partition_method == "logical"
+    assert validate_partition_method("isea4h", "entity", "carbon") == "logical"
+
+
+def test_mixed_isea4h_batch_keeps_raster_entity_and_carbon_logical() -> None:
+    payload = normalized_request()
+    payload["grid_type"] = "isea4h"
+    payload["requested_grid_level"] = 6
+    payload["partition_method"] = "entity"
+    optical = payload["datasets"][0]
+    carbon = deepcopy(optical)
+    carbon.update({
+        "dataset_id": "dataset-carbon",
+        "dataset_code": "DS-C",
+        "dataset_title": "Carbon",
+        "selection_id": "selection-carbon",
+    })
+    carbon_asset = carbon["assets"][0]
+    carbon_asset.pop("cog_uri")
+    carbon_asset.pop("bbox")
+    carbon_asset.pop("crs")
+    carbon_asset.update({
+        "source_uri": "s3://cube/cube/source/carbon/oco2.nc4",
+        "source_kind": "raw",
+        "source_format": "netcdf",
+    })
+    carbon["data_type"] = "carbon"
+    carbon["product_type"] = "xco2"
+    carbon["partition"] = {"partition_method": "entity"}
+    payload["datasets"] = [optical, carbon]
+
+    request = StrictPartitionRequest.model_validate(payload)
+
+    assert request.partition_method == "entity"
+    assert effective_dataset_request(request, request.datasets[0]).partition_method == "entity"
+    assert effective_dataset_request(request, request.datasets[1]).partition_method == "logical"
+    assert resolve_dataset_partition(request, request.datasets[1]).partition_method == "logical"
+    assert request.datasets[1].partition.partition_method == "logical"
+
+
+@pytest.mark.parametrize("grid_type", ["geohash", "mgrs"])
+def test_carbon_non_isea4h_rejects_entity_method(grid_type: str) -> None:
+    payload = _carbon_dataset(normalized_request())
+    payload["grid_type"] = grid_type
+    payload["requested_grid_level"] = 5 if grid_type == "geohash" else 1
+    payload["partition_method"] = "entity"
+
+    with pytest.raises(ValidationError, match="must be logical"):
+        StrictPartitionRequest.model_validate(payload)
+
+
 def test_max_observations_is_carbon_only_and_resolves_per_dataset() -> None:
     payload = normalized_request()
     dataset = payload["datasets"][0]

@@ -26,12 +26,20 @@ _RESOLUTION_KEYS = (
 )
 
 
-def normalize_partition_method(partition_method: Any, *, grid_type: str | None = None) -> str:
+def normalize_partition_method(
+    partition_method: Any,
+    *,
+    grid_type: str | None = None,
+    data_type: str | None = None,
+) -> str:
     method = str(partition_method or "").strip().lower()
-    expected = "entity" if str(grid_type or "").lower() == "isea4h" else "logical"
+    normalized_grid = str(grid_type or "").lower()
+    expected = "logical" if data_type == "carbon" else ("entity" if normalized_grid == "isea4h" else "logical")
     if method and method not in {"logical", "entity"}:
         raise ValueError("partition_method must be one of: logical, entity")
     if method and method != expected:
+        if data_type == "carbon" and normalized_grid == "isea4h" and method == "entity":
+            return expected
         raise ValueError(f"{grid_type} requires partition_method={expected}")
     return method or expected
 

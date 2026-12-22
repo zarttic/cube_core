@@ -7,6 +7,7 @@ import pytest
 import cube_split.partition_timing as partition_timing
 from cube_split.partition_timing import (
     TimingRecorder,
+    carbon_compute_window,
     entity_compute_window,
     finish_partition_timing,
     partition_timing_from_workers,
@@ -294,3 +295,158 @@ def test_compute_interval_recorder_is_opt_in_and_empty_work_emits_empty_list() -
     empty = TimingRecorder("raster_worker", capture_compute_intervals=True).finish()
     assert empty["attributes"]["entity_compute_intervals"] == []
     assert entity_compute_window([empty]) is None
+
+
+def test_compute_interval_recorder_uses_custom_carbon_attribute_and_keeps_wall_fields() -> None:
+    recorder = TimingRecorder(
+        "carbon_worker",
+        capture_compute_intervals=True,
+        compute_interval_attribute="carbon_compute_intervals",
+    )
+    with recorder.compute_interval():
+        time.sleep(0.002)
+    record = recorder.finish()
+
+    assert len(record["attributes"]["carbon_compute_intervals"]) == 1
+    assert "entity_compute_intervals" not in record["attributes"]
+    assert record["started_at"] and record["finished_at"]
+    assert record["elapsed_sec"] >= 0.0015
+    window = carbon_compute_window([record])
+    assert window is not None
+    assert window[2] > 0.0
+
+
+def _carbon_worker(
+    intervals,
+    *,
+    started_at="2026-08-25T10:00:00Z",
+    finished_at="2026-08-25T10:00:10Z",
+    **extra,
+):
+    worker = {
+        "scope": "carbon_worker",
+        "started_at": started_at,
+        "finished_at": finished_at,
+        "elapsed_sec": 10.0,
+        "attributes": {
+            "partition_method": "logical",
+            "worker_hostname": "carbon-host",
+            "carbon_compute_intervals": intervals,
+        },
+    }
+    worker.update(extra)
+    return worker
+
+
+def test_carbon_compute_window_dedupes_shared_multiband_shards_and_unions_overlaps() -> None:
+    shared = _carbon_worker(
+        [
+            ["2026-08-25T10:00:01.000000Z", "2026-08-25T10:00:04.000000Z"],
+            ["2026-08-25T10:00:06.100000Z", "2026-08-25T10:00:06.900000Z"],
+        ],
+        attributes={
+            "partition_method": "logical",
+            "asset_id": "asset-1",
+            "slice": [0, 100],
+            "bands": ["xco2", "sif"],
+            "carbon_compute_intervals": [
+                ["2026-08-25T10:00:01.000000Z", "2026-08-25T10:00:04.000000Z"],
+                ["2026-08-25T10:00:06.100000Z", "2026-08-25T10:00:06.900000Z"],
+            ],
+        },
+    )
+    other = _carbon_worker(
+        [["2026-08-25T10:00:03.500000Z", "2026-08-25T10:00:05.250000Z"]],
+        started_at="2026-08-25T10:00:00.500000Z",
+        finished_at="2026-08-25T10:00:09.000000Z",
+    )
+
+    # The shared shard record is attached once per band unit; union must count it once.
+    window = carbon_compute_window([shared, shared, other])
+
+    assert window is not None
+    start, end, union_seconds = window
+    assert start == datetime(2026, 8, 25, 10, 0, 1, tzinfo=UTC)
+    assert end == datetime(2026, 8, 25, 10, 0, 6, 900000, tzinfo=UTC)
+    # [1, 4] + [3.5, 5.25] => [1, 5.25] = 4.25s; [6.1, 6.9] = 0.8s.
+    assert union_seconds == pytest.approx(5.05, abs=0.0)
+    assert carbon_compute_window([shared])[2] == pytest.approx(3.8, abs=0.0)
+
+
+def test_carbon_compute_window_requires_intervals_only_for_actual_carbon_work() -> None:
+    no_work = _carbon_worker([])
+    no_work["counters"] = {"source_cache_hit_count": 1}
+    no_work["phases"] = {"source.cache": {"count": 1, "elapsed_sec": 0.5}}
+    working = _carbon_worker([["2026-08-25T10:00:01.000000Z", "2026-08-25T10:00:02.000000Z"]])
+
+    assert carbon_compute_window([no_work]) is None
+    assert carbon_compute_window([no_work, working])[2] == pytest.approx(1.0, abs=0.0)
+
+    for evidence in (
+        {"counters": {"observation_count": 1}},
+        {"counters": {"grid_cell_count": 1}},
+        {"phases": {"grid.locate": {"count": 1, "elapsed_sec": 0.01}}},
+        {"phases": {"grid.geometry": {"count": 1, "elapsed_sec": 0.01}}},
+        {"phases": {"carbon.partition_observation": {"count": 1, "elapsed_sec": 0.01}}},
+        {"phases": {"carbon.measurement_partition": {"count": 1, "elapsed_sec": 0.01}}},
+    ):
+        worker = _carbon_worker([])
+        worker.update(evidence)
+        assert carbon_compute_window([worker]) is None
+
+
+@pytest.mark.parametrize("bad", [
+    "wrong_scope",
+    "missing_bounds",
+    "backward_bounds",
+    "missing_attribute",
+    "bad_timestamp",
+    "zero_interval",
+    "outside_bounds",
+])
+def test_carbon_compute_window_rejects_malformed_records(bad: str) -> None:
+    intervals = [["2026-08-25T10:00:01.000000Z", "2026-08-25T10:00:02.000000Z"]]
+    worker = _carbon_worker(intervals)
+    if bad == "wrong_scope":
+        worker["scope"] = "logical_worker"
+    elif bad == "missing_bounds":
+        worker.pop("started_at")
+    elif bad == "backward_bounds":
+        worker["finished_at"] = "2026-08-25T09:59:59Z"
+    elif bad == "missing_attribute":
+        worker["attributes"].pop("carbon_compute_intervals")
+    elif bad == "bad_timestamp":
+        worker["attributes"]["carbon_compute_intervals"] = [["not-a-time", "2026-08-25T10:00:02.000000Z"]]
+    elif bad == "zero_interval":
+        worker["attributes"]["carbon_compute_intervals"] = [[
+            "2026-08-25T10:00:01.000000Z", "2026-08-25T10:00:01.000000Z",
+        ]]
+    elif bad == "outside_bounds":
+        worker["attributes"]["carbon_compute_intervals"] = [[
+            "2026-08-25T10:00:01.000000Z", "2026-08-25T10:00:10.000001Z",
+        ]]
+    assert carbon_compute_window([worker]) is None
+    assert carbon_compute_window([]) is None
+    assert carbon_compute_window(None) is None
+
+
+def test_entity_compute_window_merges_validated_extra_intervals_without_gap() -> None:
+    entity = _worker([
+        ["2026-08-25T10:00:01.500000Z", "2026-08-25T10:00:02.500000Z"],
+        ["2026-08-25T10:00:07.000000Z", "2026-08-25T10:00:08.000000Z"],
+    ])
+    extra = [
+        (datetime(2026, 8, 25, 10, 0, 1, tzinfo=UTC), datetime(2026, 8, 25, 10, 0, 2, tzinfo=UTC)),
+        (datetime(2026, 8, 25, 10, 0, 6, tzinfo=UTC), datetime(2026, 8, 25, 10, 0, 7, tzinfo=UTC)),
+    ]
+
+    window = entity_compute_window([entity], extra_intervals=extra)
+
+    assert window is not None
+    start, end, union_seconds = window
+    assert start == datetime(2026, 8, 25, 10, 0, 1, tzinfo=UTC)
+    assert end == datetime(2026, 8, 25, 10, 0, 8, tzinfo=UTC)
+    # [1,2.5] + [6,8] = 1.5 + 2.0
+    assert union_seconds == pytest.approx(3.5, abs=0.0)
+    assert entity_compute_window([entity], extra_intervals=[("bad", extra[0][0])]) is None
+    assert entity_compute_window([entity], extra_intervals=[(extra[0][1], extra[0][0])]) is None

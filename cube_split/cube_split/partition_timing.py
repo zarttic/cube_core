@@ -2,11 +2,12 @@
 
 from __future__ import annotations
 
+import json
 import re
 from contextlib import contextmanager
 from datetime import UTC, datetime, timedelta
 from time import perf_counter
-from typing import Any, Iterator
+from typing import Any, Callable, Iterator
 
 
 def _format_utc_iso(value: datetime) -> str:
@@ -26,7 +27,13 @@ def _utc_iso_microseconds(value: datetime) -> str:
 class TimingRecorder:
     """Accumulate phase wall time without changing the surrounding workflow."""
 
-    def __init__(self, scope: str, *, capture_compute_intervals: bool = False) -> None:
+    def __init__(
+        self,
+        scope: str,
+        *,
+        capture_compute_intervals: bool = False,
+        compute_interval_attribute: str = "entity_compute_intervals",
+    ) -> None:
         self.scope = scope
         started = datetime.now(UTC)
         self._started_datetime = started
@@ -36,6 +43,7 @@ class TimingRecorder:
         self._counters: dict[str, int] = {}
         self._attributes: dict[str, Any] = {}
         self._compute_intervals: list[list[str]] | None = [] if capture_compute_intervals else None
+        self._compute_interval_attribute = compute_interval_attribute
         self._finished: dict[str, Any] | None = None
 
     @contextmanager
@@ -89,7 +97,7 @@ class TimingRecorder:
         finished_at = _format_utc_iso(self._monotonic_utc())
         attributes = dict(self._attributes)
         if self._compute_intervals is not None:
-            attributes["entity_compute_intervals"] = self._compute_intervals
+            attributes[self._compute_interval_attribute] = self._compute_intervals
         self._finished = {
             "schema_version": 1,
             "scope": self.scope,
@@ -115,6 +123,15 @@ _ENTITY_COMPUTE_MAX_INTERVALS = 200_000
 _ENTITY_INTERVAL_TIMESTAMP = re.compile(
     r"^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}\.\d{6}(?:Z|\+00:00)$"
 )
+_CARBON_WORKER_SCOPE = "carbon_worker"
+_CARBON_COMPUTE_INTERVALS = "carbon_compute_intervals"
+_CARBON_COMPUTE_WORK_PHASES = frozenset({
+    "grid.locate",
+    "grid.geometry",
+    "carbon.partition_observation",
+    "carbon.measurement_partition",
+})
+_CARBON_COMPUTE_WORK_COUNTERS = frozenset({"observation_count", "grid_cell_count"})
 
 
 _COMPUTE_WORK_PHASES = frozenset({
@@ -173,6 +190,24 @@ def _required_compute_spans(record: dict[str, Any]) -> int:
     return required
 
 
+def _required_carbon_compute_spans(record: dict[str, Any]) -> int:
+    """Require an interval only when the carbon worker actually processed work."""
+    counters = record.get("counters")
+    if isinstance(counters, dict):
+        for name in _CARBON_COMPUTE_WORK_COUNTERS:
+            if _positive_number(counters.get(name)) > 0.0:
+                return 1
+    phases = record.get("phases")
+    if isinstance(phases, dict):
+        for name in _CARBON_COMPUTE_WORK_PHASES:
+            phase = phases.get(name)
+            if not isinstance(phase, dict):
+                continue
+            if _positive_number(phase.get("count")) > 0.0 or _positive_number(phase.get("elapsed_sec")) > 0.0:
+                return 1
+    return 0
+
+
 def _strict_utc_datetime(value: Any, *, require_microseconds: bool = False) -> datetime | None:
     if not isinstance(value, str) or not value or value.strip() != value:
         return None
@@ -188,25 +223,40 @@ def _strict_utc_datetime(value: Any, *, require_microseconds: bool = False) -> d
     return parsed.astimezone(UTC)
 
 
-def entity_compute_window(
-    workers: Any, *, logical_window: tuple[datetime, datetime] | None = None,
-) -> tuple[datetime, datetime, float] | None:
-    """Return the merged local-compute window and union seconds for entity workers.
+def _dedupe_worker_records(workers: list[Any]) -> list[Any]:
+    """Drop identical repeated worker timing attachments (shared shards per band)."""
+    unique: list[Any] = []
+    seen: set[str] = set()
+    for worker in workers:
+        try:
+            key = json.dumps(worker, ensure_ascii=False, sort_keys=True, separators=(",", ":"), default=str)
+        except (TypeError, ValueError):
+            key = repr(worker)
+        if key in seen:
+            continue
+        seen.add(key)
+        unique.append(worker)
+    return unique
 
-    Every supplied worker record must be a complete ``raster_worker`` timing with
-    validated UTC start/finish bounds and an ``attributes.entity_compute_intervals``
-    list of strictly positive UTC microsecond spans inside those bounds.  Empty
-    interval lists are valid for individual no-work workers, but a scene with no
-    actual compute intervals (or any incomplete/malformed record) does not qualify.
-    """
+
+def _validated_compute_intervals(
+    workers: Any,
+    *,
+    scope: str,
+    interval_attribute: str,
+    required_spans: Callable[[dict[str, Any]], int],
+    dedupe_workers: bool = False,
+) -> list[tuple[datetime, datetime]] | None:
+    """Validate every worker record strictly and return all compute intervals."""
     if not isinstance(workers, (list, tuple)) or not workers:
         return None
-    if len(workers) > _ENTITY_COMPUTE_MAX_WORKERS:
+    selected = _dedupe_worker_records(list(workers)) if dedupe_workers else list(workers)
+    if len(selected) > _ENTITY_COMPUTE_MAX_WORKERS:
         return None
     intervals: list[tuple[datetime, datetime]] = []
     total_intervals = 0
-    for worker in workers:
-        if not isinstance(worker, dict) or worker.get("scope") != "raster_worker":
+    for worker in selected:
+        if not isinstance(worker, dict) or worker.get("scope") != scope:
             return None
         started = _strict_utc_datetime(worker.get("started_at"))
         finished = _strict_utc_datetime(worker.get("finished_at"))
@@ -215,12 +265,12 @@ def entity_compute_window(
         attributes = worker.get("attributes")
         if not isinstance(attributes, dict):
             return None
-        raw_intervals = attributes.get("entity_compute_intervals")
+        raw_intervals = attributes.get(interval_attribute)
         if not isinstance(raw_intervals, list):
             return None
         if total_intervals + len(raw_intervals) > _ENTITY_COMPUTE_MAX_INTERVALS:
             return None
-        if len(raw_intervals) < _required_compute_spans(worker):
+        if len(raw_intervals) < required_spans(worker):
             return None
         for interval in raw_intervals:
             if not isinstance(interval, (list, tuple)) or len(interval) != 2:
@@ -237,17 +287,19 @@ def entity_compute_window(
                 return None
             intervals.append((interval_start, interval_end))
         total_intervals += len(raw_intervals)
+    return intervals
+
+
+def _merge_compute_intervals(
+    intervals: list[tuple[datetime, datetime]],
+) -> tuple[datetime, datetime, float] | None:
     if not intervals:
         return None
-    # Mixed batches count the logical worker window only where it does not
-    # overlap raster computation. Never substitute it for missing raster data.
-    if logical_window is not None:
-        intervals.append(logical_window)
-    intervals.sort()
-    window_start, segment_end = intervals[0]
+    ordered = sorted(intervals)
+    window_start, segment_end = ordered[0]
     segment_start = window_start
     union = timedelta(0)
-    for interval_start, interval_end in intervals[1:]:
+    for interval_start, interval_end in ordered[1:]:
         if interval_start <= segment_end:
             if interval_end > segment_end:
                 segment_end = interval_end
@@ -258,6 +310,76 @@ def entity_compute_window(
     if union <= timedelta(0):
         return None
     return window_start, segment_end, union.total_seconds()
+
+
+def entity_compute_window(
+    workers: Any,
+    *,
+    logical_window: tuple[datetime, datetime] | None = None,
+    extra_intervals: list[tuple[datetime, datetime]] | None = None,
+) -> tuple[datetime, datetime, float] | None:
+    """Return the merged local-compute window and union seconds for entity workers.
+
+    Every supplied worker record must be a complete ``raster_worker`` timing with
+    validated UTC start/finish bounds and an ``attributes.entity_compute_intervals``
+    list of strictly positive UTC microsecond spans inside those bounds.  Empty
+    interval lists are valid for individual no-work workers, but a scene with no
+    actual compute intervals (or any incomplete/malformed record) does not qualify.
+    """
+    intervals = _validated_compute_intervals(
+        workers,
+        scope="raster_worker",
+        interval_attribute="entity_compute_intervals",
+        required_spans=_required_compute_spans,
+    )
+    if not intervals:
+        return None
+    # Mixed batches count the logical worker window only where it does not
+    # overlap raster computation. Never substitute it for missing raster data.
+    if logical_window is not None:
+        intervals.append(logical_window)
+    if extra_intervals is not None:
+        for interval in extra_intervals:
+            if not isinstance(interval, (list, tuple)) or len(interval) != 2:
+                return None
+            interval_start, interval_end = interval
+            if (
+                not isinstance(interval_start, datetime)
+                or not isinstance(interval_end, datetime)
+                or interval_start.utcoffset() != timedelta(0)
+                or interval_end.utcoffset() != timedelta(0)
+                or interval_end <= interval_start
+            ):
+                return None
+            intervals.append((interval_start.astimezone(UTC), interval_end.astimezone(UTC)))
+    return _merge_compute_intervals(intervals)
+
+
+def carbon_compute_intervals(workers: Any) -> list[tuple[datetime, datetime]] | None:
+    """Return validated, deduplicated carbon compute intervals for union merging."""
+    intervals = _validated_compute_intervals(
+        workers,
+        scope=_CARBON_WORKER_SCOPE,
+        interval_attribute=_CARBON_COMPUTE_INTERVALS,
+        required_spans=_required_carbon_compute_spans,
+        dedupe_workers=True,
+    )
+    if not intervals:
+        return None
+    return intervals
+
+
+def carbon_compute_window(workers: Any) -> tuple[datetime, datetime, float] | None:
+    """Return the union of valid carbon worker compute intervals.
+
+    Shared multi-band shard records repeated across band units are deduplicated
+    before validation; overlapping intervals always count once.  Any malformed
+    or incomplete worker record makes the whole window untrustworthy.
+    """
+    intervals = carbon_compute_intervals(workers)
+    if not intervals:
+        return None
+    return _merge_compute_intervals(intervals)
 
 
 def _timing_records(value: Any) -> Iterator[dict[str, Any]]:

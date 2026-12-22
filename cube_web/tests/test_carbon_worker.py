@@ -360,3 +360,109 @@ def test_carbon_worker_checksum_failure_still_raises_before_loading(monkeypatch:
         runner_module._execute_carbon_dataset_payload({**payload, "_carbon_slice": (0, 1)})
     assert len(stubs.checksums) == 1
     assert stubs.events == []
+
+
+def test_carbon_worker_compute_interval_starts_after_load_and_preserves_wall_timing(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    import cube_split.partition_timing as timing_module
+    from datetime import datetime
+
+    clock = [0.0]
+    monkeypatch.setattr(timing_module, "perf_counter", lambda: clock[0])
+    observations = _observations(2)
+    source_uri = "s3://bucket/timed.nc4"
+    monkeypatch.setitem(sys.modules, "minio", SimpleNamespace(Minio=lambda *args, **kwargs: object()))
+    monkeypatch.setattr(
+        runner_module.runtime_config,
+        "minio_settings",
+        lambda **_: SimpleNamespace(
+            endpoint="minio:9000", access_key="key", secret_key="secret", bucket="cube", secure=False,
+        ),
+    )
+    asset = {**_asset("asset-1", source_uri), "attributes": {"scene_id": "scene-timed"}}
+    payload = _payload(
+        assets=[asset],
+        bands=[
+            {"source_asset_id": "asset-1", "band_code": "xco2"},
+            {"source_asset_id": "asset-1", "band_code": "sif"},
+        ],
+    )
+
+    def fake_verified(*, asset, client, timing):
+        clock[0] += 7.0  # download/checksum are outside pure partition compute
+        return Path("/tmp/fake-timed.nc4"), str(asset["source_uri"]), asset["checksum"], 128
+
+    def fake_load(*_args, **_kwargs):
+        clock[0] += 11.0  # parsing is outside pure partition compute
+        return list(observations)
+
+    original_locate = runner_module._locate_carbon_addresses
+    original_st_codes = runner_module._generate_carbon_st_codes
+
+    def timed_locate(*args, **kwargs):
+        result = original_locate(*args, **kwargs)
+        clock[0] += 1.0
+        return result
+
+    def timed_st_codes(*args, **kwargs):
+        result = original_st_codes(*args, **kwargs)
+        clock[0] += 2.0
+        return result
+
+    monkeypatch.setattr(runner_module, "_carbon_verified_local_source", fake_verified)
+    monkeypatch.setattr(runner_module, "_load_carbon_asset_observations", fake_load)
+    monkeypatch.setattr(runner_module, "_locate_carbon_addresses", timed_locate)
+    monkeypatch.setattr(runner_module, "_generate_carbon_st_codes", timed_st_codes)
+    import grid_core.sdk as sdk_module
+
+    real_sdk = sdk_module.CubeEncoderSDK
+
+    class TimedSDK(real_sdk):
+        def code_to_geometry(self, **kwargs):
+            clock[0] += 0.5
+            return super().code_to_geometry(**kwargs)
+
+    monkeypatch.setattr(sdk_module, "CubeEncoderSDK", TimedSDK)
+
+    result = runner_module._execute_carbon_dataset_payload(payload)
+
+    record = result["timings"]["worker"]
+    assert record["scope"] == "carbon_worker"
+    assert record["attributes"]["partition_method"] == "logical"
+    assert record["attributes"]["scene_id"] == "scene-timed"
+    assert record["attributes"]["asset_id"] == "asset-1"
+    assert record["attributes"]["bands"] == ["xco2", "sif"]
+    assert record["attributes"]["slice"] is None
+    assert record["phases"]["carbon.observation_load"]["elapsed_sec"] == pytest.approx(11.0)
+    # Wall time still covers download + parse + compute.
+    assert record["elapsed_sec"] == pytest.approx(21.5)
+    intervals = record["attributes"]["carbon_compute_intervals"]
+    assert len(intervals) == 1
+    started = datetime.fromisoformat(record["started_at"].replace("Z", "+00:00"))
+    interval_start = datetime.fromisoformat(intervals[0][0].replace("Z", "+00:00"))
+    interval_end = datetime.fromisoformat(intervals[0][1].replace("Z", "+00:00"))
+    finished = datetime.fromisoformat(record["finished_at"].replace("Z", "+00:00"))
+    assert (interval_start - started).total_seconds() == pytest.approx(18.0)
+    assert (interval_end - interval_start).total_seconds() == pytest.approx(3.5)
+    assert interval_end == finished
+
+
+def test_carbon_worker_empty_slice_has_no_compute_interval(monkeypatch: pytest.MonkeyPatch) -> None:
+    observations = _observations(2)
+    source_uri = "s3://bucket/empty-slice.nc4"
+    _install_worker_stubs(monkeypatch, {source_uri: observations})
+    payload = _payload(
+        assets=[_asset("asset-1", source_uri)],
+        bands=[{"source_asset_id": "asset-1", "band_code": "xco2"}],
+        carbon_slice=(5, 6),
+    )
+
+    result = runner_module._execute_carbon_dataset_payload(payload)
+
+    record = result["timings"]["worker"]
+    assert result["tiles"] == []
+    assert record["attributes"]["carbon_compute_intervals"] == []
+    from cube_split.partition_timing import carbon_compute_window
+
+    assert carbon_compute_window([record]) is None

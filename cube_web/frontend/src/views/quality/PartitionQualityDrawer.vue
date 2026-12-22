@@ -35,6 +35,7 @@ const partitionDuration = computed(() => {
   let elapsed;
   if (entity && logical) elapsed = entity.combined_elapsed_sec;
   else if (entity) elapsed = entity.batch_elapsed_sec ?? entity.elapsed_sec;
+  else if (logical?.compute_basis === 'carbon_compute_union') elapsed = logical.compute_elapsed_sec;
   else elapsed = logical?.worker_elapsed_sec ?? logical?.elapsed_sec;
   return formatElapsed(elapsed, '无计时记录');
 });

@@ -482,6 +482,146 @@ def test_carbon_quality_check_tropomi_fill_and_source_qa_flags(tmp_path: Path):
     assert report["summary"]["max_sif"] == 3.5
 
 
+def _carbon_xco2_quality_row(
+    observation_id: str,
+    *,
+    satellite: str = "GOSAT2",
+    quality_flag: str | None = "0",
+    **overrides: object,
+) -> dict[str, object]:
+    row: dict[str, object] = {
+        "data_type": "carbon",
+        "satellite": satellite,
+        "product_type": "xco2",
+        "observation_id": observation_id,
+        "acq_time": "2019-02-05T01:02:31.000Z",
+        "time_bucket": "20190205",
+        "grid_type": "isea4h",
+        "grid_level": 1,
+        "space_code": "R1-12345",
+        "st_code": "isea4h:1:R1-12345:20190205",
+        "xco2": 400.0,
+        "quality_flag": quality_flag,
+        "center_lon": 116.4,
+        "center_lat": 39.9,
+        "footprint_geojson": {"type": "Point", "coordinates": [116.4, 39.9]},
+        "metadata_json": json.dumps({"source_format": "nc", "schema_kind": "generic_xco2_netcdf"}),
+    }
+    row.update(overrides)
+    return row
+
+
+def test_carbon_quality_check_gosat2_continuous_quality_flags(tmp_path: Path):
+    run_dir = tmp_path / "gosat2_run"
+    run_dir.mkdir()
+    flags = ("0", "0.2", "0.4", "0.6", "0.8", "1")
+    rows = [
+        _carbon_xco2_quality_row(f"gosat2-{index}", quality_flag=flag)
+        for index, flag in enumerate(flags)
+    ]
+    (run_dir / "carbon_observation_rows.jsonl").write_text(
+        "".join(json.dumps(row) + "\n" for row in rows), encoding="utf-8",
+    )
+
+    report = run_carbon_quality_check(Namespace(run_dir=str(run_dir), target_crs="EPSG:4326"))
+
+    statuses = {check["name"]: check["status"] for check in report["checks"]}
+    assert report["status"] == "PASS"
+    assert statuses["carbon_quality_flag"] == "PASS"
+    assert statuses["xco2_range"] == "PASS"
+    assert report["summary"]["quality_counts"] == {
+        "0": 1, "0.2": 1, "0.4": 1, "0.6": 1, "0.8": 1, "1": 1,
+    }
+
+
+def test_carbon_quality_check_gosat2_flag_domain_is_scoped(tmp_path: Path):
+    run_dir = tmp_path / "gosat2_scope_run"
+    run_dir.mkdir()
+    rows = [
+        _carbon_xco2_quality_row("gosat-continuous", satellite="GOSAT", quality_flag="0.2"),
+        _carbon_xco2_quality_row("gosat-conflict", satellite="GOSAT", quality_flag="0.4", metadata_json=json.dumps({"platform": "GOSAT2"})),
+        _carbon_xco2_quality_row("gosat2-out-of-range", satellite="GOSAT-2", quality_flag="1.2"),
+        _carbon_xco2_quality_row("gosat2-negative", satellite="GOSAT2", quality_flag="-0.5"),
+    ]
+    (run_dir / "carbon_observation_rows.jsonl").write_text(
+        "".join(json.dumps(row) + "\n" for row in rows), encoding="utf-8",
+    )
+
+    report = run_carbon_quality_check(Namespace(run_dir=str(run_dir), target_crs="EPSG:4326"))
+
+    statuses = {check["name"]: check["status"] for check in report["checks"]}
+    check = next(check for check in report["checks"] if check["name"] == "carbon_quality_flag")
+    assert report["status"] == "WARN"
+    assert statuses["carbon_quality_flag"] == "WARN"
+    assert check["metrics"]["non_standard_count"] == 4
+    assert check["metrics"]["quality_counts"] == {"-0.5": 1, "0.2": 1, "0.4": 1, "1.2": 1}
+
+
+def test_carbon_quality_check_gosat2_raw_precision_and_missing_values(tmp_path: Path):
+    run_dir = tmp_path / "gosat2_precision_run"
+    run_dir.mkdir()
+    rows = [
+        _carbon_xco2_quality_row("gosat2-neg1", quality_flag=-1),
+        _carbon_xco2_quality_row("gosat2-two", quality_flag=2),
+        _carbon_xco2_quality_row("gosat2-over", quality_flag=1.000001),
+        _carbon_xco2_quality_row("gosat2-zero", quality_flag=0),
+        _carbon_xco2_quality_row("gosat2-one", quality_flag=1),
+        _carbon_xco2_quality_row("gosat2-missing-127", quality_flag=-127),
+        _carbon_xco2_quality_row("gosat2-missing-none", quality_flag=None),
+    ]
+    (run_dir / "carbon_observation_rows.jsonl").write_text(
+        "".join(json.dumps(row) + "\n" for row in rows), encoding="utf-8",
+    )
+
+    report = run_carbon_quality_check(Namespace(run_dir=str(run_dir), target_crs="EPSG:4326"))
+
+    check = next(check for check in report["checks"] if check["name"] == "carbon_quality_flag")
+    assert report["status"] == "WARN"
+    assert check["status"] == "WARN"
+    assert check["metrics"]["non_standard_count"] == 3
+    assert check["metrics"]["quality_counts"] == {"": 2, "-1": 1, "0": 1, "1": 2, "2": 1}
+
+
+def test_carbon_quality_check_non_gosat_flag_rules_unchanged(tmp_path: Path):
+    run_dir = tmp_path / "nongosat_run"
+    run_dir.mkdir()
+    rows = [
+        _carbon_xco2_quality_row("gosat-neg1", satellite="GOSAT", quality_flag=-1),
+        _carbon_xco2_quality_row("gosat-two", satellite="GOSAT", quality_flag=2),
+        _carbon_xco2_quality_row("gosat-continuous", satellite="GOSAT", quality_flag=0.2),
+    ]
+    (run_dir / "carbon_observation_rows.jsonl").write_text(
+        "".join(json.dumps(row) + "\n" for row in rows), encoding="utf-8",
+    )
+
+    report = run_carbon_quality_check(Namespace(run_dir=str(run_dir), target_crs="EPSG:4326"))
+
+    check = next(check for check in report["checks"] if check["name"] == "carbon_quality_flag")
+    assert report["status"] == "WARN"
+    assert check["status"] == "WARN"
+    assert check["metrics"]["non_standard_count"] == 1
+    assert check["metrics"]["quality_counts"] == {"-1": 1, "0.2": 1, "2": 1}
+
+
+def test_carbon_quality_check_gosat2_metadata_platform_identifier(tmp_path: Path):
+    run_dir = tmp_path / "gosat2_metadata_run"
+    run_dir.mkdir()
+    row = _carbon_xco2_quality_row(
+        "gosat2-meta",
+        satellite="",
+        quality_flag="0.4",
+        metadata_json=json.dumps({"platform": "GOSAT2", "source_format": "nc"}),
+    )
+    (run_dir / "carbon_observation_rows.jsonl").write_text(json.dumps(row) + "\n", encoding="utf-8")
+
+    report = run_carbon_quality_check(Namespace(run_dir=str(run_dir), target_crs="EPSG:4326"))
+
+    statuses = {check["name"]: check["status"] for check in report["checks"]}
+    assert report["status"] == "PASS"
+    assert statuses["carbon_quality_flag"] == "PASS"
+    assert report["summary"]["quality_counts"] == {"0.4": 1}
+
+
 def test_carbon_quality_check_streams_many_null_flag_sif_rows(tmp_path: Path):
     run_dir = tmp_path / "sif_many_run"
     run_dir.mkdir()

@@ -13,7 +13,7 @@ from cube_split.partition.carbon import CarbonSatelliteObservation, load_observa
 from grid_core.sdk import CubeEncoderSDK
 
 from cube_web.services.http_errors import HTTPException
-from cube_web.services.partition_contracts import DatasetInput, StrictPartitionRequest
+from cube_web.services.partition_contracts import DatasetInput, StrictPartitionRequest, validate_partition_method
 from cube_web.services.partition_defaults import default_grid_level_for_resolution, resolution_metadata_from_assets
 from cube_web.services.partition_job_store import PostgresPartitionJobStore
 from cube_web.services.partition_microbatch import (
@@ -1107,13 +1107,6 @@ def build_partition_execution_request(
     resolved: list[DatasetInput] = []
     if len(datasets) != len(request.datasets):
         raise ValueError("resolved partition selections do not match request")
-    for dataset, selection in zip(datasets, request.datasets, strict=True):
-        if dataset.dataset_id != selection.dataset_id:
-            raise ValueError(f"resolved unexpected dataset: {dataset.dataset_id}")
-        resolved.append(dataset.model_copy(update={
-            "selection_id": selection.selection_id,
-            "partition": selection.partition,
-        }))
     first = request.datasets[0].partition
     missing = [
         name
@@ -1122,11 +1115,25 @@ def build_partition_execution_request(
     ]
     if missing:
         raise ValueError(f"dataset partition requires explicit fields: {', '.join(missing)}")
+    first_method = validate_partition_method(first.grid_type, first.partition_method, datasets[0].data_type)
+    for dataset, selection in zip(datasets, request.datasets, strict=True):
+        if dataset.dataset_id != selection.dataset_id:
+            raise ValueError(f"resolved unexpected dataset: {dataset.dataset_id}")
+        partition = selection.partition
+        grid_type = partition.grid_type or first.grid_type
+        supplied_method = partition.partition_method if partition.partition_method is not None else first.partition_method
+        method = validate_partition_method(grid_type, supplied_method, dataset.data_type)
+        if method != partition.partition_method:
+            partition = partition.model_copy(update={"partition_method": method})
+        resolved.append(dataset.model_copy(update={
+            "selection_id": selection.selection_id,
+            "partition": partition,
+        }))
     return StrictPartitionRequest(
         batch_id=request.partition_run_id,
         grid_type=first.grid_type,
         requested_grid_level=first.requested_grid_level,
-        partition_method=first.partition_method,
+        partition_method=first_method,
         worker_container_limit=request.worker_container_limit,
         cover_mode=first.cover_mode or "intersect",
         time_granularity=first.time_granularity or "day",

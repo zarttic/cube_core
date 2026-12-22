@@ -7,11 +7,14 @@ import re
 import time
 from collections.abc import Callable
 from datetime import datetime, timezone
+from pathlib import PurePosixPath
 from threading import Lock
 from typing import Any
+from urllib.parse import unquote, urlparse
 from uuid import uuid4
 
 from cube_split import runtime_config
+from cube_split.partition.carbon_products import get_carbon_product_adapter, normalize_carbon_product_type
 from cube_split.partition_timing import TimingRecorder, partition_timing_from_workers
 from psycopg.errors import SerializationFailure
 
@@ -27,7 +30,10 @@ from cube_web.services.partition_contracts import (
     resolve_dataset_partition,
 )
 from cube_web.services.partition_dispatch_store import DURABLE_DISPATCH_PAYLOAD_KEY, PartitionDispatchQueueFull
-from cube_web.services.partition_domain_store import get_partition_domain_store
+from cube_web.services.partition_domain_store import (
+    OpenGaussPartitionDomainStore,
+    get_partition_domain_store,
+)
 from cube_web.services.partition_job_store import (
     InMemoryPartitionJobStore,
     PartitionBatchAlreadyActiveError,
@@ -58,6 +64,76 @@ def ray_batch_scheduler_enabled() -> bool:
 
 class PartitionCancelledError(RuntimeError):
     """Raised when a dataset attempt is cancelled before its commit."""
+
+
+_CARBON_COUNTABLE_SUFFIXES = frozenset({".nc", ".nc4", ".h5", ".hdf", ".hdf5", ".sif"})
+
+
+def _carbon_count_format_supported(dataset: Any) -> bool:
+    """Formats whose raw observation count the planner can determine.
+
+    ``carbon_observation_count`` cannot count JSONL/CSV sources or files not
+    accepted by the product adapter; those stay on the legacy inline path.
+    """
+    assets = getattr(dataset, "assets", ()) or ()
+    if len(assets) != 1:
+        return False
+    source_uri = getattr(assets[0], "source_uri", None)
+    if source_uri is None:
+        return False
+    suffix = PurePosixPath(unquote(urlparse(str(source_uri)).path)).suffix.lower()
+    if suffix not in _CARBON_COUNTABLE_SUFFIXES:
+        return False
+    try:
+        product_type = normalize_carbon_product_type(
+            str(getattr(dataset, "product_type", "") or "xco2")
+        )
+        adapter = get_carbon_product_adapter(product_type)
+    except ValueError:
+        return False
+    return bool(adapter.supports_file(PurePosixPath(f"source{suffix}")))
+
+
+def _carbon_direct_requested(
+    domain_store: Any,
+    dataset: Any,
+    partition: Any,
+    units: list[dict[str, Any]] | None = None,
+    *,
+    requested_max_cells_per_asset: Any = 0,
+) -> bool:
+    """Whether every execution unit may opt into the carbon direct-write protocol.
+
+    Only the formal OpenGauss/PostgreSQL domain store supports carbon direct
+    publication.  Multi-scene datasets are split into independent single-band
+    units first; the marker is enabled only when every split unit carries a
+    single source asset and a count-plannable format (no observation/cell cap).
+    Otherwise the dataset stays on the legacy inline path.
+    """
+    if not isinstance(domain_store, OpenGaussPartitionDomainStore):
+        return False
+    if str(getattr(dataset, "data_type", "") or "") != "carbon":
+        return False
+    if getattr(partition, "max_observations", None) is not None:
+        return False
+    dataset_partition = getattr(dataset, "partition", None)
+    max_cells_values = (
+        getattr(partition, "max_cells_per_asset", 0),
+        getattr(dataset_partition, "max_cells_per_asset", 0),
+        requested_max_cells_per_asset,
+    )
+    if any(value not in (None, 0) for value in max_cells_values):
+        return False
+    resolved_units = units if units is not None else _scene_execution_units(dataset)[0]
+    if not resolved_units:
+        return False
+    for unit in resolved_units:
+        unit_dataset = unit.get("dataset", dataset)
+        if len(getattr(unit_dataset, "assets", ()) or ()) != 1:
+            return False
+        if not _carbon_count_format_supported(unit_dataset):
+            return False
+    return True
 
 
 class PartitionWorkflowService:
@@ -181,6 +257,12 @@ class PartitionWorkflowService:
             output_version = make_output_version(dataset_id, execution_task_id)
             effective_request = effective_dataset_request(request, dataset)
             effective_partition = resolve_dataset_partition(request, dataset)
+            carbon_direct = _carbon_direct_requested(
+                selected_domain_store,
+                dataset,
+                effective_partition,
+                requested_max_cells_per_asset=request.max_cells_per_asset,
+            )
             workflow_timing = TimingRecorder("workflow_dataset")
             started = False
             try:
@@ -189,20 +271,25 @@ class PartitionWorkflowService:
                 started = True
                 if started_version != output_version:
                     raise ValueError("domain store returned a non-deterministic output version")
+                runner_kwargs = {
+                    "task_id": execution_task_id,
+                    "output_version": output_version,
+                    "grid_type": effective_request.grid_type,
+                    "requested_grid_level": effective_request.requested_grid_level,
+                    "cover_mode": effective_request.cover_mode,
+                    "max_cells_per_asset": effective_request.max_cells_per_asset,
+                    "time_granularity": effective_request.time_granularity,
+                    "max_observations": effective_partition.max_observations,
+                    "worker_container_limit": effective_request.worker_container_limit,
+                    "cancellation_check": lambda: _is_cancelled(selected_job_store, task_id),
+                }
+                if carbon_direct:
+                    runner_kwargs["_carbon_direct"] = True
                 with workflow_timing.phase("runner.execute"):
                     result, scene_outcomes = _run_dataset_by_scene(
                         selected_runner,
                         dataset=dataset,
-                        task_id=execution_task_id,
-                        output_version=output_version,
-                        grid_type=effective_request.grid_type,
-                        requested_grid_level=effective_request.requested_grid_level,
-                        cover_mode=effective_request.cover_mode,
-                        max_cells_per_asset=effective_request.max_cells_per_asset,
-                        time_granularity=effective_request.time_granularity,
-                        max_observations=effective_partition.max_observations,
-                        worker_container_limit=effective_request.worker_container_limit,
-                        cancellation_check=lambda: _is_cancelled(selected_job_store, task_id),
+                        **runner_kwargs,
                     )
                 if self.after_ray is not None:
                     self.after_ray()
@@ -210,6 +297,10 @@ class PartitionWorkflowService:
                     raise PartitionCancelledError("Partition task cancelled")
                 if result.dataset_id != dataset_id or result.output_version != output_version or result.task_id != execution_task_id:
                     raise ValueError("dataset result identity does not match the active attempt")
+                if carbon_direct and scene_outcomes is not None and any(
+                    item.get("status") != "completed" for item in scene_outcomes
+                ):
+                    raise _ScenePartitionFailure(scene_outcomes)
                 record_chunks = getattr(selected_domain_store, "record_output_chunks", None)
                 if result.chunks and callable(record_chunks):
                     with workflow_timing.phase("opengauss.record_output_chunks"):
@@ -319,6 +410,13 @@ class PartitionWorkflowService:
                 if started_version != output_version:
                     raise ValueError("domain store returned a non-deterministic output version")
                 units, track_scenes = _scene_execution_units(dataset)
+                carbon_direct = _carbon_direct_requested(
+                    domain_store,
+                    dataset,
+                    effective_partition,
+                    units,
+                    requested_max_cells_per_asset=request.max_cells_per_asset,
+                )
                 for unit in units:
                     unit.update({
                         "task_id": execution_task_id,
@@ -331,6 +429,8 @@ class PartitionWorkflowService:
                         "max_observations": effective_partition.max_observations,
                         "worker_container_limit": effective_request.worker_container_limit,
                     })
+                    if carbon_direct:
+                        unit["_carbon_direct"] = True
                 prepared.append({
                     "dataset": dataset,
                     "dataset_id": dataset_id,
@@ -338,6 +438,7 @@ class PartitionWorkflowService:
                     "output_version": output_version,
                     "units": units,
                     "track_scenes": track_scenes,
+                    "carbon_direct": carbon_direct,
                     "workflow_timing": workflow_timing,
                 })
             except Exception as exc:
@@ -1554,10 +1655,12 @@ def _release_unit_results(item: dict[str, Any]) -> None:
 
 def _combine_batch_unit_outcomes(item: dict[str, Any]) -> tuple[PartitionDatasetResult, list[dict[str, Any]] | None]:
     successful: list[PartitionDatasetResult] = []
+    failed_unit = False
     scene_outcomes: list[dict[str, Any]] | None = [] if item["track_scenes"] else None
     for unit in item["units"]:
         outcome = unit.get("outcome") or {}
         if "error" in outcome:
+            failed_unit = True
             if scene_outcomes is not None:
                 scene_outcomes.append({
                     "scene_id": unit["scene_id"],
@@ -1578,6 +1681,12 @@ def _combine_batch_unit_outcomes(item: dict[str, Any]) -> tuple[PartitionDataset
                 "band_unit_id": unit["band_unit_id"],
                 "status": "completed",
             })
+    if item.get("carbon_direct") and failed_unit:
+        # A carbon-direct version is atomic: some bands succeeding may not
+        # publish a residual version while sibling units failed.
+        if scene_outcomes is not None:
+            raise _ScenePartitionFailure(scene_outcomes)
+        raise RuntimeError("carbon direct dataset has failed units")
     if not successful:
         if scene_outcomes is not None:
             raise _ScenePartitionFailure(scene_outcomes)

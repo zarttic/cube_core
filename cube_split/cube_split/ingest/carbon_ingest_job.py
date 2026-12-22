@@ -369,6 +369,23 @@ def _explicit_measurement_coverage(
     return covered
 
 
+def _metadata_may_have_measurement_keys(value: Any) -> bool:
+    """Return False only when the JSON text cannot contain measurement keys.
+
+    Plain XCO2 rows carry no ``measurement_values``/``measurement_name`` keys;
+    decoding their metadata only to discover an empty mapping is pure overhead.
+    Any backslash is treated conservatively because JSON key escapes could hide
+    either key, and non-string values still go through the full parser.
+    """
+    if not isinstance(value, str):
+        return True
+    if not value or value == "{}":
+        return False
+    if "\\" in value:
+        return True
+    return '"measurement_values"' in value or '"measurement_name"' in value
+
+
 def expand_carbon_facts(facts: list[CarbonObservationFact]) -> list[CarbonObservationFact]:
     expanded_facts: dict[tuple[str, str, str, str], CarbonObservationFact] = {}
     parsed: list[
@@ -376,6 +393,13 @@ def expand_carbon_facts(facts: list[CarbonObservationFact]) -> list[CarbonObserv
     ] = []
     covered: set[tuple[str, str, str, str, str]] = set()
     for fact in facts:
+        if not _metadata_may_have_measurement_keys(fact.metadata_json):
+            # Missing both keys means values={} and explicit_name=None, which
+            # inserts the fact unchanged and contributes nothing to ``covered``
+            # regardless of band_code/product_type. Keep the tuple so output
+            # ordering is identical to the full metadata path.
+            parsed.append((fact, None, None, None, False))
+            continue
         metadata = parse_carbon_metadata(fact.metadata_json)
         values = finite_carbon_measurement_values(metadata)
         explicit_name = explicit_carbon_measurement_name(metadata)
@@ -427,18 +451,15 @@ def expand_carbon_facts(facts: list[CarbonObservationFact]) -> list[CarbonObserv
         if not values or metadata is None:
             expanded_facts[identity] = fact
             continue
-        base_observation_id = strip_carbon_measurement_suffix(
-            fact.observation_id,
-            [*values, explicit_name],
-        )
-        for item_observation_id, item_value, item_metadata in _expand_carbon_measurement_values(
-            fact.observation_id,
-            fact.xco2,
-            metadata,
-            values=values,
-            explicit_name=explicit_name,
-            generic=True,
-        ):
+        if explicit_name is None:
+            base_observation_id = strip_carbon_measurement_suffix(fact.observation_id, [*values, explicit_name])
+            item_base_observation_id = strip_carbon_measurement_suffix(fact.observation_id, [*values])
+        else:
+            base_observation_id = item_base_observation_id = strip_carbon_measurement_suffix(
+                fact.observation_id, [*values, explicit_name],
+            )
+        for name, measurement_value in values.items():
+            item_metadata = carbon_measurement_metadata(metadata, name, measurement_value)
             measurement_name = explicit_carbon_measurement_name(item_metadata)
             if measurement_name is not None and (
                 fact.satellite,
@@ -450,8 +471,8 @@ def expand_carbon_facts(facts: list[CarbonObservationFact]) -> list[CarbonObserv
                 continue
             item_fact = replace(
                 fact,
-                observation_id=item_observation_id,
-                xco2=item_value,
+                observation_id=f"{item_base_observation_id}:{name}",
+                xco2=measurement_value,
                 metadata_json=json.dumps(item_metadata, ensure_ascii=False),
             )
             expanded_facts[

@@ -395,14 +395,34 @@ def _execute_carbon_dataset_payload(value: dict[str, Any]) -> dict[str, Any]:
     dataset = value["dataset"]
     grid_type = value["grid_type"]
     requested_grid_level = int(value["requested_grid_level"])
-    entity = grid_type == "isea4h"
     product_type = str(dataset.get("product_type") or "xco2")
     carbon_slice = _carbon_slice_bounds(value, dataset)
     slice_start = 0 if carbon_slice is None else carbon_slice[0]
-    timing = TimingRecorder("carbon_worker")
+    timing = TimingRecorder(
+        "carbon_worker",
+        capture_compute_intervals=True,
+        compute_interval_attribute="carbon_compute_intervals",
+    )
+    timing_assets = [asset for asset in dataset.get("assets") or [] if isinstance(asset, dict)]
+    timing_scene_ids = {
+        str((asset.get("attributes") or {}).get("scene_id") or "").strip()
+        for asset in timing_assets
+    }
+    timing_scene_ids.discard("")
+    timing_asset_ids = [
+        str(asset["source_asset_id"]) for asset in timing_assets if asset.get("source_asset_id")
+    ]
+    timing.set_attribute("partition_method", "logical")
+    timing.set_attribute("dataset_id", dataset.get("dataset_id"))
+    timing.set_attribute("task_id", value.get("task_id"))
+    timing.set_attribute("output_version", value.get("output_version"))
     timing.set_attribute("worker_hostname", socket.gethostname())
     timing.set_attribute("grid_type", grid_type)
     timing.set_attribute("requested_grid_level", requested_grid_level)
+    timing.set_attribute("scene_id", next(iter(timing_scene_ids)) if len(timing_scene_ids) == 1 else None)
+    timing.set_attribute("asset_id", timing_asset_ids[0] if len(timing_asset_ids) == 1 else None)
+    timing.set_attribute("slice", list(carbon_slice) if carbon_slice is not None else None)
+    timing.set_attribute("bands", [str(band.get("band_code")) for band in dataset.get("bands") or []])
     config = CarbonPartitionConfig(
         grid_type=grid_type,
         grid_level=requested_grid_level,
@@ -439,145 +459,162 @@ def _execute_carbon_dataset_payload(value: dict[str, Any]) -> dict[str, Any]:
         if not observations:
             continue
 
-        with timing.phase("grid.locate"):
-            addresses = _locate_carbon_addresses(
-                sdk,
-                grid_type=grid_type,
-                grid_level=requested_grid_level,
-                observations=observations,
-            )
-        with timing.phase("carbon.partition_observation"):
-            timestamps = [_parse_time(observation.acq_time) for observation in observations]
-            st_codes = _generate_carbon_st_codes(
-                sdk,
-                grid_type=grid_type,
-                grid_level=requested_grid_level,
-                time_granularity=config.time_granularity,
-                addresses=addresses,
-                timestamps=timestamps,
-            )
-        normalized_product_type = normalize_carbon_product_type(config.product_type)
-        generic_sif = any(_is_generic_sif_band(product_type, str(band["band_code"])) for band in bands)
-        new_cells: list[tuple[tuple[str, int, str | None], Any]] = []
-        seen_cell_keys: set[tuple[str, int, str | None]] = set()
-        for address in addresses:
-            cell_key = (address.space_code, int(address.grid_level), address.topology_code)
-            if cell_key in geometry_cache or cell_key in seen_cell_keys:
-                continue
-            seen_cell_keys.add(cell_key)
-            new_cells.append((cell_key, address))
-        if new_cells:
-            with timing.phase("grid.geometry"):
-                for cell_key, address in new_cells:
-                    geometry = sdk.code_to_geometry(address=address)
-                    geometry_cache[cell_key] = (geometry, _geometry_bbox(geometry))
-        timing.add_counter("grid_cell_count", len(observations))
-        with timing.phase("carbon.measurement_partition"):
-            for ordinal, (observation, address, timestamp, st_code) in enumerate(
-                zip(observations, addresses, timestamps, st_codes, strict=True)
-            ):
+        # Pure partition compute starts only after observations are read and ends
+        # before result transfer/write; download, parse and waits stay outside.
+        with timing.compute_interval():
+            with timing.phase("grid.locate"):
+                addresses = _locate_carbon_addresses(
+                    sdk,
+                    grid_type=grid_type,
+                    grid_level=requested_grid_level,
+                    observations=observations,
+                )
+            with timing.phase("carbon.partition_observation"):
+                timestamps = [_parse_time(observation.acq_time) for observation in observations]
+                st_codes = _generate_carbon_st_codes(
+                    sdk,
+                    grid_type=grid_type,
+                    grid_level=requested_grid_level,
+                    time_granularity=config.time_granularity,
+                    addresses=addresses,
+                    timestamps=timestamps,
+                )
+            normalized_product_type = normalize_carbon_product_type(config.product_type)
+            generic_sif = any(_is_generic_sif_band(product_type, str(band["band_code"])) for band in bands)
+            new_cells: list[tuple[tuple[str, int, str | None], Any]] = []
+            seen_cell_keys: set[tuple[str, int, str | None]] = set()
+            for address in addresses:
                 cell_key = (address.space_code, int(address.grid_level), address.topology_code)
-                _record_asset_cell(asset_cell_keys, cell_key, int(value["max_cells_per_asset"]))
-                geometry_bbox = geometry_cache[cell_key]
-                if cell_key in cells:
-                    timing.add_counter("grid_geometry_reuse_count")
-                else:
-                    cell_identity = OutputIdentity(
-                        dataset_id=dataset["dataset_id"], output_version=value["output_version"], source_asset_id=asset["source_asset_id"],
-                        band_code="_cell", grid_type=grid_type, grid_level=int(address.grid_level), space_code=address.space_code,
-                        topology_code=address.topology_code, time_bucket="_", window_identity="cell",
-                    )
-                    cells[cell_key] = {
-                        "output_id": make_output_id(cell_identity), "grid_type": grid_type, "grid_level": int(address.grid_level),
-                        "space_code": address.space_code, "topology_code": address.topology_code,
-                        "bbox": geometry_bbox[1], "geometry": geometry_bbox[0],
-                    }
-                _, bbox = geometry_bbox
-                generic_selected_value = 0.0
-                if generic_sif:
-                    base_selection = _select_measurement(observation, None)
-                    if base_selection is None:
-                        raise ValueError("carbon observation has no finite value for measurement None")
-                    generic_selected_value = base_selection[1]
-                measurement_values = _finite_measurement_values(observation)
-                source_index = slice_start + ordinal if observation.source_index is None else int(observation.source_index)
-                time_bucket = _time_bucket_from_datetime(timestamp, config.time_granularity)
-                # Multiple observations can share a cell and time period.  The stable suffix preserves each raw observation.
-                observation_bucket = f"{time_bucket}-{source_index:09d}"
-                for band in bands:
-                    band_code = str(band["band_code"])
-                    if _is_generic_sif_band(product_type, band_code):
-                        # Generic SIF keeps one legacy sounding row with the full
-                        # measurement map; fact ingest expands each measurement.
-                        row = _carbon_generic_sif_row(
-                            observation,
-                            config,
-                            product_type=normalized_product_type,
-                            address=address,
-                            time_bucket=time_bucket,
-                            st_code=st_code,
-                            selected_value=generic_selected_value,
-                        )
+                if cell_key in geometry_cache or cell_key in seen_cell_keys:
+                    continue
+                seen_cell_keys.add(cell_key)
+                new_cells.append((cell_key, address))
+            if new_cells:
+                with timing.phase("grid.geometry"):
+                    for cell_key, address in new_cells:
+                        geometry = sdk.code_to_geometry(address=address)
+                        geometry_cache[cell_key] = (geometry, _geometry_bbox(geometry))
+            timing.add_counter("grid_cell_count", len(observations))
+            with timing.phase("carbon.measurement_partition"):
+                for ordinal, (observation, address, timestamp, st_code) in enumerate(
+                    zip(observations, addresses, timestamps, st_codes, strict=True)
+                ):
+                    cell_key = (address.space_code, int(address.grid_level), address.topology_code)
+                    _record_asset_cell(asset_cell_keys, cell_key, int(value["max_cells_per_asset"]))
+                    geometry_bbox = geometry_cache[cell_key]
+                    if cell_key in cells:
+                        timing.add_counter("grid_geometry_reuse_count")
                     else:
-                        if measurement_values is not None and band_code not in measurement_values:
-                            raise ValueError(
-                                f"carbon observation does not contain requested measurement {band_code!r}; "
-                                f"available={sorted(measurement_values)}"
-                            )
-                        selected = _select_measurement(observation, band_code)
-                        if selected is None:
-                            raise ValueError(
-                                f"carbon observation has no finite value for measurement {band_code!r}"
-                            )
-                        selected_name, selected_value, selected_unit = selected
-                        row = _partition_observation_row(
-                            observation,
-                            config,
-                            product_type=normalized_product_type,
-                            address=address,
-                            timestamp=timestamp,
-                            st_code=st_code,
-                            selected_name=selected_name,
-                            selected_value=selected_value,
-                            selected_unit=selected_unit,
+                        cell_identity = OutputIdentity(
+                            dataset_id=dataset["dataset_id"], output_version=value["output_version"], source_asset_id=asset["source_asset_id"],
+                            band_code="_cell", grid_type=grid_type, grid_level=int(address.grid_level), space_code=address.space_code,
+                            topology_code=address.topology_code, time_bucket="_", window_identity="cell",
                         )
-                    identity = OutputIdentity(
-                        dataset_id=dataset["dataset_id"], output_version=value["output_version"], source_asset_id=asset["source_asset_id"],
-                        band_code=band_code, grid_type=grid_type, grid_level=int(address.grid_level), space_code=address.space_code,
-                        topology_code=address.topology_code, time_bucket=observation_bucket,
-                        window_identity=f"observation:{observation.observation_id}:{source_index}",
-                    )
-                    output_id = make_output_id(identity)
-                    tiles.append(
-                        {
-                            "output_id": output_id, "source_asset_id": asset["source_asset_id"], "band_code": band_code,
-                            "grid_type": grid_type, "grid_level": int(address.grid_level), "space_code": address.space_code,
-                            "topology_code": address.topology_code, "time_bucket": observation_bucket,
-                            # A raw observation source is never a generated entity tile.
-                            "tile_uri": source_uri, "tile_kind": "logical_reference",
-                            "bbox": bbox, "byte_size": source_size, "checksum": actual_source_checksum,
+                        cells[cell_key] = {
+                            "output_id": make_output_id(cell_identity), "grid_type": grid_type, "grid_level": int(address.grid_level),
+                            "space_code": address.space_code, "topology_code": address.topology_code,
+                            "bbox": geometry_bbox[1], "geometry": geometry_bbox[0],
                         }
-                    )
-                    indexes.append(
-                        {
-                            "output_id": f"{output_id}-index", "tile_output_id": None,
-                            "source_asset_id": asset["source_asset_id"], "band_code": band_code,
-                            "acquisition_time": row["acq_time"], "grid_type": grid_type, "grid_level": int(address.grid_level),
-                            "space_code": address.space_code, "topology_code": address.topology_code, "time_bucket": observation_bucket,
-                            "st_code": row["st_code"], "value_ref_uri": source_uri,
-                            "window_col_off": None, "window_row_off": None, "window_width": None, "window_height": None,
-                            "attributes": _carbon_index_attributes(row, source_index=source_index),
-                        }
-                    )
-    return {
+                    _, bbox = geometry_bbox
+                    generic_selected_value = 0.0
+                    if generic_sif:
+                        base_selection = _select_measurement(observation, None)
+                        if base_selection is None:
+                            raise ValueError("carbon observation has no finite value for measurement None")
+                        generic_selected_value = base_selection[1]
+                    measurement_values = _finite_measurement_values(observation)
+                    source_index = slice_start + ordinal if observation.source_index is None else int(observation.source_index)
+                    time_bucket = _time_bucket_from_datetime(timestamp, config.time_granularity)
+                    # Multiple observations can share a cell and time period.  The stable suffix preserves each raw observation.
+                    observation_bucket = f"{time_bucket}-{source_index:09d}"
+                    for band in bands:
+                        band_code = str(band["band_code"])
+                        if _is_generic_sif_band(product_type, band_code):
+                            # Generic SIF keeps one legacy sounding row with the full
+                            # measurement map; fact ingest expands each measurement.
+                            row = _carbon_generic_sif_row(
+                                observation,
+                                config,
+                                product_type=normalized_product_type,
+                                address=address,
+                                time_bucket=time_bucket,
+                                st_code=st_code,
+                                selected_value=generic_selected_value,
+                            )
+                        else:
+                            if measurement_values is not None and band_code not in measurement_values:
+                                raise ValueError(
+                                    f"carbon observation does not contain requested measurement {band_code!r}; "
+                                    f"available={sorted(measurement_values)}"
+                                )
+                            selected = _select_measurement(observation, band_code)
+                            if selected is None:
+                                raise ValueError(
+                                    f"carbon observation has no finite value for measurement {band_code!r}"
+                                )
+                            selected_name, selected_value, selected_unit = selected
+                            row = _partition_observation_row(
+                                observation,
+                                config,
+                                product_type=normalized_product_type,
+                                address=address,
+                                timestamp=timestamp,
+                                st_code=st_code,
+                                selected_name=selected_name,
+                                selected_value=selected_value,
+                                selected_unit=selected_unit,
+                            )
+                        identity = OutputIdentity(
+                            dataset_id=dataset["dataset_id"], output_version=value["output_version"], source_asset_id=asset["source_asset_id"],
+                            band_code=band_code, grid_type=grid_type, grid_level=int(address.grid_level), space_code=address.space_code,
+                            topology_code=address.topology_code, time_bucket=observation_bucket,
+                            window_identity=f"observation:{observation.observation_id}:{source_index}",
+                        )
+                        output_id = make_output_id(identity)
+                        tiles.append(
+                            {
+                                "output_id": output_id, "source_asset_id": asset["source_asset_id"], "band_code": band_code,
+                                "grid_type": grid_type, "grid_level": int(address.grid_level), "space_code": address.space_code,
+                                "topology_code": address.topology_code, "time_bucket": observation_bucket,
+                                # A raw observation source is never a generated entity tile.
+                                "tile_uri": source_uri, "tile_kind": "logical_reference",
+                                "bbox": bbox, "byte_size": source_size, "checksum": actual_source_checksum,
+                            }
+                        )
+                        indexes.append(
+                            {
+                                "output_id": f"{output_id}-index", "tile_output_id": None,
+                                "source_asset_id": asset["source_asset_id"], "band_code": band_code,
+                                "acquisition_time": row["acq_time"], "grid_type": grid_type, "grid_level": int(address.grid_level),
+                                "space_code": address.space_code, "topology_code": address.topology_code, "time_bucket": observation_bucket,
+                                "st_code": row["st_code"], "value_ref_uri": source_uri,
+                                "window_col_off": None, "window_row_off": None, "window_width": None, "window_height": None,
+                                "attributes": _carbon_index_attributes(row, source_index=source_index),
+                            }
+                        )
+    result = {
         "dataset_id": dataset["dataset_id"], "task_id": value["task_id"], "output_version": value["output_version"],
         "grid_type": grid_type, "requested_grid_level": requested_grid_level,
-        "partition_method": "entity" if entity else "logical",
+        "partition_method": "logical",
         "execution_engine": "ray",
         "object_prefix": f"partition/{dataset['dataset_id']}/versions/{value['output_version']}/",
         "tiles": tiles, "indexes": indexes, "grid_cells": list(cells.values()),
         "timings": {"worker": timing.finish()},
     }
+    if value.get("_carbon_direct") is True:
+        # Direct carbon mode must never hand inline tiles/indexes back to the
+        # driver: persist them as immutable chunks and return only descriptors.
+        from cube_split.jobs.carbon_chunk_writer import write_carbon_chunks
+
+        bands_result = write_carbon_chunks(value, result)
+        if not isinstance(bands_result, dict):
+            raise TypeError("carbon chunk writer must return a band mapping")
+        return {
+            "carbon_direct": True,
+            "bands": bands_result,
+            "timings": result["timings"],
+        }
+    return result
 
 
 DEFAULT_CARBON_SHARD_ROWS = 5_000
@@ -689,6 +726,56 @@ def _carbon_payload_eligible_for_sharding(payload: Any) -> bool:
     return True
 
 
+def _carbon_direct_requested(payload: Any) -> bool:
+    """True only for the explicit formal-store carbon direct marker."""
+    return isinstance(payload, dict) and payload.get("_carbon_direct") is True
+
+
+def _carbon_direct_payload_error(payload: dict[str, Any]) -> str | None:
+    """Validate the static direct-carbon contract before any Ray work starts."""
+    dataset = payload.get("dataset")
+    if not isinstance(dataset, dict):
+        return "carbon direct payload is not a shardable carbon unit"
+    if dataset.get("data_type") != "carbon":
+        return "carbon direct payload requires data_type=carbon"
+    if payload.get("max_observations") is not None:
+        return "carbon direct does not allow max_observations limits"
+    if not _carbon_payload_eligible_for_sharding(payload):
+        return "carbon direct payload is not a shardable carbon unit"
+    for key in ("task_id", "output_version"):
+        if not isinstance(payload.get(key), str) or not payload[key]:
+            return f"carbon direct payload requires a non-empty {key}"
+    if payload.get("_carbon_slice") is not None:
+        return "carbon direct payload must not be pre-sliced"
+    assets = dataset.get("assets")
+    if not isinstance(assets, list) or len(assets) != 1:
+        return "carbon direct requires exactly one source asset"
+    asset = assets[0]
+    if not isinstance(asset, dict) or not asset.get("source_asset_id"):
+        return "carbon direct source asset is invalid"
+    try:
+        max_cells = int(payload.get("max_cells_per_asset") or 0)
+    except (TypeError, ValueError):
+        return "carbon direct max_cells_per_asset is invalid"
+    if max_cells != 0:
+        return "carbon direct does not allow max_cells_per_asset limits"
+    bands = dataset.get("bands")
+    if not isinstance(bands, list) or not bands:
+        return "carbon direct requires at least one band"
+    asset_id = asset.get("source_asset_id")
+    seen: set[str] = set()
+    for band in bands:
+        if not isinstance(band, dict):
+            return "carbon direct band is invalid"
+        if band.get("source_asset_id") != asset_id:
+            return "carbon direct bands must reference the single source asset"
+        code = band.get("band_code")
+        if not isinstance(code, str) or not code or code in seen:
+            return "carbon direct bands must have unique non-empty band_code values"
+        seen.add(code)
+    return None
+
+
 def _carbon_group_key(payload: dict[str, Any], dataset: dict[str, Any], asset: dict[str, Any]) -> tuple[Any, ...]:
     try:
         requested_level: Any = int(payload["requested_grid_level"])
@@ -719,6 +806,7 @@ def _carbon_group_key(payload: dict[str, Any], dataset: dict[str, Any], asset: d
         str(asset.get("source_format")),
         str(asset.get("checksum")),
         str(payload.get("ray_address") or ""),
+        _carbon_direct_requested(payload),
     )
 
 
@@ -957,6 +1045,200 @@ def _carbon_apply_grid_cell_counts(
     return updated
 
 
+def _carbon_direct_nonnegative_int(value: Any, label: str) -> int:
+    if isinstance(value, bool) or not isinstance(value, int):
+        raise TypeError(f"carbon direct {label} must be an integer")
+    if value < 0:
+        raise ValueError(f"carbon direct {label} must be non-negative")
+    return value
+
+
+def _validate_carbon_direct_descriptor(
+    descriptor: Any,
+    *,
+    expected_chunk_id: str,
+    dataset_id: Any,
+    output_version: Any,
+    band_code: str,
+) -> dict[str, Any]:
+    if not isinstance(descriptor, dict):
+        raise TypeError(f"carbon direct descriptor for band {band_code} must be a dict")
+    chunk_id = descriptor.get("chunk_id")
+    if not isinstance(chunk_id, str) or chunk_id != expected_chunk_id:
+        raise ValueError(
+            f"carbon direct chunk_id mismatch for band {band_code}: "
+            f"{chunk_id!r} != {expected_chunk_id!r}"
+        )
+    if descriptor.get("carbon_direct") is not True:
+        raise ValueError(f"carbon direct descriptor must set carbon_direct=True: {chunk_id}")
+    grid_cell_count = descriptor.get("grid_cell_count")
+    if isinstance(grid_cell_count, bool) or not isinstance(grid_cell_count, int) or grid_cell_count != 0:
+        raise ValueError(f"carbon direct descriptor must have grid_cell_count=0: {chunk_id}")
+    object_uri = descriptor.get("object_uri")
+    if not isinstance(object_uri, str) or not object_uri.startswith("s3://"):
+        raise ValueError(f"carbon direct descriptor object_uri must be an s3 URI: {chunk_id}")
+    from urllib.parse import unquote
+
+    parsed = urlparse(object_uri)
+    key = unquote(parsed.path).lstrip("/")
+    expected_key = (
+        f"partition/{dataset_id}/versions/{output_version}/logical-chunks/"
+        f"{chunk_id}.jsonl.gz"
+    )
+    if (
+        parsed.scheme != "s3"
+        or not parsed.netloc
+        or key != expected_key
+        or any(part in {"", ".", ".."} for part in key.split("/"))
+    ):
+        raise ValueError(f"carbon direct descriptor is outside its immutable output prefix: {chunk_id}")
+    checksum = descriptor.get("checksum")
+    if (
+        not isinstance(checksum, str)
+        or len(checksum) != 64
+        or any(char not in "0123456789abcdefABCDEF" for char in checksum)
+    ):
+        raise ValueError(f"carbon direct descriptor checksum is invalid: {chunk_id}")
+    _carbon_direct_nonnegative_int(descriptor.get("byte_size"), "byte_size")
+    _carbon_direct_nonnegative_int(descriptor.get("tile_count"), "tile_count")
+    _carbon_direct_nonnegative_int(descriptor.get("index_count"), "index_count")
+    inserted = descriptor.get("inserted_counts")
+    if not isinstance(inserted, dict):
+        raise TypeError(f"carbon direct descriptor inserted_counts must be a dict: {chunk_id}")
+    if set(inserted) != {"grid_cells", "tiles", "indexes"}:
+        raise ValueError(f"carbon direct descriptor inserted_counts has an invalid shape: {chunk_id}")
+    for kind in ("grid_cells", "tiles", "indexes"):
+        _carbon_direct_nonnegative_int(inserted.get(kind), f"inserted_counts[{kind}]")
+    if inserted["grid_cells"] != 0:
+        raise ValueError(f"carbon direct descriptor inserted grid_cells must be 0: {chunk_id}")
+    return descriptor
+
+
+def _validate_carbon_direct_grid_cells(
+    grid_cells: Any,
+    *,
+    descriptor: dict[str, Any],
+    band_code: str,
+    grid_type: Any,
+    requested_grid_level: int,
+) -> list[dict[str, Any]]:
+    if not isinstance(grid_cells, list):
+        raise TypeError(f"carbon direct grid_cells for band {band_code} must be a list")
+    seen: set[tuple[Any, ...]] = set()
+    tile_total = 0
+    index_total = 0
+    for cell in grid_cells:
+        if not isinstance(cell, dict):
+            raise TypeError(f"carbon direct grid cell for band {band_code} must be a dict")
+        output_id = cell.get("output_id")
+        if not isinstance(output_id, str) or not output_id:
+            raise ValueError(f"carbon direct grid cell for band {band_code} is missing output_id")
+        if cell.get("grid_type") != grid_type:
+            raise ValueError(f"carbon direct grid cell grid_type mismatch for band {band_code}")
+        raw_level = cell.get("grid_level")
+        if isinstance(raw_level, bool) or not isinstance(raw_level, int):
+            raise TypeError(f"carbon direct grid cell grid_level must be an integer for band {band_code}")
+        if raw_level != int(requested_grid_level):
+            raise ValueError(f"carbon direct grid cell grid_level mismatch for band {band_code}")
+        space_code = cell.get("space_code")
+        if not isinstance(space_code, str) or not space_code:
+            raise ValueError(f"carbon direct grid cell is missing space_code for band {band_code}")
+        topology_code = cell.get("topology_code")
+        if topology_code is not None and not isinstance(topology_code, str):
+            raise TypeError(f"carbon direct grid cell topology_code must be a string or None: {band_code}")
+        tile_count = _carbon_direct_nonnegative_int(cell.get("tile_count"), "grid cell tile_count")
+        index_count = _carbon_direct_nonnegative_int(cell.get("index_count"), "grid cell index_count")
+        cell_key = (grid_type, raw_level, space_code, topology_code)
+        if cell_key in seen:
+            raise ValueError(f"carbon direct grid_cells contains a duplicate cell for band {band_code}")
+        seen.add(cell_key)
+        tile_total += tile_count
+        index_total += index_count
+    if tile_total != int(descriptor.get("tile_count") or 0):
+        raise ValueError(
+            f"carbon direct grid cell tile total does not match chunk descriptor: "
+            f"{tile_total} != {descriptor.get('tile_count')}"
+        )
+    if index_total != int(descriptor.get("index_count") or 0):
+        raise ValueError(
+            f"carbon direct grid cell index total does not match chunk descriptor: "
+            f"{index_total} != {descriptor.get('index_count')}"
+        )
+    return grid_cells
+
+
+def _normalize_carbon_direct_task_result(
+    task: dict[str, Any],
+    result: Any,
+    planned_ids: dict[tuple[int, int, int, str], str],
+) -> tuple[dict[str, dict[str, Any]], list[dict[str, Any]]]:
+    """Validate one direct-carbon worker result against its per-band prior plan."""
+    if not isinstance(result, dict):
+        raise TypeError(f"carbon direct worker returned {type(result).__name__}, expected dict")
+    if result.get("tiles") or result.get("indexes"):
+        raise ValueError("carbon direct worker must not return inline tiles/indexes")
+    if result.get("grid_cells"):
+        raise ValueError("carbon direct worker must not return top-level inline grid_cells")
+    if set(result) != {"carbon_direct", "bands", "timings"}:
+        raise ValueError("carbon direct worker result must be a compact envelope")
+    if result.get("carbon_direct") is not True:
+        raise ValueError("carbon direct worker result must set carbon_direct=True")
+    bands = result.get("bands")
+    timings_raw = result.get("timings")
+    if not isinstance(timings_raw, dict):
+        raise TypeError("carbon direct worker timings must be a dict")
+    worker_timings = _extract_carbon_worker_timings({"timings": timings_raw})
+    if not isinstance(bands, dict):
+        raise TypeError("carbon direct worker bands must be a mapping")
+    task_bands = tuple(str(code) for code in task.get("bands") or ())
+    if not task_bands:
+        raise ValueError("carbon direct task has no planned bands")
+    if set(bands) != set(task_bands) or len(bands) != len(task_bands):
+        raise ValueError(
+            "carbon direct worker bands do not match the task plan: "
+            f"expected={sorted(set(task_bands))} actual={sorted(map(str, bands))}"
+        )
+    task_payload = task.get("payload")
+    if not isinstance(task_payload, dict) or not isinstance(task_payload.get("dataset"), dict):
+        raise TypeError("carbon direct task payload is missing its dataset")
+    dataset = task_payload["dataset"]
+    dataset_id = dataset.get("dataset_id")
+    output_version = task_payload.get("output_version")
+    grid_type = task_payload.get("grid_type")
+    slice_bounds = task.get("slice")
+    if not isinstance(slice_bounds, (list, tuple)) or len(slice_bounds) != 2:
+        raise ValueError("carbon direct task is missing its slice bounds")
+    start, stop = int(slice_bounds[0]), int(slice_bounds[1])
+    group_index = int(task["group_index"])
+    requested_grid_level = int(task_payload["requested_grid_level"])
+    validated: dict[str, dict[str, Any]] = {}
+    for band_code in task_bands:
+        entry = bands.get(band_code)
+        if not isinstance(entry, dict):
+            raise TypeError(f"carbon direct band result must be a dict: {band_code}")
+        if set(entry) != {"chunk", "grid_cells"}:
+            raise ValueError(f"carbon direct band result has an invalid shape: {band_code}")
+        expected_id = planned_ids.get((group_index, start, stop, band_code))
+        if not expected_id:
+            raise ValueError(f"carbon direct band has no prior chunk plan: {band_code}")
+        descriptor = _validate_carbon_direct_descriptor(
+            entry["chunk"],
+            expected_chunk_id=expected_id,
+            dataset_id=dataset_id,
+            output_version=output_version,
+            band_code=band_code,
+        )
+        grid_cells = _validate_carbon_direct_grid_cells(
+            entry["grid_cells"],
+            descriptor=descriptor,
+            band_code=band_code,
+            grid_type=grid_type,
+            requested_grid_level=requested_grid_level,
+        )
+        validated[band_code] = {"chunk": descriptor, "grid_cells": grid_cells}
+    return validated, worker_timings
+
+
 def _run_carbon_dataset_jobs(
     payloads: list[dict[str, Any]],
     runtime_env: dict[str, Any] | None,
@@ -970,6 +1252,7 @@ def _run_carbon_dataset_jobs(
     driver_timing = TimingRecorder("carbon_driver")
     driver_timing.set_attribute("ray_address", payloads[0]["ray_address"])
     driver_timing.set_attribute("grid_type", payloads[0].get("grid_type"))
+    driver_timing.set_attribute("partition_method", "logical")
     driver_timing.set_attribute("payload_count", len(payloads))
     if not ray.is_initialized():
         with driver_timing.phase("ray.init"):
@@ -993,8 +1276,15 @@ def _run_carbon_dataset_jobs(
     group_indexes: dict[tuple[Any, ...], int] = {}
     payload_entries: list[list[dict[str, Any]] | None] = [None] * len(payloads)
     upfront_eligible = [False] * len(payloads)
+    direct_payload_errors: dict[int, str] = {}
     for payload_index, payload in enumerate(payloads):
-        if not _carbon_payload_eligible_for_sharding(payload):
+        direct = _carbon_direct_requested(payload)
+        if direct:
+            direct_error = _carbon_direct_payload_error(payload)
+            if direct_error is not None:
+                direct_payload_errors[payload_index] = direct_error
+                continue
+        elif not _carbon_payload_eligible_for_sharding(payload):
             continue
         upfront_eligible[payload_index] = True
         dataset = payload["dataset"]
@@ -1011,7 +1301,7 @@ def _run_carbon_dataset_jobs(
             if group_index is None:
                 group_index = len(groups)
                 group_indexes[key] = group_index
-                groups.append({"key": key, "contributors": []})
+                groups.append({"key": key, "contributors": [], "direct": direct})
             groups[group_index]["contributors"].append({
                 "payload_index": payload_index,
                 "asset_position": asset_position,
@@ -1027,6 +1317,7 @@ def _run_carbon_dataset_jobs(
 
     plan_counts: dict[int, int | None] = {}
     plan_failed: set[int] = set()
+    plan_errors: dict[int, str] = {}
     plan_peak = 0
     plan_tasks: list[dict[str, Any]] = []
     for group_index, group in enumerate(groups):
@@ -1047,11 +1338,13 @@ def _run_carbon_dataset_jobs(
         def on_plan_success(task: dict[str, Any], result: Any) -> None:
             try:
                 plan_counts[int(task["group_index"])] = _carbon_plan_count_from_result(result)
-            except Exception:
+            except Exception as exc:
                 plan_failed.add(int(task["group_index"]))
+                plan_errors[int(task["group_index"])] = str(exc)
 
         def on_plan_exhausted(task: dict[str, Any], exc: BaseException) -> None:
             plan_failed.add(int(task["group_index"]))
+            plan_errors[int(task["group_index"])] = str(exc)
             return None
 
         plan_peak = _drain_carbon_queue(
@@ -1067,24 +1360,54 @@ def _run_carbon_dataset_jobs(
         )
 
     eligible = [False] * len(payloads)
+    direct_plan_errors: dict[int, str] = {}
     for payload_index, entries in enumerate(payload_entries):
         if not entries:
             continue
+        direct = _carbon_direct_requested(payloads[payload_index])
         usable = True
+        reason = ""
         for entry in entries:
             group_index = int(entry["group_index"])
             if group_index in plan_failed:
                 usable = False
+                detail = plan_errors.get(group_index) or "planning task failed"
+                reason = f"carbon direct planning failed: {detail}"
                 break
-            if plan_counts.get(group_index) is None:
+            count = plan_counts.get(group_index)
+            if count is None:
                 usable = False
+                reason = "carbon direct planning returned no observation count"
+                break
+            if direct and count <= 0:
+                usable = False
+                reason = "carbon direct source is empty"
                 break
         eligible[payload_index] = usable
+        if not usable and direct:
+            direct_plan_errors[payload_index] = reason or "carbon direct planning is unavailable"
+
+    payload_error_records: dict[int, tuple[Any, str]] = {}
+    direct_results: dict[int, dict[str, Any]] = {}
+
+    def record_payload_error(payload_index: int, order_key: Any, message: str) -> None:
+        existing = payload_error_records.get(payload_index)
+        if existing is None or order_key < existing[0]:
+            payload_error_records[payload_index] = (order_key, message)
+
+    for payload_index, message in direct_payload_errors.items():
+        record_payload_error(payload_index, ("direct", payload_index), message)
+    for payload_index, message in direct_plan_errors.items():
+        record_payload_error(payload_index, ("direct", payload_index), message)
 
     group_successes: list[list[dict[str, Any]]] = [[] for _ in groups]
     group_info: dict[int, dict[str, Any]] = {}
     payload_group_band_sets: dict[tuple[int, int], set[str]] = {}
     payload_group_band_orders: dict[tuple[int, int], list[str]] = {}
+    direct_planned_ids: dict[tuple[int, int, int, str], str] = {}
+    payload_planned_chunk_ids: dict[int, list[str]] = {
+        payload_index: [] for payload_index in range(len(payloads))
+    }
     execution_tasks: list[dict[str, Any]] = []
     task_seq = 0
     for group_index, group in enumerate(groups):
@@ -1096,6 +1419,9 @@ def _run_carbon_dataset_jobs(
             continue
         count = plan_counts.get(group_index)
         if count is None:
+            continue
+        direct_group = bool(group.get("direct"))
+        if direct_group and int(count) <= 0:
             continue
         merged_bands = _merge_carbon_group_bands(group["contributors"], eligible)
         band_by_code = {str(band["band_code"]): band for band in merged_bands}
@@ -1113,30 +1439,108 @@ def _run_carbon_dataset_jobs(
             "contributors": contributor_indexes,
             "bands": merged_bands,
             "band_by_code": band_by_code,
+            "direct": direct_group,
         }
         merged_codes = tuple(str(band["band_code"]) for band in merged_bands)
-        for start, stop in _carbon_slice_ranges(count, limit):
-            task_payload = _build_carbon_group_payload(
-                group,
-                payloads,
-                eligible,
-                merged_bands,
-                (start, stop),
-            )
-            execution_tasks.append({
-                "kind": "slice",
-                "group_index": group_index,
-                "payload": task_payload,
-                "bands": merged_codes,
-                "slice": (start, stop),
-                "split_rank": 0,
-                "order_key": (start, stop, 0, task_seq),
-                "seq": task_seq,
-            })
-            task_seq += 1
+        slice_ranges = _carbon_slice_ranges(int(count), limit)
+        group_tasks: list[dict[str, Any]] = []
+        if direct_group:
+            try:
+                if not merged_codes:
+                    raise ValueError("carbon direct group has no bands")
+                from cube_split.jobs.carbon_chunk_writer import carbon_chunk_id
+
+                planned_group_ids: dict[tuple[int, int, str], str] = {}
+                planned_seen: set[str] = set()
+                for start, stop in slice_ranges:
+                    task_payload = _build_carbon_group_payload(
+                        group,
+                        payloads,
+                        eligible,
+                        merged_bands,
+                        (start, stop),
+                    )
+                    for band_code in merged_codes:
+                        chunk_id = carbon_chunk_id(task_payload, band_code)
+                        if not isinstance(chunk_id, str) or not chunk_id.strip():
+                            raise ValueError(
+                                f"carbon_chunk_id returned an invalid id for band {band_code}"
+                            )
+                        planned_key = (start, stop, band_code)
+                        if planned_key in planned_group_ids or chunk_id in planned_seen:
+                            raise ValueError(f"duplicate carbon direct chunk plan id: {chunk_id}")
+                        planned_group_ids[planned_key] = chunk_id
+                        planned_seen.add(chunk_id)
+                    sequence = task_seq
+                    task_seq += 1
+                    group_tasks.append({
+                        "kind": "slice_direct",
+                        "group_index": group_index,
+                        "payload": task_payload,
+                        "bands": merged_codes,
+                        "slice": (start, stop),
+                        "split_rank": 0,
+                        "order_key": (start, stop, 0, sequence),
+                        "seq": sequence,
+                    })
+                for contributor in contributors:
+                    payload_index = int(contributor["payload_index"])
+                    ordered_codes = payload_group_band_orders.get((payload_index, group_index), [])
+                    for start, stop in slice_ranges:
+                        for band_code in ordered_codes:
+                            chunk_id = planned_group_ids.get((start, stop, band_code))
+                            if chunk_id is None:
+                                raise ValueError(
+                                    f"carbon direct band has no prior plan: {band_code}"
+                                )
+                            payload_planned_chunk_ids[payload_index].append(chunk_id)
+                    planned_for_payload = payload_planned_chunk_ids[payload_index]
+                    if len(set(planned_for_payload)) != len(planned_for_payload):
+                        raise ValueError("carbon direct payload plan contains duplicate chunk ids")
+                for (start, stop, band_code), chunk_id in planned_group_ids.items():
+                    direct_planned_ids[(group_index, start, stop, band_code)] = chunk_id
+            except Exception as exc:
+                for payload_index in contributor_indexes:
+                    record_payload_error(
+                        payload_index,
+                        ("direct", payload_index),
+                        f"carbon direct chunk plan failed: {exc}",
+                    )
+                group_tasks = []
+                continue
+        else:
+            for start, stop in slice_ranges:
+                task_payload = _build_carbon_group_payload(
+                    group,
+                    payloads,
+                    eligible,
+                    merged_bands,
+                    (start, stop),
+                )
+                sequence = task_seq
+                task_seq += 1
+                group_tasks.append({
+                    "kind": "slice",
+                    "group_index": group_index,
+                    "payload": task_payload,
+                    "bands": merged_codes,
+                    "slice": (start, stop),
+                    "split_rank": 0,
+                    "order_key": (start, stop, 0, sequence),
+                    "seq": sequence,
+                })
+        execution_tasks.extend(group_tasks)
 
     for payload_index, payload in enumerate(payloads):
         if eligible[payload_index]:
+            continue
+        if _carbon_direct_requested(payload):
+            if payload_index not in payload_error_records:
+                record_payload_error(
+                    payload_index,
+                    ("direct", payload_index),
+                    "carbon direct plan is unavailable",
+                )
             continue
         execution_tasks.append({
             "kind": "direct",
@@ -1146,14 +1550,6 @@ def _run_carbon_dataset_jobs(
             "seq": task_seq,
         })
         task_seq += 1
-
-    payload_error_records: dict[int, tuple[Any, str]] = {}
-    direct_results: dict[int, dict[str, Any]] = {}
-
-    def record_payload_error(payload_index: int, order_key: Any, message: str) -> None:
-        existing = payload_error_records.get(payload_index)
-        if existing is None or order_key < existing[0]:
-            payload_error_records[payload_index] = (order_key, message)
 
     def task_dependents(group_index: int, bands: tuple[str, ...]) -> list[int]:
         info = group_info[group_index]
@@ -1184,7 +1580,7 @@ def _run_carbon_dataset_jobs(
         payload["dataset"] = dataset
         payload["_carbon_slice"] = base_task["slice"]
         return {
-            "kind": "slice",
+            "kind": "slice_direct" if base_task.get("kind") == "slice_direct" else "slice",
             "group_index": group_index,
             "payload": payload,
             "bands": band_codes,
@@ -1197,6 +1593,31 @@ def _run_carbon_dataset_jobs(
     def on_exec_success(task: dict[str, Any], result: dict[str, Any]) -> None:
         if task["kind"] == "direct":
             direct_results[int(task["payload_index"])] = result
+        elif task["kind"] == "slice_direct":
+            try:
+                bands_map, worker_timings = _normalize_carbon_direct_task_result(
+                    task,
+                    result,
+                    direct_planned_ids,
+                )
+            except Exception as exc:
+                group_index = int(task["group_index"])
+                info = group_info.get(group_index)
+                if info is not None:
+                    for payload_index in info["contributors"]:
+                        record_payload_error(
+                            int(payload_index),
+                            task["order_key"],
+                            str(exc),
+                        )
+                return
+            group_successes[int(task["group_index"])].append({
+                "task": task,
+                "result": result,
+                "bands": bands_map,
+                "worker_timings": worker_timings,
+                "order_key": task["order_key"],
+            })
         else:
             group_successes[int(task["group_index"])].append({
                 "task": task,
@@ -1249,6 +1670,133 @@ def _run_carbon_dataset_jobs(
     )
     driver_timing.set_attribute("in_flight_peak", max(plan_peak, execution_peak))
     driver_record = driver_timing.finish()
+
+    def assemble_direct_payload(
+        payload_index: int,
+        payload: dict[str, Any],
+        entries: list[dict[str, Any]],
+    ) -> tuple[dict[str, Any], list[dict[str, Any]]]:
+        if len(entries) != 1:
+            raise RuntimeError("carbon direct payload must have exactly one source group")
+        entry = entries[0]
+        group_index = int(entry["group_index"])
+        asset_id = entry["asset_id"]
+        info = group_info.get(group_index)
+        if info is None or not info.get("direct"):
+            raise RuntimeError("carbon direct group is not available")
+        ordered_bands = list(payload_group_band_orders.get((payload_index, group_index), []))
+        allowed_bands = set(ordered_bands)
+        expected_ids = list(payload_planned_chunk_ids.get(payload_index) or [])
+        if not allowed_bands or not expected_ids:
+            raise RuntimeError("carbon direct payload has no planned chunks")
+        if len(set(expected_ids)) != len(expected_ids):
+            raise RuntimeError("carbon direct payload plan contains duplicate chunk ids")
+        expected_set = set(expected_ids)
+        descriptors_by_id: dict[str, dict[str, Any]] = {}
+        cells_by_key: dict[tuple[Any, ...], dict[str, Any]] = {}
+        worker_timings: list[dict[str, Any]] = []
+        relevant_records = 0
+        records = sorted(group_successes[group_index], key=lambda item: item["order_key"])
+        for record in records:
+            task = record["task"]
+            task_bands = tuple(str(code) for code in task.get("bands") or ())
+            if not any(code in allowed_bands for code in task_bands):
+                continue
+            bands_map = record.get("bands")
+            if not isinstance(bands_map, dict):
+                raise RuntimeError("carbon direct task result is missing validated band rows")
+            slice_bounds = task.get("slice")
+            if not isinstance(slice_bounds, (list, tuple)) or len(slice_bounds) != 2:
+                raise RuntimeError("carbon direct task is missing slice bounds")
+            start, stop = int(slice_bounds[0]), int(slice_bounds[1])
+            for band_code in task_bands:
+                if band_code not in allowed_bands:
+                    continue
+                band_entry = bands_map.get(band_code)
+                if not isinstance(band_entry, dict):
+                    raise RuntimeError(f"carbon direct band result is missing: {band_code}")
+                descriptor = band_entry.get("chunk")
+                cells = band_entry.get("grid_cells")
+                if not isinstance(descriptor, dict) or not isinstance(cells, list):
+                    raise RuntimeError(f"carbon direct band result is invalid: {band_code}")
+                chunk_id = str(descriptor.get("chunk_id") or "")
+                if chunk_id not in expected_set:
+                    raise RuntimeError(f"carbon direct chunk is outside the payload plan: {chunk_id}")
+                if chunk_id in descriptors_by_id:
+                    raise RuntimeError(f"duplicate carbon direct chunk result: {chunk_id}")
+                if direct_planned_ids.get((group_index, start, stop, band_code)) != chunk_id:
+                    raise RuntimeError(f"carbon direct chunk id does not match its plan: {chunk_id}")
+                descriptors_by_id[chunk_id] = descriptor
+                for cell in cells:
+                    cell_key = _carbon_cell_identity(cell)
+                    tile_count = int(cell["tile_count"])
+                    index_count = int(cell["index_count"])
+                    existing = cells_by_key.get(cell_key)
+                    if existing is None:
+                        merged_cell = dict(cell)
+                        merged_cell["tile_count"] = tile_count
+                        merged_cell["index_count"] = index_count
+                        cells_by_key[cell_key] = merged_cell
+                        continue
+                    existing_static = {
+                        key: value for key, value in existing.items()
+                        if key not in ("tile_count", "index_count")
+                    }
+                    incoming_static = {
+                        key: value for key, value in cell.items()
+                        if key not in ("tile_count", "index_count")
+                    }
+                    if existing_static != incoming_static:
+                        raise ValueError(
+                            f"conflicting carbon direct grid cell metadata: {cell_key}"
+                        )
+                    existing["tile_count"] = int(existing["tile_count"]) + tile_count
+                    existing["index_count"] = int(existing["index_count"]) + index_count
+            for timing in record.get("worker_timings") or []:
+                if not isinstance(timing, dict):
+                    continue
+                item = dict(timing)
+                item.setdefault("asset_id", asset_id)
+                item.setdefault("slice", [start, stop])
+                item.setdefault("bands", list(task_bands))
+                worker_timings.append(item)
+            relevant_records += 1
+        if not relevant_records:
+            raise RuntimeError("carbon direct tasks produced no result")
+        actual_set = set(descriptors_by_id)
+        if actual_set != expected_set:
+            missing = sorted(expected_set - actual_set)
+            extra = sorted(actual_set - expected_set)
+            raise RuntimeError(
+                f"carbon direct chunk plan mismatch: missing={missing[:5]} extra={extra[:5]}"
+            )
+        descriptors = [descriptors_by_id[chunk_id] for chunk_id in expected_ids]
+        grid_cells = list(cells_by_key.values())
+        total_tiles = sum(int(descriptor.get("tile_count") or 0) for descriptor in descriptors)
+        total_indexes = sum(int(descriptor.get("index_count") or 0) for descriptor in descriptors)
+        if sum(int(cell["tile_count"]) for cell in grid_cells) != total_tiles:
+            raise RuntimeError("carbon direct grid cell tile total does not match chunk descriptors")
+        if sum(int(cell["index_count"]) for cell in grid_cells) != total_indexes:
+            raise RuntimeError("carbon direct grid cell index total does not match chunk descriptors")
+        dataset = payload["dataset"]
+        dataset_id = dataset.get("dataset_id")
+        output_version = payload.get("output_version")
+        result = {
+            "dataset_id": dataset_id,
+            "task_id": payload.get("task_id"),
+            "output_version": output_version,
+            "grid_type": payload.get("grid_type"),
+            "requested_grid_level": int(payload["requested_grid_level"]),
+            "partition_method": "logical",
+            "execution_engine": "ray",
+            "object_prefix": f"partition/{dataset_id}/versions/{output_version}/",
+            "tiles": [],
+            "indexes": [],
+            "grid_cells": grid_cells,
+            "chunks": descriptors,
+            "planned_chunk_ids": expected_ids,
+        }
+        return result, worker_timings
 
     def assemble_payload(
         payload_index: int,
@@ -1375,11 +1923,7 @@ def _run_carbon_dataset_jobs(
             "output_version": output_version,
             "grid_type": grid_type,
             "requested_grid_level": int(payload["requested_grid_level"]),
-            "partition_method": (
-                sample.get("partition_method")
-                if isinstance(sample.get("partition_method"), str)
-                else ("entity" if grid_type == "isea4h" else "logical")
-            ),
+            "partition_method": "logical",
             "execution_engine": (
                 sample.get("execution_engine")
                 if isinstance(sample.get("execution_engine"), str)
@@ -1402,12 +1946,23 @@ def _run_carbon_dataset_jobs(
         if error_record is not None:
             outcomes.append({"error": error_record[1]})
             continue
+        if _carbon_direct_requested(payload):
+            entries = payload_entries[payload_index] or []
+            try:
+                result, worker_timings = assemble_direct_payload(payload_index, payload, entries)
+            except Exception as exc:
+                outcomes.append({"error": str(exc)})
+                continue
+            result["timings"] = {"driver": driver_record, "workers": worker_timings}
+            outcomes.append({"result": result})
+            continue
         if not eligible[payload_index]:
             result = direct_results.get(payload_index)
             if result is None:
                 outcomes.append({"error": "carbon batch task produced no result"})
                 continue
             final_result = dict(result)
+            final_result["partition_method"] = "logical"
             if final_result.get("grid_cells"):
                 final_result["grid_cells"] = _carbon_apply_grid_cell_counts(
                     final_result.get("tiles") or [],
@@ -1525,15 +2080,18 @@ class NormalizedPartitionDatasetRunner:
         *, dataset: Any, task_id: str, output_version: str, grid_type: str,
         requested_grid_level: int, cover_mode: str, max_cells_per_asset: int,
         time_granularity: str, max_observations: int | None, worker_container_limit: int = 0,
-        ray_address: str,
+        ray_address: str, _carbon_direct: bool = False,
     ) -> dict[str, Any]:
-        return {
+        payload = {
             "dataset": dataset.model_dump(mode="json"), "task_id": task_id, "output_version": output_version,
             "grid_type": grid_type, "requested_grid_level": requested_grid_level, "cover_mode": cover_mode,
             "time_granularity": time_granularity, "max_cells_per_asset": max_cells_per_asset,
             "max_observations": max_observations, "worker_container_limit": worker_container_limit,
             "ray_address": ray_address,
         }
+        if _carbon_direct:
+            payload["_carbon_direct"] = True
+        return payload
 
     @staticmethod
     def _run_payload(
@@ -1558,7 +2116,7 @@ class NormalizedPartitionDatasetRunner:
         payload_fields = {
             "dataset", "task_id", "output_version", "grid_type", "requested_grid_level",
             "cover_mode", "max_cells_per_asset", "time_granularity", "max_observations",
-            "worker_container_limit",
+            "worker_container_limit", "_carbon_direct",
         }
         payloads = [
             self._payload(ray_address=ray_address, **{key: value for key, value in run.items() if key in payload_fields})
@@ -1658,6 +2216,7 @@ class NormalizedPartitionDatasetRunner:
         max_observations: int | None = None,
         worker_container_limit: int = 0,
         cancellation_check: Callable[[], bool] | None = None,
+        _carbon_direct: bool = False,
     ) -> dict[str, Any]:
         ray_address, runtime_env = self._ray_execution_context()
         payload = self._payload(
@@ -1672,6 +2231,7 @@ class NormalizedPartitionDatasetRunner:
             max_observations=max_observations,
             worker_container_limit=worker_container_limit,
             ray_address=ray_address,
+            _carbon_direct=_carbon_direct,
         )
         preflight_timing = TimingRecorder("source_preflight")
         with preflight_timing.phase("minio.stat"):

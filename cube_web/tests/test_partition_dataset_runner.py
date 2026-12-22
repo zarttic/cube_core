@@ -61,6 +61,69 @@ def test_dataset_ray_task_uses_configured_node_resource(monkeypatch) -> None:
     assert ray.task.options_value == {"resources": {"node:10.3.100.180": 0.001}}
 
 
+def test_run_datasets_routes_mixed_batch_by_data_type_and_keeps_methods(monkeypatch) -> None:
+    import cube_split.jobs.ray_entity_dataset_job as entity_module
+    import cube_split.jobs.ray_logical_chunk_job as logical_module
+
+    captured: dict[str, list[dict[str, object]]] = {"logical": [], "entity": [], "carbon": []}
+
+    def fake_logical(payloads, _runtime_env, _cancellation_check):
+        captured["logical"].extend(payloads)
+        return [{"result": {"dataset_id": payload["dataset"]["dataset_id"], "partition_method": "logical"}} for payload in payloads]
+
+    def fake_entity(payloads, _runtime_env, _cancellation_check):
+        captured["entity"].extend(payloads)
+        return [{"result": {"dataset_id": payload["dataset"]["dataset_id"], "partition_method": "entity"}} for payload in payloads]
+
+    def fake_carbon(payloads, _runtime_env, _cancellation_check):
+        captured["carbon"].extend(payloads)
+        return [{"result": {"dataset_id": payload["dataset"]["dataset_id"], "partition_method": "logical"}} for payload in payloads]
+
+    runner = NormalizedPartitionDatasetRunner()
+    monkeypatch.setattr(runner, "_ray_execution_context", lambda: ("ray-address", {"env_vars": {}}))
+    monkeypatch.setattr(runner, "_verify_assets_exist", lambda _payloads: None)
+    monkeypatch.setattr(logical_module, "run_logical_chunk_jobs", fake_logical)
+    monkeypatch.setattr(entity_module, "run_entity_dataset_jobs", fake_entity)
+    monkeypatch.setattr(runner_module, "_run_carbon_dataset_jobs", fake_carbon)
+    datasets = [
+        ("logical-geohash", "optical", "geohash", 5),
+        ("entity-isea4h", "optical", "isea4h", 6),
+        ("carbon-isea4h", "carbon", "isea4h", 6),
+        ("carbon-geohash", "carbon", "geohash", 5),
+    ]
+    runs = [
+        {
+            "dataset": SimpleNamespace(
+                data_type=data_type,
+                model_dump=lambda dataset_id=dataset_id, data_type=data_type, **_kwargs: {
+                    "dataset_id": dataset_id, "data_type": data_type, "assets": [], "bands": [],
+                },
+            ),
+            "task_id": f"task-{dataset_id}",
+            "output_version": "v1",
+            "grid_type": grid_type,
+            "requested_grid_level": grid_level,
+            "cover_mode": "intersect",
+            "max_cells_per_asset": 0,
+            "time_granularity": "day",
+            "max_observations": None,
+        }
+        for dataset_id, data_type, grid_type, grid_level in datasets
+    ]
+
+    outcomes = runner.run_datasets(runs=runs)
+
+    assert [payload["dataset"]["dataset_id"] for payload in captured["logical"]] == ["logical-geohash"]
+    assert [payload["dataset"]["dataset_id"] for payload in captured["entity"]] == ["entity-isea4h"]
+    assert [payload["dataset"]["dataset_id"] for payload in captured["carbon"]] == ["carbon-isea4h", "carbon-geohash"]
+    assert [outcome["result"]["dataset_id"] for outcome in outcomes] == [
+        "logical-geohash", "entity-isea4h", "carbon-isea4h", "carbon-geohash",
+    ]
+    assert [outcome["result"]["partition_method"] for outcome in outcomes] == [
+        "logical", "entity", "logical", "logical",
+    ]
+
+
 def test_entity_units_use_one_batch_driver_and_keep_input_order(monkeypatch) -> None:
     import cube_split.jobs.ray_entity_dataset_job as entity_module
 
@@ -687,6 +750,7 @@ def test_carbon_worker_parity_one_locate_per_observation_and_geometry_reuse(
     assert len(result["indexes"]) == len(observations)
     assert len(result["grid_cells"]) == unique_cells == 3
     assert len({tile["output_id"] for tile in result["tiles"]}) == len(observations)
+    assert result["partition_method"] == "logical"
 
     config = CarbonPartitionConfig(
         grid_type=grid_type, grid_level=grid_level, time_granularity="day", product_type="xco2",

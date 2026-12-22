@@ -566,7 +566,7 @@ def test_load_snapshot_fetches_cell_geometry_once_per_cell() -> None:
     main_sql = next(sql for sql in conn.cursor_obj.executed if "FROM partition_indexes" in sql)
     assert "cell_bbox" not in main_sql and "cell_geometry" not in main_sql
     assert "g.geometry" not in main_sql
-    assert "JOIN partition_grid_cells g" in main_sql  # JOIN 仍作为"索引行必须有格元"的过滤语义
+    assert "JOIN partition_grid_cells g" in main_sql  # 非 carbon 保持原 SQL 的过滤语义
     assert "i.*" not in main_sql
     assert "ORDER BY i.output_id" not in main_sql  # 排序移到客户端，避免数据库百兆级外部排序
     assert "CAST(i.attributes AS TEXT) AS attributes" in main_sql
@@ -649,9 +649,110 @@ def test_load_snapshot_extracts_lean_carbon_attribute_columns() -> None:
     assert "i.attributes->>'metadata_json' AS metadata_json" in main_sql
     assert "CAST(i.attributes AS TEXT) ELSE NULL END AS attributes" in main_sql
     assert "a.attributes" not in main_sql and "b.band_name" not in main_sql
+    assert "JOIN partition_grid_cells" not in main_sql
+    assert "partition_tiles" not in main_sql
     assert [row["output_id"] for row in snapshot["indexes"]] == ["1", "2"]
     assert snapshot["indexes"][0]["attributes"] is None
     assert snapshot["indexes"][0]["satellite"] == "TanSat"
+
+
+def _carbon_tile_snapshot_cursor(index_rows: list[dict], tile_rows: list[dict]):
+    class FakeCursor:
+        def __init__(self) -> None:
+            self.executed: list[tuple[str, object]] = []
+            self._row: object = None
+
+        def __enter__(self):
+            return self
+
+        def __exit__(self, *exc):
+            return False
+
+        def execute(self, sql, params=None):
+            normalized = " ".join(sql.split())
+            self.executed.append((normalized, params))
+            return self
+
+        def fetchone(self):
+            sql = self.executed[-1][0]
+            if sql.startswith("SELECT * FROM datasets"):
+                return {"dataset_id": "ds", "data_type": "carbon"}
+            if sql.startswith("SELECT * FROM partition_output_versions"):
+                return {"output_version": "v1", "partition_method": "logical"}
+            if "SELECT count(*) FROM (SELECT 1 FROM partition_tiles" in sql:
+                return (len(tile_rows),)
+            return None
+
+        def fetchall(self):
+            sql = self.executed[-1][0]
+            if "FROM partition_indexes" in sql:
+                return [dict(row) for row in index_rows]
+            if "FROM partition_grid_cells" in sql:
+                return [{"grid_type": "isea4h", "grid_level": 6, "space_code": "cell-a", "topology_code": None,
+                         "bbox": [116, 39, 117, 40], "geometry": {"type": "Polygon", "coordinates": []}}]
+            if "FROM partition_tiles" in sql:
+                return [dict(row) for row in tile_rows]
+            return [{"scene_id": "S1", "asset_id": "asset-1"}]
+
+    class FakeConn:
+        def __init__(self) -> None:
+            self.cursor_obj = FakeCursor()
+
+        def cursor(self, **_kwargs):
+            return self.cursor_obj
+
+    return FakeConn()
+
+
+def _carbon_tile_index(**overrides):
+    row = {
+        "output_id": "1", "dataset_id": "ds", "output_version": "v1", "source_asset_id": "asset-1",
+        "band_code": "sif", "acquisition_time": "2017-02-09T00:00:00Z", "time_bucket": "20170209",
+        "grid_type": "isea4h", "grid_level": 6, "space_code": "cell-a", "topology_code": None,
+        "st_code": "st-a", "value_ref_uri": "s3://cube/source.nc4", "tile_output_id": None,
+        "satellite": "TanSat", "observation_id": "obs-1", "xco2": "1.25", "quality_flag": "0",
+        "center_lon": "116.4", "center_lat": "39.9", "footprint_geojson": "{}", "source_index": "1",
+        "metadata_json": "{}", "product_type": "sif", "attributes": None, "cog_uri": None,
+        "source_uri": "s3://cube/source.nc4", "time_start": None, "band_unit_id": "bu-1",
+    }
+    row.update(overrides)
+    return row
+
+
+def test_load_snapshot_carbon_lock_locks_tiles_without_transferring_unreferenced_rows() -> None:
+    from cube_split.ingest.managed_output_ingest import _load_snapshot
+
+    conn = _carbon_tile_snapshot_cursor([_carbon_tile_index()], [{"output_id": "unused-tile", "width": 8, "height": 8, "checksum": None}])
+    snapshot = _load_snapshot(conn, "ds", "ds", "v1", ("S1",), lock_for_remote_write=True)
+    sqls = [sql for sql, _params in conn.cursor_obj.executed]
+    assert any("SELECT count(*) FROM (SELECT 1 FROM partition_tiles" in sql and "FOR SHARE) locked" in sql for sql in sqls)
+    assert not any("output_id=ANY" in sql for sql in sqls)  # 无引用瓦片时不传输瓦片行
+    assert snapshot["indexes"][0]["width"] is None and snapshot["indexes"][0]["tile_checksum"] is None
+
+
+def test_load_snapshot_carbon_filters_tiles_by_output_and_rejects_cross_version_reference() -> None:
+    from cube_split.ingest.managed_output_ingest import _load_snapshot
+
+    conn = _carbon_tile_snapshot_cursor([_carbon_tile_index(tile_output_id="other-version-tile")], [])
+    with pytest.raises(RuntimeError, match="tile outside selected output"):
+        _load_snapshot(conn, "ds", "ds", "v1", ("S1",))
+    tile_queries = [
+        (sql, params) for sql, params in conn.cursor_obj.executed
+        if "FROM partition_tiles" in sql and "output_id=ANY" in sql
+    ]
+    assert tile_queries and tile_queries[0][1] == ("ds", "v1", ["other-version-tile"])
+
+
+def test_load_snapshot_carbon_fills_referenced_tile_fields() -> None:
+    from cube_split.ingest.managed_output_ingest import _load_snapshot
+
+    conn = _carbon_tile_snapshot_cursor(
+        [_carbon_tile_index(tile_output_id="tile-1")],
+        [{"output_id": "tile-1", "width": 8, "height": 4, "checksum": "a" * 64}],
+    )
+    snapshot = _load_snapshot(conn, "ds", "ds", "v1", ("S1",))
+    row = snapshot["indexes"][0]
+    assert (row["width"], row["height"], row["tile_checksum"]) == (8, 4, "a" * 64)
 
 
 def test_load_snapshot_rejects_index_without_grid_cell() -> None:

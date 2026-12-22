@@ -175,15 +175,9 @@ def _load_snapshot(
     dataset_lock = " FOR SHARE" if lock_for_remote_write else ""
     output_lock = " FOR UPDATE" if lock_for_remote_write else ""
     scene_lock = " FOR UPDATE OF s,sa" if lock_for_remote_write else ""
-    index_lock = " FOR SHARE OF i,a,sb,g" if lock_for_remote_write else ""
     # The parent output's FOR UPDATE conflicts with the FK key share taken
     # by newly inserted indexes/cells/tiles for this version. The individual
     # source asset, index, band, cell and optional tile rows are locked too.
-    tile_relation = (
-        "(SELECT output_id,width,height,checksum FROM partition_tiles "
-        "WHERE dataset_id=%s AND output_version=%s FOR SHARE)" if lock_for_remote_write else "partition_tiles"
-    )
-    tile_params = (output_dataset_id, output_version) if lock_for_remote_write else ()
     with conn.cursor(row_factory=dict_row) as cur:
         cur.execute("SELECT * FROM datasets WHERE dataset_id=%s" + dataset_lock, (dataset_id,))
         dataset = cur.fetchone()
@@ -204,12 +198,12 @@ def _load_snapshot(
         scene_assets = cur.fetchall()
         if not scene_assets:
             raise RuntimeError("managed output has no Scene asset mapping")
-        # 只取快照消费方实际读取的列，并把 JSONB attributes 以文本取回：psycopg 自动解析
-        # JSONB 会对每条索引行做昂贵的 Python 解码（7 万行实测约 8.5s），而非 carbon 路径
-        # 根本不读 attributes。carbon 路径只消费已知属性键，直接在服务端解出标量列，
-        # 省掉每条索引的外层 JSON 解码与 footprint 再序列化；缺必需键时仍带回原始文本
-        # 以保持与旧快照完全一致的校验报错。
-        if str(dataset.get("data_type") or "") == "carbon":
+        is_carbon = str(dataset.get("data_type") or "") == "carbon"
+        # 只取快照消费方实际读取的列：psycopg 自动解析 JSONB attributes 会对每条索引行
+        # 做昂贵的 Python 解码（7 万行实测约 8.5s）。carbon 路径只消费已知属性键，直接在
+        # 服务端解出标量列，省掉每条索引的外层 JSON 解码与 footprint 再序列化；缺必需键
+        # 时仍带回原始文本以保持与旧快照完全一致的校验报错。非 carbon 路径保持原 SQL。
+        if is_carbon:
             attribute_columns = (
                 "i.attributes->>'satellite' AS satellite,"
                 "i.attributes->>'observation_id' AS observation_id,"
@@ -226,21 +220,37 @@ def _load_snapshot(
                 " OR i.attributes->'center_lat' IS NULL"
                 " THEN CAST(i.attributes AS TEXT) ELSE NULL END AS attributes,"
             )
+            index_lock = " FOR SHARE OF i,a,sb" if lock_for_remote_write else ""
+            tile_relation = ""
+            tile_params: tuple[Any, ...] = ()
+            tile_columns = ""
+            grid_join = ""
+            tile_ref_column = "i.tile_output_id,"
         else:
             attribute_columns = "CAST(i.attributes AS TEXT) AS attributes,"
+            index_lock = " FOR SHARE OF i,a,sb,g" if lock_for_remote_write else ""
+            tile_relation = (
+                "(SELECT output_id,width,height,checksum FROM partition_tiles "
+                "WHERE dataset_id=%s AND output_version=%s FOR SHARE)" if lock_for_remote_write else "partition_tiles"
+            )
+            tile_params = (output_dataset_id, output_version) if lock_for_remote_write else ()
+            tile_columns = ",t.width,t.height,t.checksum AS tile_checksum"
+            tile_ref_column = ""
+            grid_join = (
+                "JOIN partition_grid_cells g ON g.dataset_id=i.dataset_id AND g.output_version=i.output_version "
+                " AND g.grid_type=i.grid_type AND g.grid_level=i.grid_level AND g.space_code=i.space_code "
+                " AND (g.topology_code=i.topology_code OR (g.topology_code IS NULL AND i.topology_code IS NULL)) "
+            )
         cur.execute(
             "SELECT i.output_id,i.dataset_id,i.output_version,i.source_asset_id,i.band_code,"
             "i.acquisition_time,i.time_bucket,i.grid_type,i.grid_level,i.topology_code,i.space_code,i.st_code,"
-            "i.value_ref_uri," + attribute_columns +
-            "a.cog_uri,a.source_uri,a.time_start,sb.band_unit_id,"
-            "t.width,t.height,t.checksum AS tile_checksum "
-            "FROM partition_indexes i "
+            "i.value_ref_uri," + attribute_columns + tile_ref_column +
+            "a.cog_uri,a.source_uri,a.time_start,sb.band_unit_id" + tile_columns +
+            " FROM partition_indexes i "
             "JOIN partition_dataset_assets a ON a.dataset_id=i.dataset_id AND a.source_asset_id=i.source_asset_id "
             "JOIN scene_bands sb ON sb.asset_id=i.source_asset_id AND sb.band_code=i.band_code "
-            "JOIN partition_grid_cells g ON g.dataset_id=i.dataset_id AND g.output_version=i.output_version "
-            " AND g.grid_type=i.grid_type AND g.grid_level=i.grid_level AND g.space_code=i.space_code "
-            " AND (g.topology_code=i.topology_code OR (g.topology_code IS NULL AND i.topology_code IS NULL)) "
-            f"LEFT JOIN {tile_relation} t ON t.output_id=i.tile_output_id "
+            + grid_join +
+            (f"LEFT JOIN {tile_relation} t ON t.output_id=i.tile_output_id " if not is_carbon else "") +
             "WHERE i.dataset_id=%s AND i.output_version=%s AND sb.scene_id=ANY(%s) "
             "AND (%s::text[]='{}'::text[] OR sb.band_unit_id=ANY(%s))" + index_lock,
             (*tile_params, output_dataset_id, output_version, list(scene_ids), list(band_unit_ids), list(band_unit_ids)),
@@ -256,24 +266,57 @@ def _load_snapshot(
         )
         # 网格几何是 TOAST 列, 而同一 output_version 的格元数远小于索引行数(实测 70,909 行 : 248 格元):
         # 把它们逐行 JOIN 出来意味着上万次随机 TOAST 读(实测 6.62 s 里占 1.8 s), 一次性批量取回再回填
-        # 只要 0.01 s。这里保留 JOIN 作为“索引行必须有对应格元”的过滤语义, 只不再取它的列。
+        # 只要 0.01 s。carbon 主查询不再 JOIN 格元/瓦片，避免逐行索引探测(实测 6,000 行主查询
+        # 0.34 s -> 0.09 s)，仍由下面的逐行校验拒绝缺少格元的索引行。
+        cell_lock = " FOR SHARE" if lock_for_remote_write and is_carbon else ""
         cur.execute(
             "SELECT grid_type, grid_level, space_code, topology_code, bbox, geometry "
-            "FROM partition_grid_cells WHERE dataset_id=%s AND output_version=%s",
+            "FROM partition_grid_cells WHERE dataset_id=%s AND output_version=%s" + cell_lock,
             (output_dataset_id, output_version),
         )
         cells = {
             (row["grid_type"], row["grid_level"], row["space_code"], row["topology_code"]): (row["bbox"], row["geometry"])
             for row in cur.fetchall()
         }
+        tiles: dict[Any, dict[str, Any]] = {}
+        if is_carbon:
+            tile_ids = {
+                row["tile_output_id"] for row in indexes if row.get("tile_output_id") is not None
+            }
+            if lock_for_remote_write:
+                # Lock the same output tile scope as the previous FOR SHARE subquery, but
+                # aggregate server-side so unreferenced tiles are never transferred.
+                cur.execute(
+                    "SELECT count(*) FROM (SELECT 1 FROM partition_tiles "
+                    "WHERE dataset_id=%s AND output_version=%s FOR SHARE) locked",
+                    (output_dataset_id, output_version),
+                )
+                cur.fetchone()
+            if tile_ids:
+                cur.execute(
+                    "SELECT output_id, width, height, checksum FROM partition_tiles "
+                    "WHERE dataset_id=%s AND output_version=%s AND output_id=ANY(%s)",
+                    (output_dataset_id, output_version, list(tile_ids)),
+                )
+                tiles = {row["output_id"]: row for row in cur.fetchall()}
+                missing = tile_ids - tiles.keys()
+                if missing:
+                    raise RuntimeError(
+                        f"managed output index references tile outside selected output: {sorted(missing)[0]}"
+                    )
         for row in indexes:
             cell = cells.get((row["grid_type"], row["grid_level"], row["space_code"], row["topology_code"]))
             if cell is None:
                 raise RuntimeError(f"managed output index has no grid cell: {row['space_code']}")
             row["cell_bbox"], row["cell_geometry"] = cell
+            if is_carbon:
+                tile = tiles.get(row.get("tile_output_id")) if row.get("tile_output_id") is not None else None
+                row["width"] = tile["width"] if tile is not None else None
+                row["height"] = tile["height"] if tile is not None else None
+                row["tile_checksum"] = tile["checksum"] if tile is not None else None
     if not indexes:
         raise RuntimeError("managed output has no indexes")
-    return {"dataset": dict(dataset), "output": dict(output), "scene_assets": [dict(row) for row in scene_assets], "indexes": [dict(row) for row in indexes]}
+    return {"dataset": dataset, "output": output, "scene_assets": scene_assets, "indexes": indexes}
 
 
 def _asset_scene_map(snapshot: dict[str, Any]) -> dict[str, dict[str, Any]]:
@@ -429,6 +472,8 @@ def _ingest_product(conn: Any, snapshot: dict[str, Any], version: str, job_id: s
 
 def _carbon_json_text(value: Any) -> str:
     if isinstance(value, str):
+        if value and not value[0].isspace():
+            return value
         if value.strip():
             return value
         if value != "":

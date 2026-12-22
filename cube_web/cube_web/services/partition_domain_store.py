@@ -18,6 +18,13 @@ from datetime import UTC, datetime
 from threading import RLock
 from typing import TYPE_CHECKING, Any, Literal
 
+from cube_web.services.partition_carbon_validation import (
+    _OUTPUT_INSERT_COLUMNS,
+    chunks_are_carbon_direct,
+    validate_carbon_direct_output,
+    validate_carbon_direct_result,
+    verify_carbon_chunk_artifact,
+)
 from cube_web.services.partition_chunk_validation import (
     CHUNK_COUNT_FIELDS,
     LOGICAL_CHUNK_KINDS,
@@ -64,24 +71,6 @@ _PUBLIC_TILE_COLUMNS = (
 )
 
 _COPY_BATCH_SIZE = 512
-
-_OUTPUT_INSERT_COLUMNS: dict[str, tuple[str, ...]] = {
-    "grid_cells": (
-        "output_id", "dataset_id", "output_version", "grid_type", "grid_level", "grid_level_name",
-        "space_code", "topology_code", "bbox", "geometry", "tile_count", "index_count",
-    ),
-    "tiles": (
-        "output_id", "dataset_id", "output_version", "source_asset_id", "band_code", "grid_type",
-        "grid_level", "grid_level_name", "space_code", "topology_code", "time_bucket", "tile_uri",
-        "tile_kind", "bbox", "width", "height", "byte_size", "checksum", "status",
-    ),
-    "indexes": (
-        "output_id", "dataset_id", "output_version", "tile_output_id", "source_asset_id",
-        "band_code", "acquisition_time", "time_bucket", "grid_type", "grid_level", "grid_level_name",
-        "topology_code", "space_code", "st_code", "window_col_off", "window_row_off",
-        "window_width", "window_height", "value_ref_uri", "attributes",
-    ),
-}
 
 
 def _direct_write_counts(chunks: tuple[Any, ...]) -> dict[str, int] | None:
@@ -770,11 +759,26 @@ class InMemoryPartitionDomainStore(PartitionDomainStore):
         row = self.outputs.get((dataset_id, output_version))
         return copy.deepcopy(row) if row else None
 
+    def _detail_version_readable(self, noun: str, dataset_id: str, version: str) -> bool:
+        """Only completed immutable outputs are visible through detail reads.
+
+        Internal cleanup uses ``get_output_cleanup_state`` (which intentionally
+        keeps staging/failed access), but user-facing tile/index/grid lists must
+        never expose partially direct-written rows from a version that has not
+        been atomically completed.
+        """
+        if noun not in {"tiles", "indexes", "grid_cells"}:
+            return True
+        output = self.outputs.get((dataset_id, version))
+        return output is not None and output.get("status") == "completed"
+
     def _detail(
         self, noun: str, dataset_id: str, output_version: str | None, *, limit: int, offset: int, sort_by: str, sort_order: SortOrder
     ) -> list[dict[str, Any]]:
         _validate_page(limit, offset, sort_by, sort_order, _DETAIL_SORTS[noun])
         version = self.resolve_output_version(dataset_id, output_version)
+        if not self._detail_version_readable(noun, dataset_id, version):
+            return []
         source = self.assets if noun == "assets" else self.bands if noun == "bands" else getattr(self, noun)
         rows = [
             row
@@ -809,6 +813,8 @@ class InMemoryPartitionDomainStore(PartitionDomainStore):
 
     def _detail_all(self, noun: str, dataset_id: str, output_version: str | None) -> list[dict[str, Any]]:
         version = self.resolve_output_version(dataset_id, output_version)
+        if not self._detail_version_readable(noun, dataset_id, version):
+            return []
         source = self.assets if noun == "assets" else self.bands if noun == "bands" else getattr(self, noun)
         return [
             row
@@ -1171,7 +1177,13 @@ class OpenGaussPartitionDomainStore(InMemoryPartitionDomainStore):
                 except Exception:
                     pass
 
-    def _validate_planned_output(self, connection: Any, result: "PartitionDatasetResult") -> None:
+    def _validate_planned_output(
+        self,
+        connection: Any,
+        result: "PartitionDatasetResult",
+        *,
+        carbon_grid_cells_persisted: bool = False,
+    ) -> None:
         """Read-only plan-set and row-set validation inside the caller's transaction.
 
         Validation streams MinIO chunk bytes (recomputing SHA256), writes only to
@@ -1180,6 +1192,16 @@ class OpenGaussPartitionDomainStore(InMemoryPartitionDomainStore):
         SQL; no business rows are created or changed.
         """
         planned, descriptors = _planned_and_descriptors(result)
+        if validate_carbon_direct_result(result, planned, descriptors):
+            validate_carbon_direct_output(
+                self,
+                connection,
+                result,
+                planned,
+                descriptors,
+                grid_cells_persisted=carbon_grid_cells_persisted,
+            )
+            return
         if planned is None:
             return
         dataset_id = str(_field(result, "dataset_id"))
@@ -1299,7 +1321,8 @@ class OpenGaussPartitionDomainStore(InMemoryPartitionDomainStore):
 
     def verify_planned_output(self, result: "PartitionDatasetResult") -> None:
         """Validate a planned result against its immutable manifest, MinIO and DB."""
-        planned, _descriptors = _planned_and_descriptors(result)
+        planned, descriptors = _planned_and_descriptors(result)
+        validate_carbon_direct_result(result, planned, descriptors)
         if planned is None:
             return
         dataset_id = str(_field(result, "dataset_id"))
@@ -1321,6 +1344,7 @@ class OpenGaussPartitionDomainStore(InMemoryPartitionDomainStore):
         dataset_id = str(_field(result, "dataset_id"))
         version = str(_field(result, "output_version"))
         planned, descriptors = _planned_and_descriptors(result)
+        validate_carbon_direct_result(result, planned, descriptors)
         if not descriptors:
             return
         with self.transaction() as connection:
@@ -1371,6 +1395,7 @@ class OpenGaussPartitionDomainStore(InMemoryPartitionDomainStore):
         dataset_id = str(_field(result, "dataset_id"))
         version = str(_field(result, "output_version"))
         planned, descriptors = _planned_and_descriptors(result)
+        carbon_direct = validate_carbon_direct_result(result, planned, descriptors)
         if not descriptors and planned is None:
             return
         descriptor_map = {str(descriptor["chunk_id"]): descriptor for descriptor in descriptors}
@@ -1413,6 +1438,14 @@ class OpenGaussPartitionDomainStore(InMemoryPartitionDomainStore):
         )
 
         def verify_one(descriptor: dict[str, Any]) -> str:
+            if carbon_direct:
+                return verify_carbon_chunk_artifact(
+                    client,
+                    descriptor,
+                    bucket=settings.bucket,
+                    dataset_id=dataset_id,
+                    output_version=version,
+                )
             verify_chunk_object(
                 client,
                 descriptor,
@@ -1428,7 +1461,7 @@ class OpenGaussPartitionDomainStore(InMemoryPartitionDomainStore):
                 verified = [
                     future.result()
                     for future in as_completed([
-                        pool.submit(verify_one, manifest[chunk_id])
+                        pool.submit(verify_one, descriptor_map[chunk_id])
                         for chunk_id in sorted(descriptor_map)
                     ])
                 ]
@@ -1457,6 +1490,8 @@ class OpenGaussPartitionDomainStore(InMemoryPartitionDomainStore):
         dataset_id = str(_field(result, "dataset_id"))
         version = str(_field(result, "output_version"))
         planned, result_descriptors = _planned_and_descriptors(result)
+        if validate_carbon_direct_result(result, planned, result_descriptors):
+            raise LogicalChunkValidationError("carbon direct chunks are not staged rows")
         rows = self._fetchall(
             connection,
             "SELECT chunk_id,object_uri,checksum,byte_size,status FROM partition_output_chunks "
@@ -1501,6 +1536,7 @@ class OpenGaussPartitionDomainStore(InMemoryPartitionDomainStore):
         dataset_id = str(_field(result, "dataset_id"))
         version = str(_field(result, "output_version"))
         planned, descriptors = _planned_and_descriptors(result)
+        validate_carbon_direct_result(result, planned, descriptors)
         if not descriptors:
             return
         if _direct_write_counts(tuple(descriptors)) is not None:
@@ -1641,9 +1677,12 @@ class OpenGaussPartitionDomainStore(InMemoryPartitionDomainStore):
             dataset_id = str(_field(result, "dataset_id"))
             version = str(_field(result, "output_version"))
             if _direct_write_counts(chunks) is not None:
-                # Workers already wrote the target tables; ``complete_output`` verifies the
-                # counts it reads anyway, so the immutable MinIO chunks are not downloaded
-                # and re-inserted a second time.
+                # Workers already wrote tiles/indexes; carbon direct keeps its grid
+                # cell summary on the result and writes it in complete_output's
+                # publication transaction.  Legacy direct chunks already carry
+                # their cells inside the chunk objects.
+                if noun == "grid_cells" and chunks_are_carbon_direct(chunks):
+                    yield from _field(result, noun, ())
                 return
             staged = self._fetchall(
                 connection,
@@ -1874,6 +1913,12 @@ class OpenGaussPartitionDomainStore(InMemoryPartitionDomainStore):
                 "output_version = COALESCE(%s, (SELECT current_output_version FROM partition_datasets WHERE dataset_id = %s))"
             )
             params.extend((output_version, dataset_id))
+        if noun in {"tiles", "indexes", "grid_cells"}:
+            conditions.append(
+                f"EXISTS (SELECT 1 FROM partition_output_versions ov "
+                f"WHERE ov.dataset_id = {table}.dataset_id AND ov.output_version = {table}.output_version "
+                f"AND ov.status = 'completed')"
+            )
         column = _DETAIL_SORTS[noun][sort_by]
         direction = "DESC" if sort_order == "desc" else "ASC"
         tie_breaker = (
@@ -2143,6 +2188,8 @@ class OpenGaussPartitionDomainStore(InMemoryPartitionDomainStore):
         version = str(_field(result, "output_version"))
         task_id = str(_field(result, "task_id"))
         attempt_task_id = _attempt_task_id(task_id)
+        planned, descriptors = _planned_and_descriptors(result)
+        carbon_direct = validate_carbon_direct_result(result, planned, descriptors)
         with self.transaction() as connection:
             self._assert_live_schema(connection)
             self._execute(connection, "BEGIN")
@@ -2213,7 +2260,11 @@ class OpenGaussPartitionDomainStore(InMemoryPartitionDomainStore):
                 }
                 if missing:
                     raise RuntimeError(f"logical chunk rows are missing from the target tables: {missing}")
-            self._validate_planned_output(connection, result)
+            self._validate_planned_output(
+                connection,
+                result,
+                carbon_grid_cells_persisted=carbon_direct,
+            )
             self._execute(
                 connection,
                 "UPDATE partition_output_versions SET status = 'completed', completed_at = now(), tile_count = %s, index_count = %s, grid_cell_count = %s, counts = %s::jsonb WHERE dataset_id = %s AND output_version = %s",

@@ -371,7 +371,10 @@ def _candidate_rows(cursor: Any, *, reserved: bool) -> list[tuple[Any, ...]]:
         f"""
         SELECT q.task_id, a.requested_by, q.created_at,
             ARRAY(
-                SELECT DISTINCT part ->> 'partition_method'
+                SELECT DISTINCT CASE
+                    WHEN COALESCE(part ->> 'data_type', '') = 'carbon' THEN 'logical'
+                    ELSE part ->> 'partition_method'
+                END
                 FROM jsonb_array_elements(CASE
                     WHEN a.payload ->> 'strict_partition_request' = 'true'
                       AND jsonb_typeof(a.payload -> 'dataset_partitions') = 'array'

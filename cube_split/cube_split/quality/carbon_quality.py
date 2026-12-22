@@ -3,6 +3,7 @@ from __future__ import annotations
 import argparse
 import json
 import math
+import re
 from collections import Counter
 from collections.abc import Iterable, Iterator
 from datetime import datetime, timezone
@@ -213,6 +214,27 @@ def _is_tropomi_row(row: dict[str, Any], metadata: dict[str, Any] | None = None)
     return False
 
 
+_GOSAT2_PRODUCT_RE = re.compile(r"(?:^|[^a-z0-9])gosat[-_ ]?2(?:$|[^a-z0-9])", re.IGNORECASE)
+
+
+def _is_gosat2_row(row: dict[str, Any], metadata: dict[str, Any] | None = None) -> bool:
+    """Identify GOSAT-2 SRFP rows from the retained product/platform identifier.
+
+    The ESA CCI+ GOSAT-2 source file has ``platform='GOSAT2'`` and its
+    ``xco2_quality_flag`` variable attrs document a continuous QA score:
+    meanings say "A value between 0 and 1 is given to each pixel ..." and
+    comment says "0.0 to 0.8=good, 1=bad".
+    """
+    satellite = str(row.get("satellite") or "").strip()
+    if satellite:
+        return bool(_GOSAT2_PRODUCT_RE.search(satellite))
+    metadata = metadata if metadata is not None else _row_metadata(row)
+    for key in ("satellite", "platform", "platform_name", "mission", "product", "product_name", "title"):
+        if _GOSAT2_PRODUCT_RE.search(str(metadata.get(key) or "")):
+            return True
+    return False
+
+
 def _sif_product_kind(
     row: dict[str, Any],
     measurement_names: Iterable[str] | None = None,
@@ -317,15 +339,27 @@ def _quality_flag_text(value: Any) -> str:
     return format(number, ".6g")
 
 
-def _quality_flag_is_standard(flag: str, row: dict[str, Any], metadata: dict[str, Any] | None = None) -> bool:
+def _quality_flag_is_standard(value: Any, row: dict[str, Any], metadata: dict[str, Any] | None = None) -> bool:
+    flag = _quality_flag_text(value)
+    if _is_gosat2_row(row, metadata):
+        # Validate the raw value before the display formatting in
+        # _quality_flag_text (e.g. 1.000001 must not format to "1" and pass).
+        # Missing-value conventions (None, -127, fill values -> "") stay valid.
+        if flag == "":
+            return True
+        try:
+            number = float(value)
+        except (TypeError, ValueError):
+            return False
+        return math.isfinite(number) and 0.0 <= number <= 1.0
     if flag in {"", "-1", "0", "1", "2"}:
         return True
     if _is_tropomi_row(row, metadata):
         try:
-            value = float(flag)
+            number = float(flag)
         except (TypeError, ValueError):
             return False
-        return math.isfinite(value) and 0.0 <= value <= 1.0
+        return math.isfinite(number) and 0.0 <= number <= 1.0
     return False
 
 
@@ -601,9 +635,11 @@ def _validate_quality_flags(rows: Iterable[dict[str, Any]]) -> dict[str, Any]:
     counts: Counter[str] = Counter()
     bad_count = 0
     for row in rows:
-        flag = _quality_flag_text(row.get("quality_flag"))
+        raw_value = row.get("quality_flag")
+        standard = _quality_flag_is_standard(raw_value, row)
+        flag = _quality_flag_text(raw_value)
         counts[flag] += 1
-        if not _quality_flag_is_standard(flag, row):
+        if not standard:
             bad_count += 1
     if bad_count:
         return _check(
@@ -735,9 +771,11 @@ class _CarbonQualityAccumulator:
         metadata: dict[str, Any] | None = None
         if str(row.get("product_type") or "") != "sif":
             metadata = _row_metadata(row)
-        flag = _quality_flag_text(row.get("quality_flag"))
+        raw_flag = row.get("quality_flag")
+        standard = _quality_flag_is_standard(raw_flag, row, metadata)
+        flag = _quality_flag_text(raw_flag)
         self.quality_counts[flag] += 1
-        if not _quality_flag_is_standard(flag, row, metadata):
+        if not standard:
             self.quality_bad_count += 1
         self.product_counts[str(row.get("product_type", ""))] += 1
         self.satellite_counts[str(row.get("satellite", ""))] += 1

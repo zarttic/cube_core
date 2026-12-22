@@ -340,6 +340,41 @@ def test_final_raster_snapshot_locks_same_version_asset_index_and_new_index_fk(a
                 racing.execute(statement)
 
 
+def test_carbon_snapshot_locks_unreferenced_output_tiles_without_materializing_them(attempts):
+    from cube_split.ingest.managed_output_ingest import _load_snapshot
+
+    _catalog_raster_fixture(attempts)
+    with attempts._connect() as conn:
+        conn.execute("UPDATE datasets SET data_type='carbon' WHERE dataset_id='catalog'")
+        conn.execute(
+            """
+            INSERT INTO partition_tiles (output_id,dataset_id,output_version,source_asset_id,band_code,
+                grid_type,grid_level,grid_level_name,space_code,topology_code,time_bucket,tile_uri,tile_kind,
+                width,height,status)
+            VALUES ('tile-unused','partition','v1','asset1','B1','isea4h',2,'2','cell',NULL,'20260101',
+                's3://unused-test/tile.tif','logical_reference',5,5,'ready')
+            """
+        )
+    with attempts._connect() as writer:
+        locked = _load_snapshot(writer, "catalog", "partition", "v1", ("s1",), ("b1",), lock_for_remote_write=True)
+        assert locked["indexes"][0]["tile_output_id"] is None
+        assert locked["indexes"][0]["width"] is None and locked["indexes"][0]["tile_checksum"] is None
+        with pytest.raises(lock_timeout_error_type(attempts.dsn)), attempts._connect() as racing:
+            set_local_lock_timeout(racing, 100)
+            racing.execute("UPDATE partition_tiles SET width=6 WHERE output_id='tile-unused'")
+
+
+def test_carbon_snapshot_rejects_index_without_real_grid_cell(attempts):
+    from cube_split.ingest.managed_output_ingest import _load_snapshot
+
+    _catalog_raster_fixture(attempts)
+    with attempts._connect() as conn:
+        conn.execute("UPDATE datasets SET data_type='carbon' WHERE dataset_id='catalog'")
+        conn.execute("DELETE FROM partition_grid_cells WHERE output_id='cell'")
+    with attempts._connect() as writer, pytest.raises(RuntimeError, match="has no grid cell"):
+        _load_snapshot(writer, "catalog", "partition", "v1", ("s1",), ("b1",))
+
+
 def test_changed_same_version_inputs_during_schema_commit_cannot_reach_raster_writes(attempts, monkeypatch):
     from cube_split.ingest import managed_output_ingest as managed
 
