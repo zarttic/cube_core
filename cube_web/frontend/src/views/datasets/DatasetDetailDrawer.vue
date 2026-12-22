@@ -1,14 +1,18 @@
 <script setup>
-import { computed, reactive, ref, watch } from 'vue';
+import { computed, onBeforeUnmount, reactive, ref, watch } from 'vue';
 import { ElMessageBox } from 'element-plus';
 import { LockClosedOutline, LockOpenOutline } from '@vicons/ionicons5';
 
 import AppTable from '@/components/AppTable.vue';
 import DetailDrawer from '@/components/DetailDrawer.vue';
 import StatusTag from '@/components/StatusTag.vue';
+import QualityDetailDrawer from '@/views/quality/QualityDetailDrawer.vue';
+import { requestGet } from '@/api/client';
+import { normalizePageResponse, pageQuery } from '@/api/pagination';
 import { bandDisplayLabel, dataUnitTypeLabel } from '@/utils/bands';
 import { formatApiErrorText } from '@/utils/errorHandler';
 import { derivedPartitionMethod, gridDefinition, nativeLevelLabel, recommendedGridLevel } from '@/utils/grid';
+import { qualityExecutionErrorLabel } from '@/utils/qualityLabels';
 import { formatShanghaiRange, formatShanghaiTime } from '@/utils/time';
 
 const props = defineProps({
@@ -206,6 +210,21 @@ const repartitionGridOptions = computed(() => (
   repartitionGridLocked.value ? gridTypes.filter((grid) => grid.value === 'isea4h') : gridTypes
 ));
 const linkedQualityRunId = ref('');
+
+const qualityDetailVisible = ref(false);
+const qualityDetailLoading = ref(false);
+const qualityDetailError = ref('');
+const qualityDetail = ref(null);
+const qualityDetailTab = ref('results');
+const qualityResults = ref([]);
+const qualityResultsPage = reactive({ page: 1, pageSize: 20, total: 0 });
+const qualityErrors = ref([]);
+const qualityErrorPage = ref(1);
+const qualityErrorPageSize = ref(20);
+const qualityErrorTotal = ref(0);
+const qualityErrorFilters = reactive({ ruleCode: '', errorCode: '', field: '' });
+let qualityDetailGeneration = 0;
+
 const visibleRoleSelection = ref([]);
 const accessRoles = ['NORMAL', 'ADVANCED', 'SCIENTIST'];
 const allRolesSelected = computed(() => accessRoles.every((role) => visibleRoleSelection.value.includes(role)));
@@ -233,9 +252,128 @@ watch(() => [props.datasetId, props.detail?.overview, props.detail?.scenes, prop
 
 function collection(tab) { return props.detail?.[tab]?.items || []; }
 function page(tab) { return props.tabPages?.[tab] || { page: 1, pageSize: 20, total: 0 }; }
-function rowId(row) {
-  return row.scene_id || row.source_asset_id || row.band_code || row.output_version || row.output_id
-    || row.index_id || row.ingest_run_id || row.quality_run_id || row.publication_id || row.load_batch_id || '-';
+function outputDetails(row) {
+  return row?.details && typeof row.details === 'object' ? row.details : {};
+}
+function outputTargetLabel(row) {
+  return row?.source_kind === 'partition_output'
+    ? '数据集整体结果'
+    : (row?.scene_key || '单景数据');
+}
+function outputTargetMeta(row) {
+  return row?.source_kind === 'partition_output' ? '整批结果汇总' : '单景剖分';
+}
+function outputGridLabel(row) {
+  const details = outputDetails(row);
+  const gridType = details.grid_type;
+  if (!gridType) return '格网信息缺失';
+  const level = details.grid_level ?? details.requested_grid_level;
+  const method = { logical: '逻辑剖分', entity: '实体剖分' }[details.partition_method] || '';
+  return [
+    gridDefinition(gridType)?.label || gridType,
+    level === undefined || level === null ? '' : nativeLevelLabel(gridType, level),
+    method,
+  ].filter(Boolean).join(' · ');
+}
+function outputCountsLabel(row) {
+  const details = outputDetails(row);
+  const counts = details.counts && typeof details.counts === 'object' ? details.counts : null;
+  if (counts) {
+    const parts = [];
+    if (counts.tiles !== undefined) parts.push(`${counts.tiles} 个瓦片`);
+    if (counts.grid_cells !== undefined) parts.push(`${counts.grid_cells} 个格元`);
+    if (counts.indexes !== undefined) parts.push(`${counts.indexes} 条索引`);
+    if (parts.length) return parts.join(' · ');
+  }
+  if (Array.isArray(details.band_unit_ids) && details.band_unit_ids.length) {
+    return `${details.band_unit_ids.length} 个波段`;
+  }
+  return '暂无产出';
+}
+function outputTimeLabel(row) {
+  const created = formatShanghaiTime(row?.created_at);
+  const updated = formatShanghaiTime(row?.updated_at);
+  if (!updated || updated === created) return `开始：${created || '-'}`;
+  return `开始：${created || '-'}\n更新：${updated}`;
+}
+function tileBandLabel(row) {
+  return bandDisplayLabel({
+    band_code: row?.band_code,
+    band_name: row?.band_name,
+    unit: row?.band_unit,
+  });
+}
+function tileGridLabel(row) {
+  const grid = gridDefinition(row?.grid_type)?.label || row?.grid_type || '未知格网';
+  const level = nativeLevelLabel(row?.grid_type, row?.grid_level);
+  return [grid, level, row?.space_code ? `格元 ${row.space_code}` : ''].filter(Boolean).join(' · ');
+}
+function formatTimeBucket(value) {
+  const text = String(value || '').trim();
+  if (!text) return '—';
+  const daily = text.match(/^(\d{4})(\d{2})(\d{2})(?:-(\d+))?$/);
+  if (daily) {
+    const [, year, month, day, suffix] = daily;
+    return suffix ? `${year}-${month}-${day} · 第 ${Number(suffix)} 条观测` : `${year}-${month}-${day}`;
+  }
+  const monthly = text.match(/^(\d{4})(\d{2})(?:-(\d+))?$/);
+  if (monthly) {
+    const [, year, month, suffix] = monthly;
+    return suffix ? `${year}-${month} · 第 ${Number(suffix)} 条观测` : `${year}-${month}`;
+  }
+  const yearly = text.match(/^(\d{4})(?:-(\d+))?$/);
+  if (yearly) {
+    const [, year, suffix] = yearly;
+    return suffix ? `${year} 年 · 第 ${Number(suffix)} 条观测` : `${year} 年`;
+  }
+  return text;
+}
+function tileFileName(uri) {
+  const text = String(uri || '').trim();
+  if (!text) return '未记录文件';
+  const name = text.split('?')[0].split('#')[0].split('/').pop() || text;
+  try { return decodeURIComponent(name); } catch { return name; }
+}
+function ingestTargetLabel(row) {
+  return row?.scene_key || (row?.scene_id ? '单景数据' : '数据集');
+}
+function ingestBandLabel(row) {
+  const bands = Array.isArray(row?.bands) ? row.bands : [];
+  if (bands.length) return bands.map((band) => bandDisplayLabel(band)).join('、');
+  const count = Array.isArray(row?.band_unit_ids) ? row.band_unit_ids.length : 0;
+  return count ? `${count} 个波段` : '未指定波段';
+}
+function ingestAttemptLabel(row) {
+  const attempts = Number(row?.attempt_count || 0);
+  if (!attempts) return '尚未执行';
+  const retried = Math.max(0, attempts - 1);
+  return retried ? `共尝试 ${attempts} 次 · 重试 ${retried} 次` : '首次入库';
+}
+function ingestRequesterLabel(value) {
+  const text = String(value || '').trim();
+  return !text || text === 'system' ? '系统' : text;
+}
+function qualityTriggerLabel(row) {
+  const trigger = row?.trigger === 'manual' ? '手动质检' : '自动质检';
+  const requester = String(row?.requested_by || '').trim();
+  const actor = !requester || requester.startsWith('system') ? '系统' : requester;
+  return `${trigger} · ${actor}`;
+}
+function qualityResultSummary(row) {
+  if (row?.last_error) return `执行出错：${row.last_error}`;
+  const status = String(row?.status || '');
+  if (['pending', 'queued', 'running'].includes(status)) return '正在检查数据';
+  if (row?.result_complete === false) return '结果尚未完整';
+  const errors = Number(row?.error_count || 0);
+  const warnings = Number(row?.warning_count || 0);
+  if (!errors && !warnings) return '未发现问题';
+  return [errors ? `${errors} 个错误` : '', warnings ? `${warnings} 个警告` : ''].filter(Boolean).join(' · ');
+}
+function qualityTimeLabel(row) {
+  const start = formatShanghaiTime(row?.started_at || row?.created_at);
+  const end = formatShanghaiTime(row?.completed_at);
+  if (!end) return `开始：${start || '-'}`;
+  return `开始：${start || '-'}\n完成：${end}`;
 }
 
 function qualityRecordId(row) {
@@ -255,6 +393,128 @@ function openQualityRecord(qualityRunId) {
 function isLinkedQualityRecord(row) {
   return linkedQualityRunId.value !== '' && qualityRecordId(row) === linkedQualityRunId.value;
 }
+
+function qualityDetailStatusActive(row) {
+  return ['pending', 'queued', 'running'].includes(String(row?.status || ''));
+}
+
+async function loadQualityResults(generation = qualityDetailGeneration) {
+  const qualityRunId = qualityDetail.value?.quality_run_id;
+  if (!qualityRunId) return;
+  try {
+    const response = await requestGet(`/v1/quality/records/${encodeURIComponent(qualityRunId)}/results?${pageQuery({
+      page: qualityResultsPage.page,
+      page_size: qualityResultsPage.pageSize,
+    })}`);
+    if (generation !== qualityDetailGeneration) return;
+    const page = normalizePageResponse(response, qualityResultsPage.page, qualityResultsPage.pageSize);
+    qualityResults.value = page.items;
+    Object.assign(qualityResultsPage, { page: page.page, pageSize: page.pageSize, total: page.total });
+  } catch (requestError) {
+    if (generation !== qualityDetailGeneration) return;
+    qualityDetailError.value = qualityExecutionErrorLabel(requestError) || '质检规则结果加载失败';
+  }
+}
+
+async function loadQualityErrors(generation = qualityDetailGeneration) {
+  const qualityRunId = qualityDetail.value?.quality_run_id;
+  if (!qualityRunId) return;
+  try {
+    const response = await requestGet(`/v1/quality/records/${encodeURIComponent(qualityRunId)}/errors?${pageQuery({
+      rule_code: qualityErrorFilters.ruleCode.trim(),
+      error_code: qualityErrorFilters.errorCode.trim(),
+      field: qualityErrorFilters.field.trim(),
+      page: qualityErrorPage.value,
+      page_size: qualityErrorPageSize.value,
+    })}`);
+    if (generation !== qualityDetailGeneration) return;
+    const page = normalizePageResponse(response, qualityErrorPage.value, qualityErrorPageSize.value);
+    qualityErrors.value = page.items;
+    qualityErrorPage.value = page.page;
+    qualityErrorPageSize.value = page.pageSize;
+    qualityErrorTotal.value = page.total;
+  } catch (requestError) {
+    if (generation !== qualityDetailGeneration) return;
+    qualityDetailError.value = qualityExecutionErrorLabel(requestError) || '质检问题明细加载失败';
+  }
+}
+
+async function loadQualityDetail(qualityRunId) {
+  if (!qualityRunId) return;
+  const generation = ++qualityDetailGeneration;
+  qualityDetailLoading.value = true;
+  qualityDetailError.value = '';
+  qualityDetail.value = null;
+  qualityResults.value = [];
+  qualityErrors.value = [];
+  qualityErrorTotal.value = 0;
+  try {
+    const response = await requestGet(`/v1/quality/records/${encodeURIComponent(qualityRunId)}`);
+    if (generation !== qualityDetailGeneration) return;
+    qualityDetail.value = response;
+    qualityDetailTab.value = 'results';
+    await Promise.all([loadQualityResults(generation), loadQualityErrors(generation)]);
+  } catch (requestError) {
+    if (generation !== qualityDetailGeneration) return;
+    qualityDetailError.value = qualityExecutionErrorLabel(requestError) || '质检详情加载失败';
+  } finally {
+    if (generation === qualityDetailGeneration) qualityDetailLoading.value = false;
+  }
+}
+
+function openQualityDetailRecord(row) {
+  const qualityRunId = qualityRecordId(row);
+  if (!qualityRunId) return;
+  linkedQualityRunId.value = qualityRunId;
+  qualityDetailVisible.value = true;
+  loadQualityDetail(qualityRunId);
+}
+
+function retryQualityDetail() {
+  const qualityRunId = qualityDetail.value?.quality_run_id || linkedQualityRunId.value;
+  loadQualityDetail(qualityRunId);
+}
+
+function closeQualityDetail() {
+  qualityDetailGeneration += 1;
+  qualityDetailVisible.value = false;
+  qualityDetailLoading.value = false;
+  qualityDetailError.value = '';
+  qualityDetail.value = null;
+  qualityResults.value = [];
+  qualityErrors.value = [];
+  qualityErrorTotal.value = 0;
+}
+
+async function changeQualityDetailTab(tab) {
+  qualityDetailTab.value = tab;
+  const generation = qualityDetailGeneration;
+  if (tab === 'results') await loadQualityResults(generation);
+  else await loadQualityErrors(generation);
+}
+
+async function applyQualityErrorFilters() {
+  qualityErrorPage.value = 1;
+  await loadQualityErrors();
+}
+
+async function changeQualityErrorPage(page) {
+  qualityErrorPage.value = page;
+  await loadQualityErrors();
+}
+
+async function changeQualityErrorPageSize(pageSize) {
+  qualityErrorPageSize.value = pageSize;
+  qualityErrorPage.value = 1;
+  await loadQualityErrors();
+}
+
+watch(() => props.visible, (visible) => {
+  if (!visible) closeQualityDetail();
+});
+onBeforeUnmount(() => {
+  qualityDetailGeneration += 1;
+});
 
 function provenanceTypeLabel(type) {
   return {
@@ -507,28 +767,136 @@ function sceneCollapsed(sceneId) {
             />
           </div>
         </template>
-        <template v-else>
-          <AppTable :data="collection(key)" :page="page(key).page" :page-size="page(key).pageSize" :total="page(key).total" row-key="scene_id" @current-change="(value) => emit('tab-page-change', { tab: key, page: value })" @size-change="(value) => emit('tab-page-size-change', { tab: key, pageSize: value })">
-            <el-table-column :label="key === 'provenance' ? '数据对象' : key === 'quality' ? '质检记录' : '标识'" min-width="185"><template #default="{ row }"><span :class="{ 'linked-quality-record': key === 'quality' && isLinkedQualityRecord(row) }">{{ key === 'provenance' ? provenanceSubject(row) : key === 'quality' ? (row.quality_run_id || '-') : rowId(row) }}</span><el-tag v-if="key === 'quality' && isLinkedQualityRecord(row)" type="success" effect="plain" size="small">关联记录</el-tag></template></el-table-column>
-            <el-table-column v-if="key === 'scenes'" prop="scene_code" label="景编码" min-width="155" show-overflow-tooltip />
-            <el-table-column v-if="key === 'scenes'" label="采集时间" min-width="170"><template #default="{ row }">{{ formatShanghaiTime(row.acquisition_time) }}</template></el-table-column>
-            <el-table-column v-if="key === 'provenance'" label="处理环节" width="130"><template #default="{ row }">{{ provenanceTypeLabel(row.relation_type) }}</template></el-table-column>
-            <el-table-column v-if="key === 'provenance'" label="处理记录" min-width="260" show-overflow-tooltip><template #default="{ row }">{{ provenanceRecordLabel(row) }}</template></el-table-column>
-            <el-table-column label="状态" min-width="110"><template #default="{ row }"><StatusTag v-if="row.status" :domain="key === 'quality' ? 'quality' : key === 'scenes' ? 'scene' : 'ingest'" :value="row.status" size="small" /><span v-else>-</span></template></el-table-column>
-            <el-table-column v-if="['tiles', 'ingest-records'].includes(key)" label="质检记录" min-width="220" show-overflow-tooltip><template #default="{ row }"><el-button v-if="qualityRecordId(row)" link type="primary" @click.stop="openQualityRecord(qualityRecordId(row))">{{ qualityRecordId(row) }}</el-button><span v-else>未关联</span></template></el-table-column>
-            <el-table-column v-if="key === 'tiles'" prop="st_code" label="时空编码" min-width="250" show-overflow-tooltip><template #default="{ row }">{{ row.st_code || '-' }}</template></el-table-column>
-            <el-table-column v-if="key === 'provenance'" label="关联信息" min-width="200" show-overflow-tooltip><template #default="{ row }">{{ provenanceDetails(row) }}</template></el-table-column>
-            <el-table-column label="创建时间" min-width="170"><template #default="{ row }">{{ formatShanghaiTime(row.created_at) }}</template></el-table-column>
-            <el-table-column v-if="writeEnabled && ['scenes', 'ingest-records'].includes(key)" label="操作" width="130" fixed="right">
+        <template v-else-if="key === 'outputs'">
+          <AppTable :data="collection(key)" :page="page(key).page" :page-size="page(key).pageSize" :total="page(key).total" @current-change="(value) => emit('tab-page-change', { tab: key, page: value })" @size-change="(value) => emit('tab-page-size-change', { tab: key, pageSize: value })">
+            <el-table-column label="剖分对象" min-width="180">
               <template #default="{ row }">
-                <el-button v-if="key === 'scenes'" link type="primary" @click="openReassign(row)">修正归属</el-button>
-                <el-button v-else-if="writeEnabled && key === 'ingest-records' && row.status === 'failed' && row.band_unit_ids?.length === 1" link type="primary" @click="emit('retry-band-ingest', row.band_unit_ids[0])">重试</el-button>
+                <div class="detail-cell" :title="`输出版本：${row.output_version || '-'}；剖分批次：${row.partition_run_id || '-'}`">
+                  <strong>{{ outputTargetLabel(row) }}</strong>
+                  <span>{{ outputTargetMeta(row) }}</span>
+                </div>
+              </template>
+            </el-table-column>
+            <el-table-column label="格网设置" min-width="200"><template #default="{ row }">{{ outputGridLabel(row) }}</template></el-table-column>
+            <el-table-column label="产出" min-width="210"><template #default="{ row }">{{ outputCountsLabel(row) }}</template></el-table-column>
+            <el-table-column label="状态" width="110"><template #default="{ row }"><StatusTag domain="partition" :value="row.status" size="small" /></template></el-table-column>
+            <el-table-column label="时间" min-width="190"><template #default="{ row }"><div class="time-cell"><span v-for="line in outputTimeLabel(row).split('\n')" :key="line">{{ line }}</span></div></template></el-table-column>
+          </AppTable>
+        </template>
+        <template v-else-if="key === 'tiles'">
+          <AppTable :data="collection(key)" :page="page(key).page" :page-size="page(key).pageSize" :total="page(key).total" @current-change="(value) => emit('tab-page-change', { tab: key, page: value })" @size-change="(value) => emit('tab-page-size-change', { tab: key, pageSize: value })">
+            <el-table-column label="波段" min-width="120">
+              <template #default="{ row }"><div class="detail-cell" :title="`来源数据：${row.source_asset_id || '-'}`"><strong>{{ tileBandLabel(row) }}</strong><span>{{ dataUnitTypeLabel(detail?.overview?.data_type) }}</span></div></template>
+            </el-table-column>
+            <el-table-column label="格网位置" min-width="170">
+              <template #default="{ row }"><span :title="`时空编码：${row.st_code || '-'}`">{{ tileGridLabel(row) }}</span></template>
+            </el-table-column>
+            <el-table-column label="时间" min-width="140">
+              <template #default="{ row }"><span :title="row.time_bucket || ''">{{ formatTimeBucket(row.time_bucket) }}</span></template>
+            </el-table-column>
+            <el-table-column label="瓦片文件" min-width="180">
+              <template #default="{ row }"><span class="cell-file" :title="row.tile_uri || ''">{{ tileFileName(row.tile_uri) }}</span></template>
+            </el-table-column>
+            <el-table-column label="状态" min-width="130">
+              <template #default="{ row }">
+                <div class="tag-stack">
+                  <StatusTag domain="tile" :value="row.status" size="small" />
+                  <StatusTag v-if="row.quality_status" domain="quality" :value="row.quality_status" size="small" />
+                  <StatusTag v-if="row.publication_status" domain="publication" :value="row.publication_status" size="small" />
+                  <el-button v-if="qualityRecordId(row)" link type="primary" size="small" @click.stop="openQualityRecord(qualityRecordId(row))">查看质检</el-button>
+                </div>
+              </template>
+            </el-table-column>
+            <el-table-column label="创建时间" min-width="160"><template #default="{ row }">{{ formatShanghaiTime(row.created_at) }}</template></el-table-column>
+          </AppTable>
+        </template>
+        <template v-else-if="key === 'ingest-records'">
+          <AppTable :data="collection(key)" :page="page(key).page" :page-size="page(key).pageSize" :total="page(key).total" @current-change="(value) => emit('tab-page-change', { tab: key, page: value })" @size-change="(value) => emit('tab-page-size-change', { tab: key, pageSize: value })">
+            <el-table-column label="入库内容" min-width="200">
+              <template #default="{ row }">
+                <div class="detail-cell" :title="`入库任务：${row.ingest_run_id || '-'}；输出版本：${row.output_version || '-'}`">
+                  <strong>{{ ingestTargetLabel(row) }}</strong>
+                  <span>{{ ingestBandLabel(row) }}</span>
+                </div>
+              </template>
+            </el-table-column>
+            <el-table-column label="状态" min-width="140">
+              <template #default="{ row }"><div class="tag-stack"><StatusTag domain="ingest" :value="row.status" size="small" /><span class="cell-muted">{{ ingestAttemptLabel(row) }}</span></div></template>
+            </el-table-column>
+            <el-table-column label="错误信息" min-width="200">
+              <template #default="{ row }"><span v-if="row.error_message" class="cell-error" :title="row.error_message">{{ row.error_message }}</span><span v-else class="cell-muted">无</span></template>
+            </el-table-column>
+            <el-table-column label="质检" min-width="100">
+              <template #default="{ row }"><el-button v-if="qualityRecordId(row)" link type="primary" @click.stop="openQualityRecord(qualityRecordId(row))">查看质检</el-button><span v-else class="cell-muted">未关联</span></template>
+            </el-table-column>
+            <el-table-column label="提交人与时间" min-width="170">
+              <template #default="{ row }">
+                <div class="time-cell"><span>{{ ingestRequesterLabel(row.requested_by) }}</span><span>{{ formatShanghaiTime(row.updated_at || row.created_at) }}</span></div>
+              </template>
+            </el-table-column>
+            <el-table-column v-if="writeEnabled" label="操作" width="80" fixed="right">
+              <template #default="{ row }">
+                <el-button v-if="row.status === 'failed' && row.band_unit_ids?.length === 1" link type="primary" @click="emit('retry-band-ingest', row.band_unit_ids[0])">重试</el-button>
               </template>
             </el-table-column>
           </AppTable>
         </template>
+        <template v-else-if="key === 'quality'">
+          <div class="quality-records-table">
+            <AppTable :data="collection(key)" :page="page(key).page" :page-size="page(key).pageSize" :total="page(key).total" row-key="quality_run_id" @current-change="(value) => emit('tab-page-change', { tab: key, page: value })" @size-change="(value) => emit('tab-page-size-change', { tab: key, pageSize: value })" @row-click="openQualityDetailRecord">
+              <el-table-column label="质检方式" min-width="190">
+                <template #default="{ row }">
+                  <div class="detail-cell" :title="`质检记录：${row.quality_run_id || '-'}；输出版本：${row.output_version || '-'}`">
+                    <strong :class="{ 'linked-quality-record': isLinkedQualityRecord(row) }">{{ qualityTriggerLabel(row) }}</strong>
+                    <span v-if="qualityDetailStatusActive(row)">正在检查数据</span>
+                    <span v-else>{{ row.result_complete === false ? '结果尚未完整' : '检查已完成' }}</span>
+                    <el-tag v-if="isLinkedQualityRecord(row)" type="success" effect="plain" size="small">关联记录</el-tag>
+                  </div>
+                </template>
+              </el-table-column>
+              <el-table-column label="状态" width="110"><template #default="{ row }"><StatusTag domain="quality" :value="row.status" size="small" /></template></el-table-column>
+              <el-table-column label="检查结果" min-width="220"><template #default="{ row }"><span :class="{ 'cell-error': row.last_error }">{{ qualityResultSummary(row) }}</span></template></el-table-column>
+              <el-table-column label="时间" min-width="190"><template #default="{ row }"><div class="time-cell"><span v-for="line in qualityTimeLabel(row).split('\n')" :key="line">{{ line }}</span></div></template></el-table-column>
+              <el-table-column label="操作" width="100" fixed="right"><template #default="{ row }"><el-button link type="primary" @click.stop="openQualityDetailRecord(row)">查看详情</el-button></template></el-table-column>
+            </AppTable>
+          </div>
+        </template>
+        <template v-else>
+          <AppTable :data="collection(key)" :page="page(key).page" :page-size="page(key).pageSize" :total="page(key).total" row-key="scene_id" @current-change="(value) => emit('tab-page-change', { tab: key, page: value })" @size-change="(value) => emit('tab-page-size-change', { tab: key, pageSize: value })">
+            <el-table-column label="数据对象" min-width="185"><template #default="{ row }">{{ provenanceSubject(row) }}</template></el-table-column>
+            <el-table-column v-if="key === 'provenance'" label="处理环节" width="130"><template #default="{ row }">{{ provenanceTypeLabel(row.relation_type) }}</template></el-table-column>
+            <el-table-column v-if="key === 'provenance'" label="处理记录" min-width="260" show-overflow-tooltip><template #default="{ row }">{{ provenanceRecordLabel(row) }}</template></el-table-column>
+            <el-table-column label="状态" min-width="110"><template #default="{ row }"><StatusTag v-if="row.status" domain="ingest" :value="row.status" size="small" /><span v-else>-</span></template></el-table-column>
+            <el-table-column v-if="key === 'provenance'" label="关联信息" min-width="200" show-overflow-tooltip><template #default="{ row }">{{ provenanceDetails(row) }}</template></el-table-column>
+            <el-table-column label="创建时间" min-width="170"><template #default="{ row }">{{ formatShanghaiTime(row.created_at) }}</template></el-table-column>
+          </AppTable>
+        </template>
       </el-tab-pane>
     </el-tabs>
+
+    <QualityDetailDrawer
+      v-if="qualityDetailVisible"
+      test-id="dataset-quality-detail"
+      :visible="qualityDetailVisible"
+      :show-actions="false"
+      :loading="qualityDetailLoading"
+      :detail="qualityDetail"
+      :results="qualityResults"
+      :results-page="qualityResultsPage"
+      :errors="qualityErrors"
+      :error-page="qualityErrorPage"
+      :error-page-size="qualityErrorPageSize"
+      :error-total="qualityErrorTotal"
+      :error-filters="qualityErrorFilters"
+      :active-tab="qualityDetailTab"
+      :error="qualityDetailError"
+      @close="closeQualityDetail"
+      @retry-detail="retryQualityDetail"
+      @tab-change="changeQualityDetailTab"
+      @load-errors="applyQualityErrorFilters"
+      @error-page-change="changeQualityErrorPage"
+      @error-page-size-change="changeQualityErrorPageSize"
+    />
 
     <el-dialog v-model="reassignDialog" title="修正景归属" width="480px" append-to-body>
       <el-form label-width="100px">
@@ -635,4 +1003,13 @@ function sceneCollapsed(sceneId) {
   .dataset-workflow { grid-template-columns: repeat(2, 1fr); }
   .workflow-step::after { display: none; }
 }
+.detail-cell { display: flex; flex-direction: column; gap: 2px; min-width: 0; }
+.detail-cell strong { color: var(--el-text-color-primary); font-weight: 600; overflow-wrap: anywhere; }
+.detail-cell span { color: var(--el-text-color-secondary); font-size: 12px; }
+.time-cell { display: flex; flex-direction: column; gap: 2px; color: var(--el-text-color-secondary); font-size: 12px; line-height: 1.45; }
+.tag-stack { display: flex; flex-direction: column; align-items: flex-start; gap: 4px; }
+.cell-muted { color: var(--el-text-color-secondary); font-size: 12px; }
+.cell-error { display: -webkit-box; overflow: hidden; color: var(--el-color-danger); font-size: 12px; line-height: 1.45; overflow-wrap: anywhere; -webkit-box-orient: vertical; -webkit-line-clamp: 2; }
+.cell-file { display: block; overflow: hidden; color: var(--el-text-color-primary); font-size: 12px; text-overflow: ellipsis; white-space: nowrap; }
+.quality-records-table :deep(.el-table__row) { cursor: pointer; }
 </style>

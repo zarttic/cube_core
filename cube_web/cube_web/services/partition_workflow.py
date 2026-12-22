@@ -27,6 +27,7 @@ from cube_web.services.partition_contracts import (
     group_datasets,
     make_output_version,
     merge_planned_chunk_ids,
+    normalize_grid_topology_code,
     resolve_dataset_partition,
 )
 from cube_web.services.partition_dispatch_store import DURABLE_DISPATCH_PAYLOAD_KEY, PartitionDispatchQueueFull
@@ -1813,12 +1814,17 @@ def _merge_scene_rows(results: list[PartitionDatasetResult], field: str) -> tupl
             if field == "grid_cells":
                 identity = (
                     row.get("grid_type"), int(row.get("grid_level") or 0),
-                    row.get("topology_code"), row.get("space_code"),
+                    normalize_grid_topology_code(row.get("topology_code")),
+                    row.get("space_code"),
                 )
                 existing = rows.get(identity)
                 if existing is not None:
                     comparable = {key: value for key, value in row.items() if key not in {"output_id", "tile_count", "index_count"}}
                     prior = {key: value for key, value in existing.items() if key not in {"output_id", "tile_count", "index_count"}}
+                    comparable["grid_level"] = int(comparable.get("grid_level") or 0)
+                    prior["grid_level"] = int(prior.get("grid_level") or 0)
+                    comparable["topology_code"] = normalize_grid_topology_code(comparable.get("topology_code"))
+                    prior["topology_code"] = normalize_grid_topology_code(prior.get("topology_code"))
                     if comparable != prior:
                         raise ValueError(f"conflicting grid cell geometry across scenes: {identity}")
                     duplicates = True

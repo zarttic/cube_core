@@ -359,7 +359,9 @@ describe('DatasetDetailDrawer', () => {
     expect(wrapper.text()).toContain('数据');
     expect(wrapper.text()).toContain('剖分记录');
     expect(wrapper.text()).toContain('瓦片');
-    expect(wrapper.text()).toContain('时空编码');
+    expect(wrapper.text()).toContain('格网位置');
+    expect(wrapper.text()).toContain('瓦片文件');
+    expect(wrapper.text()).toContain('入库内容');
     expect(wrapper.text()).not.toContain('索引');
     expect(wrapper.text()).toContain('经纬度格网');
     expect(wrapper.text()).toContain('质检');

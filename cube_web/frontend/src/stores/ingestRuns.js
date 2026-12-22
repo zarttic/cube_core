@@ -7,7 +7,7 @@ import { createRequestScope } from '@/api/requestScope';
 
 export const useIngestRunsStore = defineStore('ingest-runs', () => {
   const filters = reactive({ keyword: '', datasetId: '', status: '', sortBy: 'created_at', sortOrder: 'desc' });
-  const pageState = reactive({ page: 1, pageSize: 20, total: 0 });
+  const pageState = reactive({ page: 1, pageSize: 10, total: 0 });
   const records = ref([]);
   const summary = ref({ run_count: 0, scene_count: 0, completed_scene_count: 0, failed_scene_count: 0 });
   const loading = ref(false);

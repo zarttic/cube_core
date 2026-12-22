@@ -4,6 +4,8 @@ const presentations = {
     queued: ['已排队', 'info'],
     running: ['运行中', 'primary'],
     retrying: ['重试中', 'primary'],
+    staging: ['生成中', 'primary'],
+    superseded: ['已被新结果替换', 'info'],
     succeeded: ['已完成', 'success'],
     completed: ['已完成', 'success'],
     partial_failure: ['部分失败', 'warning'],
@@ -20,6 +22,10 @@ const presentations = {
     partial_failure: ['部分失败', 'warning'],
     failed: ['失败', 'danger'],
     cancelled: ['已取消', 'info'],
+  },
+  tile: {
+    ready: ['已生成', 'success'],
+    failed: ['生成失败', 'danger'],
   },
   scene: {
     discovered: ['已发现', 'info'],
@@ -42,6 +48,9 @@ const presentations = {
     error: ['异常', 'danger'],
   },
   publication: {
+    pending: ['未发布', 'info'],
+    published: ['已发布', 'success'],
+    revoked: ['已撤回', 'info'],
     publishing: ['发布中', 'primary'],
     active: ['已发布', 'success'],
     withdrawing: ['撤回中', 'warning'],

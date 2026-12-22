@@ -215,9 +215,9 @@ def _load_snapshot(
                 "i.attributes->>'source_index' AS source_index,"
                 "i.attributes->>'metadata_json' AS metadata_json,"
                 "i.attributes->>'product_type' AS product_type,"
-                "CASE WHEN i.attributes->'satellite' IS NULL OR i.attributes->'observation_id' IS NULL"
-                " OR i.attributes->'xco2' IS NULL OR i.attributes->'center_lon' IS NULL"
-                " OR i.attributes->'center_lat' IS NULL"
+                "CASE WHEN (i.attributes->'satellite') IS NULL OR (i.attributes->'observation_id') IS NULL"
+                " OR (i.attributes->'xco2') IS NULL OR (i.attributes->'center_lon') IS NULL"
+                " OR (i.attributes->'center_lat') IS NULL"
                 " THEN CAST(i.attributes AS TEXT) ELSE NULL END AS attributes,"
             )
             index_lock = " FOR SHARE OF i,a,sb" if lock_for_remote_write else ""

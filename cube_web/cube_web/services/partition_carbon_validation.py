@@ -806,7 +806,7 @@ def validate_carbon_direct_output(
                 "t.grid_type IS DISTINCT FROM m.grid_type OR "
                 "t.grid_level IS DISTINCT FROM m.grid_level OR "
                 "t.space_code IS DISTINCT FROM m.space_code OR "
-                "COALESCE(t.topology_code,'') IS DISTINCT FROM COALESCE(m.topology_code,'') OR "
+                "t.topology_code IS DISTINCT FROM m.topology_code OR "
                 "t.time_bucket IS DISTINCT FROM m.time_bucket"
             )
             if kind == "indexes":
@@ -885,15 +885,15 @@ def validate_carbon_direct_output(
         assert_grid_cells_match_target(persisted=grid_cells_persisted)
 
         grid_keys_sql = (
-            f"(SELECT grid_type,grid_level,space_code,COALESCE(topology_code,'') AS topology_key "
-            f"FROM {temps['grid_cells']} GROUP BY grid_type,grid_level,space_code,COALESCE(topology_code,''))"
+            f"(SELECT grid_type,grid_level,space_code,topology_code AS topology_key "
+            f"FROM {temps['grid_cells']} GROUP BY grid_type,grid_level,space_code,topology_code)"
         )
         for kind in ("tiles", "indexes"):
             missing_cells = store._fetchall(
                 connection,
                 f"SELECT m.output_id FROM {temps['manifest']} m LEFT JOIN {grid_keys_sql} c "
                 "ON c.grid_type=m.grid_type AND c.grid_level=m.grid_level "
-                "AND c.space_code=m.space_code AND c.topology_key=COALESCE(m.topology_code,'') "
+                "AND c.space_code=m.space_code AND c.topology_key IS NOT DISTINCT FROM m.topology_code "
                 "WHERE m.kind=%s AND c.grid_type IS NULL LIMIT 5",
                 (kind,),
             )
@@ -919,7 +919,7 @@ def validate_carbon_direct_output(
             f"SELECT MIN(output_id) AS output_id FROM {temps['manifest']} "
             "WHERE kind IN ('tiles','indexes') "
             "GROUP BY source_asset_id,band_code,grid_type,grid_level,space_code,"
-            "COALESCE(topology_code,''),time_bucket "
+            "topology_code,time_bucket "
             "HAVING SUM(CASE WHEN kind='tiles' THEN 1 ELSE -1 END) <> 0 LIMIT 5",
         )
         if unmatched_pairs:
@@ -930,12 +930,12 @@ def validate_carbon_direct_output(
         mismatches = store._fetchall(
             connection,
             f"SELECT cell.output_id FROM {temps['grid_cells']} cell LEFT JOIN ("
-            "SELECT grid_type,grid_level,space_code,COALESCE(topology_code,'') AS topology_key,"
+            "SELECT grid_type,grid_level,space_code,topology_code AS topology_key,"
             "SUM(CASE WHEN kind='tiles' THEN 1 ELSE 0 END) AS tile_count,"
             "SUM(CASE WHEN kind='indexes' THEN 1 ELSE 0 END) AS index_count "
-            f"FROM {temps['manifest']} GROUP BY grid_type,grid_level,space_code,COALESCE(topology_code,'')) actual "
+            f"FROM {temps['manifest']} GROUP BY grid_type,grid_level,space_code,topology_code) actual "
             "ON actual.grid_type=cell.grid_type AND actual.grid_level=cell.grid_level "
-            "AND actual.space_code=cell.space_code AND actual.topology_key=COALESCE(cell.topology_code,'') "
+            "AND actual.space_code=cell.space_code AND actual.topology_key IS NOT DISTINCT FROM cell.topology_code "
             "WHERE cell.tile_count <> COALESCE(actual.tile_count,0) "
             "OR cell.index_count <> COALESCE(actual.index_count,0) LIMIT 5",
         )

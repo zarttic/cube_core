@@ -29,6 +29,7 @@ const props = defineProps({
   rerunning: Boolean,
   exportFilename: { type: String, default: '' },
   error: { type: String, default: '' },
+  showActions: { type: Boolean, default: true },
 });
 const emit = defineEmits(['close', 'retry-detail', 'tab-change', 'load-errors', 'error-page-change', 'error-page-size-change', 'export', 'rerun']);
 const title = computed(() => props.detail?.dataset_code ? `${props.detail.dataset_code} 质量详情` : '质量详情');
@@ -129,12 +130,12 @@ function rerun() {
         <el-descriptions-item label="质检耗时">{{ formatMetric(detail.metrics?.quality_elapsed_sec, ' 秒') }}</el-descriptions-item>
         <el-descriptions-item label="格网吞吐">{{ formatMetric(detail.metrics?.grid_throughput_per_sec, ' 格网/秒') }}</el-descriptions-item>
       </el-descriptions>
-      <div class="drawer-actions">
+      <div v-if="showActions" class="drawer-actions">
         <el-button :icon="RefreshOutline" :loading="rerunning" @click="rerun">立即重试</el-button>
         <el-button data-testid="quality-export-all" :icon="DownloadOutline" :loading="exporting" @click="emit('export', { format: 'csv', filtered: false })">导出全部 CSV</el-button>
         <el-button :icon="DownloadOutline" :loading="exporting" @click="emit('export', { format: 'json', filtered: false })">导出全部 JSON</el-button>
       </div>
-      <p v-if="exportFilename" class="export-name">已导出：{{ exportFilename }}</p>
+      <p v-if="showActions && exportFilename" class="export-name">已导出：{{ exportFilename }}</p>
 
       <el-tabs :model-value="activeTab" @tab-change="emit('tab-change', $event)">
         <el-tab-pane name="errors"><template #label><span data-testid="quality-detail-tab-errors">问题定位</span></template>
@@ -175,7 +176,7 @@ function rerun() {
             <el-form-item label="字段"><el-input v-model="errorFilters.field" clearable /></el-form-item>
             <el-form-item><el-button type="primary" :icon="SearchOutline" @click="emit('load-errors')">筛选</el-button><el-button @click="resetErrorFilters">重置</el-button></el-form-item>
           </el-form>
-          <div class="drawer-actions">
+          <div v-if="showActions" class="drawer-actions">
             <el-button data-testid="quality-export-filtered" :icon="DownloadOutline" :loading="exporting" @click="emit('export', { format: 'csv', filtered: true })">导出当前筛选结果 CSV</el-button>
             <el-button :icon="DownloadOutline" :loading="exporting" @click="emit('export', { format: 'json', filtered: true })">导出当前筛选结果 JSON</el-button>
           </div>

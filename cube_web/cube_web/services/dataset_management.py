@@ -1437,12 +1437,12 @@ class OpenGaussDatasetManagementRepository:
                                           WHERE t.dataset_id=g.dataset_id AND t.output_version=g.output_version
                                             AND t.grid_type=g.grid_type AND t.grid_level=g.grid_level
                                             AND t.space_code=g.space_code
-                                            AND COALESCE(t.topology_code,'')=COALESCE(g.topology_code,'')),
+                                            AND t.topology_code IS NOT DISTINCT FROM g.topology_code),
                              index_count=(SELECT count(*) FROM partition_indexes i
                                            WHERE i.dataset_id=g.dataset_id AND i.output_version=g.output_version
                                              AND i.grid_type=g.grid_type AND i.grid_level=g.grid_level
                                              AND i.space_code=g.space_code
-                                             AND COALESCE(i.topology_code,'')=COALESCE(g.topology_code,''))
+                                             AND i.topology_code IS NOT DISTINCT FROM g.topology_code)
                        WHERE g.dataset_id=%s AND g.output_version=%s AND g.grid_type=%s""",
                     (dataset_id, output_version, grid_type),
                 )
@@ -1454,14 +1454,14 @@ class OpenGaussDatasetManagementRepository:
                                 WHERE t.dataset_id=g.dataset_id AND t.output_version=g.output_version
                                   AND t.grid_type=g.grid_type AND t.grid_level=g.grid_level
                                   AND t.space_code=g.space_code
-                                  AND COALESCE(t.topology_code,'')=COALESCE(g.topology_code,'')
+                                  AND t.topology_code IS NOT DISTINCT FROM g.topology_code
                          )
                          AND NOT EXISTS (
                                SELECT 1 FROM partition_indexes i
                                 WHERE i.dataset_id=g.dataset_id AND i.output_version=g.output_version
                                   AND i.grid_type=g.grid_type AND i.grid_level=g.grid_level
                                   AND i.space_code=g.space_code
-                                  AND COALESCE(i.topology_code,'')=COALESCE(g.topology_code,'')
+                                  AND i.topology_code IS NOT DISTINCT FROM g.topology_code
                          )""",
                     (dataset_id, output_version, grid_type),
                 )
@@ -1861,11 +1861,12 @@ class OpenGaussDatasetManagementRepository:
             "bands": "SELECT sb.* FROM scene_bands sb JOIN scenes s ON s.scene_id=sb.scene_id WHERE s.dataset_id=%s ORDER BY sb.display_order,sb.scene_id,sb.asset_id,sb.band_code",
             "outputs": """
                 SELECT * FROM (
-                  SELECT o.output_version,'executor-' || md5(o.task_id) AS partition_run_id,NULL::text AS scene_id,o.status,
+                  SELECT o.output_version,'executor-' || md5(o.task_id) AS partition_run_id,NULL::text AS scene_id,NULL::text AS scene_key,o.status,
                          json_build_object('grid_type',o.grid_type,'grid_level',o.requested_grid_level,'partition_method',o.partition_method,'counts',o.counts::json)::jsonb AS details,
                          o.created_at,COALESCE(o.completed_at,o.failed_at) AS updated_at,'partition_output' AS source_kind
                     FROM partition_output_versions o JOIN datasets d ON d.dataset_id=o.dataset_id WHERE d.dataset_id=%s
-                  UNION ALL SELECT prs.output_version,prs.partition_run_id,prs.scene_id,prs.status,prs.grid_config,prs.created_at,prs.updated_at,'scene_partition' FROM partition_run_scenes prs WHERE prs.dataset_id=%s
+                  UNION ALL SELECT prs.output_version,prs.partition_run_id,prs.scene_id,s.scene_key,prs.status,prs.grid_config,prs.created_at,prs.updated_at,'scene_partition'
+                    FROM partition_run_scenes prs LEFT JOIN scenes s ON s.scene_id=prs.scene_id WHERE prs.dataset_id=%s
                 ) output_rows
                 ORDER BY created_at DESC, output_version, source_kind, partition_run_id, COALESCE(scene_id,'')
             """,
@@ -1886,7 +1887,8 @@ class OpenGaussDatasetManagementRepository:
             """,
             "tiles": """
                 SELECT t.output_id,t.output_version,t.source_asset_id,t.band_code,t.grid_type,t.grid_level,
-                       t.time_bucket,t.space_code,t.tile_uri,t.status,t.created_at,
+                       t.time_bucket,t.space_code,t.tile_uri,t.tile_kind,t.publication_status,t.status,t.created_at,
+                       b.band_name,b.unit AS band_unit,b.band_type,
                        st.st_code,qr.quality_run_id,qr.status AS quality_status,
                        'partition_tile' AS source_kind,NULL::jsonb AS provenance
                   FROM partition_tiles t
@@ -1912,6 +1914,8 @@ class OpenGaussDatasetManagementRepository:
                               q.quality_sequence DESC,q.created_at DESC,q.quality_run_id DESC
                      LIMIT 1
                   ) qr ON TRUE
+                  LEFT JOIN partition_dataset_bands b ON b.dataset_id=t.dataset_id
+                    AND b.source_asset_id=t.source_asset_id AND b.band_code=t.band_code
                   JOIN datasets d ON d.dataset_id=t.dataset_id WHERE d.dataset_id=%s
                 ORDER BY t.created_at DESC, t.output_id DESC
             """,
@@ -1924,7 +1928,24 @@ class OpenGaussDatasetManagementRepository:
                   JOIN datasets d ON d.dataset_id=i.dataset_id WHERE d.dataset_id=%s
                 ORDER BY i.created_at DESC, i.output_id DESC
             """,
-            "ingest-records": "SELECT irs.*,irs.provenance->>'quality_run_id' AS quality_run_id,ir.dataset_id,ir.status AS run_status,ir.requested_by FROM ingest_run_scenes irs JOIN ingest_runs ir ON ir.ingest_run_id=irs.ingest_run_id WHERE ir.dataset_id=%s ORDER BY irs.updated_at DESC,irs.ingest_run_id DESC,irs.scene_id DESC",
+            "ingest-records": """
+                SELECT irs.*,irs.provenance->>'quality_run_id' AS quality_run_id,ir.dataset_id,ir.status AS run_status,ir.requested_by,
+                       s.scene_key,
+                       COALESCE((
+                         SELECT json_agg(json_build_object(
+                           'band_unit_id',sb.band_unit_id,'band_code',sb.band_code,
+                           'band_name',sb.band_name,'band_type',sb.band_type,'unit',sb.unit
+                         ) ORDER BY sb.display_order,sb.band_code)
+                         FROM scene_bands sb
+                         WHERE sb.scene_id=irs.scene_id
+                           AND sb.band_unit_id IN (SELECT jsonb_array_elements_text(irs.band_unit_ids))
+                       ), '[]'::json) AS bands
+                  FROM ingest_run_scenes irs
+                  JOIN ingest_runs ir ON ir.ingest_run_id=irs.ingest_run_id
+                  LEFT JOIN scenes s ON s.scene_id=irs.scene_id
+                 WHERE ir.dataset_id=%s
+                 ORDER BY irs.updated_at DESC,irs.ingest_run_id DESC,irs.scene_id DESC
+            """,
             "quality": "SELECT q.* FROM partition_quality_runs q JOIN datasets d ON d.dataset_id=q.dataset_id WHERE d.dataset_id=%s ORDER BY q.created_at DESC,q.quality_sequence DESC,q.quality_run_id DESC",
             "publications": """
                 SELECT p.*,

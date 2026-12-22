@@ -220,7 +220,7 @@ async function openManualIngest(partitionRunId = '') {
       <el-form-item class="filter-action"><el-button native-type="submit" type="primary" :icon="SearchOutline">查询</el-button><el-button @click="resetFilters">重置</el-button></el-form-item>
     </el-form>
     <el-alert v-if="store.error" :title="store.error" type="error" :closable="false" show-icon />
-    <AppTable :data="store.records" :loading="store.loading" row-key="ingest_run_id" :page="store.pageState.page" :page-size="store.pageState.pageSize" :total="store.pageState.total" @current-change="setPage" @size-change="setPageSize" @row-click="(row) => store.openDetail(row.ingest_run_id).catch(() => {})">
+    <AppTable :data="store.records" :loading="store.loading" row-key="ingest_run_id" :page="store.pageState.page" :page-size="store.pageState.pageSize" :page-sizes="[10, 20, 50, 100]" :total="store.pageState.total" @current-change="setPage" @size-change="setPageSize" @row-click="(row) => store.openDetail(row.ingest_run_id).catch(() => {})">
       <el-table-column label="数据入库" min-width="260"><template #default="{ row }"><div class="run-cell"><strong :title="row.partition_batch_name || row.dataset_code || row.dataset_id">{{ row.partition_batch_name || row.dataset_code || row.dataset_id }}</strong><span :title="`${row.dataset_code || row.dataset_id} · ${row.ingest_run_id}`">{{ row.dataset_code || row.dataset_id }} · {{ row.ingest_run_id }}</span></div></template></el-table-column>
       <el-table-column prop="partition_run_id" label="剖分批次" min-width="180" show-overflow-tooltip />
       <el-table-column label="状态" width="115"><template #default="{ row }"><StatusTag domain="ingest" :value="row.status" size="small" /></template></el-table-column>
