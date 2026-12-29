@@ -7,10 +7,27 @@ import json
 from hashlib import sha256
 from typing import Any
 
+from cube_split import runtime_config
 
-def compress_logical_chunk(content: bytes) -> bytes:
+DEFAULT_LOGICAL_CHUNK_GZIP_LEVEL = 1
+
+
+def logical_chunk_gzip_level() -> int:
+    """Resolve deterministic gzip level (1..9) for logical chunk compression."""
+    raw = str(runtime_config.env_text("CUBE_LOGICAL_CHUNK_GZIP_LEVEL", "") or "").strip()
+    if not raw:
+        return DEFAULT_LOGICAL_CHUNK_GZIP_LEVEL
+    try:
+        level = int(raw)
+    except ValueError:
+        return DEFAULT_LOGICAL_CHUNK_GZIP_LEVEL
+    return min(9, max(1, level))
+
+
+def compress_logical_chunk(content: bytes, *, compresslevel: int | None = None) -> bytes:
     """Compress chunk rows deterministically so retries remain idempotent."""
-    return gzip.compress(content, mtime=0)
+    level = logical_chunk_gzip_level() if compresslevel is None else min(9, max(1, int(compresslevel)))
+    return gzip.compress(content, compresslevel=level, mtime=0)
 
 
 def serialize_logical_chunk_rows(rows: list[dict[str, Any]]) -> bytes:

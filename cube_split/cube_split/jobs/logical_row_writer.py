@@ -14,12 +14,12 @@ How duplicates are handled
 --------------------------
 ``openGauss`` has no ``INSERT ... ON CONFLICT`` (verified on 7.0.0-RC1 and
 7.0.0-RC3: ``syntax error at or near "CONFLICT"``), and adjacent shards can emit
-the same boundary cell.  Each chunk is therefore ``COPY``ed into a session-local
-TEMP table and merged with one ``INSERT ... SELECT ... WHERE NOT EXISTS`` per
-target table.  A concurrent duplicate can still raise a unique violation between
-the anti-join and the insert, so the merge retries; the retry is cheap because the
-anti-join then sees the winning row.  Measured conflict rate with 10% injected
-duplicate keys: 2 retries out of 360k rows.
+the same boundary cell.  Each kind first attempts an optimistic direct ``COPY``
+into the target table inside a savepoint so non-conflicting chunks avoid the
+per-chunk ``CREATE TEMP TABLE`` + anti-join ``INSERT`` overhead.  If a
+``UniqueViolation`` occurs (boundary cell overlap or retry replay), the savepoint
+rolls back and falls back to a session-local TEMP table merged with
+``INSERT ... SELECT ... WHERE NOT EXISTS`` with bounded retries.
 """
 
 from __future__ import annotations
@@ -153,6 +153,53 @@ def merge_temp_table(
     return 0
 
 
+def _write_kind_rows(
+    cursor: Any,
+    connection: Any,
+    *,
+    kind: str,
+    table: str,
+    columns: tuple[str, ...],
+    values: list[tuple[Any, ...]],
+    max_attempts: int = DEFAULT_MAX_ATTEMPTS,
+) -> int:
+    """Optimistically COPY directly into ``table``, falling back to TEMP merge on conflict."""
+    names = ", ".join(columns)
+    savepoint = f"logical_direct_{kind}"
+    cursor.execute(f"SAVEPOINT {savepoint}")
+    try:
+        with cursor.copy(f"COPY {table} ({names}) FROM STDIN") as copy:
+            for value in values:
+                copy.write_row(value)
+        cursor.execute(f"RELEASE SAVEPOINT {savepoint}")
+        return len(values)
+    except UniqueViolation:
+        cursor.execute(f"ROLLBACK TO SAVEPOINT {savepoint}")
+        cursor.execute(f"RELEASE SAVEPOINT {savepoint}")
+        temp_table = f"tmp_chunk_{kind}"
+        cursor.execute(
+            f"CREATE TEMP TABLE {temp_table} AS SELECT {names} FROM {table} WHERE 1 = 0"
+        )
+        with cursor.copy(f"COPY {temp_table} ({names}) FROM STDIN") as copy:
+            for value in values:
+                copy.write_row(value)
+        return merge_temp_table(
+            cursor,
+            connection,
+            table=table,
+            columns=columns,
+            temp_table=temp_table,
+            max_attempts=max_attempts,
+        )
+    except Exception:
+        try:
+            cursor.execute(f"ROLLBACK TO SAVEPOINT {savepoint}")
+            cursor.execute(f"RELEASE SAVEPOINT {savepoint}")
+        except Exception:
+            pass
+        raise
+
+
 def write_chunk_rows(
     *,
     dsn: str,
@@ -173,7 +220,8 @@ def write_chunk_rows(
 
     with psycopg.connect(dsn, client_encoding="UTF8") as connection:
         # One transaction holds the shared version-row lock until all target rows
-        # commit; merge retries use savepoints so the TEMP table survives them.
+        # commit; direct COPY and fallback merge retries use savepoints so the
+        # transaction and lock stay alive on UniqueViolation.
         connection.autocommit = False
         with connection.cursor() as cursor:
             check_business_status(
@@ -189,18 +237,15 @@ def write_chunk_rows(
                 if not chunk_rows:
                     continue
                 table, columns = TARGET_COLUMNS[kind]
-                names = ", ".join(columns)
-                temp_table = f"tmp_chunk_{kind}"
-                cursor.execute(
-                    f"CREATE TEMP TABLE {temp_table} AS SELECT {names} FROM {table} WHERE 1 = 0"
-                )
                 values = [row_values(kind, row, dataset_id, output_version) for row in chunk_rows.values()]
-                with cursor.copy(f"COPY {temp_table} ({names}) FROM STDIN") as copy:
-                    for value in values:
-                        copy.write_row(value)
-                inserted[kind] = merge_temp_table(
-                    cursor, connection, table=table, columns=columns,
-                    temp_table=temp_table, max_attempts=max_attempts,
+                inserted[kind] = _write_kind_rows(
+                    cursor,
+                    connection,
+                    kind=kind,
+                    table=table,
+                    columns=columns,
+                    values=values,
+                    max_attempts=max_attempts,
                 )
         connection.commit()
     return inserted
