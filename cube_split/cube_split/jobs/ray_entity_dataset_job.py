@@ -698,6 +698,7 @@ def _write_entity_tile_band(
     source_band_index: int,
     block_pixels: int,
     timing: TimingRecorder | None = None,
+    geometry_inside: Any | None = None,
 ) -> None:
     """Write one entity band with its combined source and geometry mask."""
     import numpy as np
@@ -709,19 +710,19 @@ def _write_entity_tile_band(
     all_valid_flags = {MaskFlags.all_valid}
     nodata_flags = {MaskFlags.nodata}
     width, height = int(dest_window.width), int(dest_window.height)
-    use_full_geometry_mask = width * height <= _ENTITY_GEOMETRY_MASK_PIXEL_BUDGET
-    geometry_inside = None
-    if use_full_geometry_mask:
-        geometry_started = perf_counter()
-        geometry_inside = geometry_mask(
-            [geometry],
-            out_shape=(height, width),
-            transform=source.window_transform(dest_window),
-            invert=True,
-        )
-        _record_entity_phase(timing, "entity.tile_geometry", geometry_started)
-    elif timing is not None:
-        timing.add_counter("entity.tile_geometry_block_fallback_count")
+    if geometry_inside is None:
+        use_full_geometry_mask = width * height <= _ENTITY_GEOMETRY_MASK_PIXEL_BUDGET
+        if use_full_geometry_mask:
+            geometry_started = perf_counter()
+            geometry_inside = geometry_mask(
+                [geometry],
+                out_shape=(height, width),
+                transform=source.window_transform(dest_window),
+                invert=True,
+            )
+            _record_entity_phase(timing, "entity.tile_geometry", geometry_started)
+        elif timing is not None:
+            timing.add_counter("entity.tile_geometry_block_fallback_count")
     for block in _entity_tile_blocks(source, dest_window, source_band_index, block_pixels):
         source_window = Window(
             dest_window.col_off + block.col_off,
@@ -798,6 +799,7 @@ def _stream_entity_tile(
     path: Path,
     block_pixels: int,
     timing: TimingRecorder | None = None,
+    geometry_inside: Any | None = None,
 ) -> Path:
     """Write one entity tile band through bounded read blocks."""
     import rasterio
@@ -819,6 +821,7 @@ def _stream_entity_tile(
                         source_band_index=source_band_index,
                         block_pixels=block_pixels,
                         timing=timing,
+                        geometry_inside=geometry_inside,
                     )
                 finally:
                     close_started = perf_counter()
@@ -839,6 +842,7 @@ def _encode_entity_tile(
     profile: dict[str, Any],
     block_pixels: int,
     timing: TimingRecorder | None = None,
+    geometry_inside: Any | None = None,
 ) -> bytes:
     """Encode one small entity tile band as a single-file in-memory GeoTIFF."""
     import rasterio
@@ -861,6 +865,7 @@ def _encode_entity_tile(
                             source_band_index=source_band_index,
                             block_pixels=block_pixels,
                             timing=timing,
+                            geometry_inside=geometry_inside,
                         )
                     finally:
                         close_started = perf_counter()
@@ -1443,7 +1448,13 @@ def _execute_raster_dataset(value: dict[str, Any]) -> dict[str, Any]:
             raise ValueError("source COG checksum does not match the strict loader contract")
         with timing.phase("source.raster_open", compute=True):
             source = rasterio.open(local_path)
-        with source:
+        configured_upload_workers = max(1, int(value.get("entity_upload_workers") or 1))
+        upload_pool_ctx = (
+            ThreadPoolExecutor(max_workers=configured_upload_workers, thread_name_prefix="cube-entity-tile")
+            if entity and configured_upload_workers > 1
+            else nullcontext(None)
+        )
+        with source, upload_pool_ctx as entity_upload_pool:
             bounds = source.bounds
             if source.crs and str(source.crs).upper() != "EPSG:4326":
                 with timing.compute_interval():
@@ -1582,6 +1593,17 @@ def _execute_raster_dataset(value: dict[str, Any]) -> dict[str, Any]:
                     timing.add_counter("entity_tile_pixel_count", width * height)
                     if stream_tile:
                         timing.add_counter("entity_tile_stream_count")
+                    shared_geometry_inside = None
+                    if len(band_records) > 1 and width * height <= _ENTITY_GEOMETRY_MASK_PIXEL_BUDGET:
+                        from rasterio.features import geometry_mask
+
+                        with timing.phase("entity.tile_geometry", compute=True):
+                            shared_geometry_inside = geometry_mask(
+                                [geometry],
+                                out_shape=(height, width),
+                                transform=source.window_transform(dest_window),
+                                invert=True,
+                            )
                     pending_tile_uploads: list[tuple[dict[str, Any], dict[str, Any], bytes | Path, str, str, int, int]] = []
                     staged_paths: list[Path] = []
                     try:
@@ -1599,6 +1621,7 @@ def _execute_raster_dataset(value: dict[str, Any]) -> dict[str, Any]:
                                         path=_entity_tile_tmp_dir() / f"{tile['output_id']}.tif",
                                         block_pixels=block_pixels,
                                         timing=timing,
+                                        geometry_inside=shared_geometry_inside,
                                     )
                                 staged_paths.append(payload)
                                 with timing.phase("entity.tile_checksum"):
@@ -1613,6 +1636,7 @@ def _execute_raster_dataset(value: dict[str, Any]) -> dict[str, Any]:
                                         profile=source.profile,
                                         block_pixels=block_pixels,
                                         timing=timing,
+                                        geometry_inside=shared_geometry_inside,
                                     )
                                 with timing.phase("entity.tile_checksum"):
                                     checksum = sha256(payload).hexdigest()
@@ -1628,12 +1652,11 @@ def _execute_raster_dataset(value: dict[str, Any]) -> dict[str, Any]:
                             for _tile, _index, payload, checksum, object_key, _width, _height in pending_tile_uploads
                         ]
                         persist = persist_entity_tile_path if stream_tile else persist_entity_tile
-                        if upload_workers == 1:
+                        if upload_workers == 1 or entity_upload_pool is None:
                             persisted = [persist(item) for item in upload_items]
                         else:
-                            with ThreadPoolExecutor(max_workers=upload_workers, thread_name_prefix="cube-entity-tile") as pool:
-                                futures = [pool.submit(persist, item) for item in upload_items]
-                                persisted = [future.result() for future in futures]
+                            futures = [entity_upload_pool.submit(persist, item) for item in upload_items]
+                            persisted = [future.result() for future in futures]
                         for item, result in zip(pending_tile_uploads, persisted, strict=True):
                             tile, index, payload, checksum, object_key, width, height = item
                             tile_uri, stat_elapsed, upload_elapsed = result
