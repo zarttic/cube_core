@@ -16,6 +16,7 @@ from cube_web.services.partition_chunk_validation import (
     normalize_planned_chunk_ids,
     validate_planned_chunk_descriptors,
     verify_chunk_object,
+    verify_chunk_object_stat,
 )
 
 
@@ -168,3 +169,43 @@ def test_iter_chunk_records_handles_gzip_split_across_reads() -> None:
     records = list(iter_chunk_records(client, descriptor, bucket="cube", dataset_id="dataset-a", output_version="v1"))
 
     assert [record["row"]["output_id"] for record in records] == ["cell-a", "index-a", "tile-a"]
+
+
+def test_verify_chunk_object_stat_checks_size_and_metadata_without_download() -> None:
+    from types import SimpleNamespace
+
+    body = _chunk_bytes(_rows())
+    descriptor = _descriptor("v1", body, {"grid_cells": 1, "tiles": 1, "indexes": 1})
+    key = "partition/dataset-a/versions/v1/logical-chunks/chunk-a.jsonl.gz"
+
+    class _StatMinio:
+        def __init__(self, stats: dict[str, SimpleNamespace]) -> None:
+            self.stats = stats
+
+        def stat_object(self, bucket: str, object_key: str) -> SimpleNamespace:
+            assert bucket == "cube"
+            if object_key not in self.stats:
+                raise FileNotFoundError(object_key)
+            return self.stats[object_key]
+
+        def get_object(self, *_args, **_kwargs):
+            raise AssertionError("stat verification must not download the chunk object")
+
+    client = _StatMinio({
+        key: SimpleNamespace(size=len(body), metadata={"x-amz-meta-checksum-sha256": descriptor["checksum"]})
+    })
+    verify_chunk_object_stat(client, descriptor, bucket="cube", dataset_id="dataset-a", output_version="v1")
+
+    bad_size = _StatMinio({key: SimpleNamespace(size=len(body) + 1, metadata={})})
+    with pytest.raises(LogicalChunkValidationError, match="size mismatch"):
+        verify_chunk_object_stat(bad_size, descriptor, bucket="cube", dataset_id="dataset-a", output_version="v1")
+
+    bad_sha = _StatMinio({
+        key: SimpleNamespace(size=len(body), metadata={"x-amz-meta-checksum-sha256": "0" * 64})
+    })
+    with pytest.raises(LogicalChunkValidationError, match="sha256 mismatch"):
+        verify_chunk_object_stat(bad_sha, descriptor, bucket="cube", dataset_id="dataset-a", output_version="v1")
+
+    empty_client = _StatMinio({})
+    with pytest.raises(LogicalChunkValidationError, match="object is missing"):
+        verify_chunk_object_stat(empty_client, descriptor, bucket="cube", dataset_id="dataset-a", output_version="v1")

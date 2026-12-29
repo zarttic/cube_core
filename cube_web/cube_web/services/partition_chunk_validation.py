@@ -211,6 +211,61 @@ def iter_chunk_records(
                 pass
 
 
+def verify_chunk_object_stat(
+    client: Any,
+    descriptor: dict[str, Any],
+    *,
+    bucket: str,
+    dataset_id: str,
+    output_version: str,
+) -> None:
+    """Verify an immutable logical chunk via object stat metadata without downloading."""
+    chunk_id = str(descriptor.get("chunk_id") or "")
+    if not chunk_id:
+        raise LogicalChunkValidationError("chunk descriptor is missing chunk_id")
+    checksum = str(descriptor.get("checksum") or "")
+    if len(checksum) != 64 or any(char not in hexdigits for char in checksum):
+        raise LogicalChunkValidationError(f"logical chunk checksum is invalid: {chunk_id}")
+    try:
+        expected_size = int(descriptor.get("byte_size"))
+    except (TypeError, ValueError) as exc:
+        raise LogicalChunkValidationError(f"logical chunk byte_size is invalid: {chunk_id}") from exc
+    if expected_size < 0:
+        raise LogicalChunkValidationError(f"logical chunk byte_size is invalid: {chunk_id}")
+    object_bucket, key = chunk_location(
+        descriptor,
+        bucket=bucket,
+        dataset_id=dataset_id,
+        output_version=output_version,
+    )
+    try:
+        stat = client.stat_object(object_bucket, key)
+    except Exception as exc:
+        raise LogicalChunkValidationError(f"logical chunk object is missing: {chunk_id}") from exc
+    actual_size = getattr(stat, "size", None)
+    if actual_size is None or int(actual_size) != expected_size:
+        raise LogicalChunkValidationError(
+            f"logical chunk size mismatch: {chunk_id} ({actual_size} != {expected_size})"
+        )
+    raw_metadata = getattr(stat, "metadata", None) or {}
+    normalized = {str(k).lower(): str(v) for k, v in raw_metadata.items()}
+    meta_checksum = normalized.get("x-amz-meta-checksum-sha256") or normalized.get("checksum-sha256")
+    if meta_checksum is not None and meta_checksum != checksum:
+        raise LogicalChunkValidationError(f"logical chunk sha256 mismatch: {chunk_id}")
+
+
+def _use_fast_stat_verify(client: Any) -> bool:
+    if not callable(getattr(client, "stat_object", None)):
+        return False
+    from cube_split import runtime_config
+    from cube_split.jobs.ray_logical_chunk_job import logical_chunk_persist_mode
+
+    mode = str(runtime_config.env_text("CUBE_LOGICAL_CHUNK_VERIFY_MODE", "") or "").strip().lower()
+    if mode == "full":
+        return False
+    return logical_chunk_persist_mode() == "direct"
+
+
 def verify_chunk_object(
     client: Any,
     descriptor: dict[str, Any],
@@ -220,6 +275,19 @@ def verify_chunk_object(
     output_version: str,
 ) -> dict[str, int]:
     chunk_id = str(descriptor.get("chunk_id") or "")
+    expected = {
+        kind: int(descriptor.get(field) or 0)
+        for kind, field in CHUNK_COUNT_FIELDS.items()
+    }
+    if _use_fast_stat_verify(client):
+        verify_chunk_object_stat(
+            client,
+            descriptor,
+            bucket=bucket,
+            dataset_id=dataset_id,
+            output_version=output_version,
+        )
+        return expected
     counts = {kind: 0 for kind in LOGICAL_CHUNK_KINDS}
     for record in iter_chunk_records(
         client,
@@ -229,10 +297,6 @@ def verify_chunk_object(
         output_version=output_version,
     ):
         counts[str(record["kind"])] += 1
-    expected = {
-        kind: int(descriptor.get(field) or 0)
-        for kind, field in CHUNK_COUNT_FIELDS.items()
-    }
     if counts != expected:
         raise LogicalChunkValidationError(f"logical chunk row counts do not match manifest: {chunk_id}")
     return counts
