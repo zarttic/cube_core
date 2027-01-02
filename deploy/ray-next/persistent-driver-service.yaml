@@ -1,0 +1,18 @@
+apiVersion: v1
+kind: Service
+metadata:
+  name: cube-ray-next-persistent-driver
+  namespace: cube
+  labels:
+    app: cube-ray-next-persistent-driver
+    app.kubernetes.io/part-of: cube
+spec:
+  type: ClusterIP
+  selector:
+    ray.io/cluster: cube-ray-next
+    ray.io/node-type: head
+  ports:
+    - name: http
+      port: 18446
+      targetPort: 18446
+      protocol: TCP
