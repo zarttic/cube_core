@@ -10,7 +10,7 @@ import os
 import shutil
 import threading
 import time
-from collections import defaultdict
+from collections import OrderedDict, defaultdict
 from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass
 from datetime import UTC, datetime
@@ -79,6 +79,19 @@ def _minio_options(options: dict[str, Any] | None = None) -> dict[str, Any]:
     }
 
 
+_MINIO_CLIENT_CACHE: OrderedDict[tuple[int, str, str, str, bool], tuple[Any, Any]] = OrderedDict()
+_MINIO_CLIENT_CACHE_LOCK = threading.Lock()
+_MINIO_CLIENT_CACHE_MAX_SIZE = 16
+
+
+def _ensure_gdal_cachemax(default_mb: str = "128") -> None:
+    """Keep GDAL's block cache bounded inside containerized workers."""
+    os.environ.setdefault("GDAL_CACHEMAX", default_mb)
+
+
+_ensure_gdal_cachemax()
+
+
 def _minio_client(options: dict[str, Any] | None = None):
     try:
         from minio import Minio
@@ -88,12 +101,29 @@ def _minio_client(options: dict[str, Any] | None = None):
     cfg = _minio_options(options)
     if not cfg["endpoint"] or not cfg["access_key"] or not cfg["secret_key"]:
         raise ValueError("MinIO endpoint/access-key/secret-key are required")
-    return Minio(
-        endpoint=cfg["endpoint"],
-        access_key=cfg["access_key"],
-        secret_key=cfg["secret_key"],
-        secure=bool(cfg["secure"]),
+    key = (
+        id(Minio),
+        cfg["endpoint"],
+        cfg["access_key"],
+        cfg["secret_key"],
+        bool(cfg["secure"]),
     )
+    with _MINIO_CLIENT_CACHE_LOCK:
+        cached = _MINIO_CLIENT_CACHE.get(key)
+        if cached is not None and cached[0] is Minio:
+            _MINIO_CLIENT_CACHE.move_to_end(key)
+            return cached[1]
+        client = Minio(
+            endpoint=cfg["endpoint"],
+            access_key=cfg["access_key"],
+            secret_key=cfg["secret_key"],
+            secure=bool(cfg["secure"]),
+        )
+        _MINIO_CLIENT_CACHE[key] = (Minio, client)
+        _MINIO_CLIENT_CACHE.move_to_end(key)
+        while len(_MINIO_CLIENT_CACHE) > _MINIO_CLIENT_CACHE_MAX_SIZE:
+            _MINIO_CLIENT_CACHE.popitem(last=False)
+        return client
 
 
 def _clear_source_cache(cache_dir: Path) -> None:
@@ -104,9 +134,24 @@ def _clear_source_cache(cache_dir: Path) -> None:
     shutil.rmtree(resolved, ignore_errors=True)
 
 
-_SOURCE_CACHE_LOCAL_LOCKS: dict[str, threading.Lock] = {}
+_SOURCE_CACHE_LOCAL_LOCKS: OrderedDict[str, threading.Lock] = OrderedDict()
 _SOURCE_CACHE_LOCAL_LOCKS_GUARD = threading.Lock()
+_SOURCE_CACHE_LOCAL_LOCKS_MAX_SIZE = 2048
 _DOWNLOAD_INTERVAL_OBSERVER_OPTION = "_source_download_interval_observer"
+DEFAULT_SOURCE_CACHE_MAX_BYTES = 8 * 1024 * 1024 * 1024
+_SOURCE_CACHE_MTIME_TOUCH_INTERVAL_SECONDS = 60.0
+
+
+def _source_cache_max_bytes() -> int:
+    raw = os.environ.get("CUBE_SOURCE_CACHE_MAX_BYTES", "")
+    text = str(raw).strip()
+    if not text:
+        return DEFAULT_SOURCE_CACHE_MAX_BYTES
+    try:
+        value = int(text)
+    except ValueError:
+        return DEFAULT_SOURCE_CACHE_MAX_BYTES
+    return max(0, value)
 
 
 def _source_cache_local_lock(path: Path) -> threading.Lock:
@@ -114,10 +159,149 @@ def _source_cache_local_lock(path: Path) -> threading.Lock:
     key = str(path)
     with _SOURCE_CACHE_LOCAL_LOCKS_GUARD:
         lock = _SOURCE_CACHE_LOCAL_LOCKS.get(key)
-        if lock is None:
-            lock = threading.Lock()
-            _SOURCE_CACHE_LOCAL_LOCKS[key] = lock
+        if lock is not None:
+            _SOURCE_CACHE_LOCAL_LOCKS.move_to_end(key)
+            return lock
+        if len(_SOURCE_CACHE_LOCAL_LOCKS) > _SOURCE_CACHE_LOCAL_LOCKS_MAX_SIZE:
+            prune_target = _SOURCE_CACHE_LOCAL_LOCKS_MAX_SIZE // 2
+            for existing_key, existing_lock in list(_SOURCE_CACHE_LOCAL_LOCKS.items()):
+                if len(_SOURCE_CACHE_LOCAL_LOCKS) <= prune_target:
+                    break
+                if not existing_lock.locked():
+                    del _SOURCE_CACHE_LOCAL_LOCKS[existing_key]
+        lock = threading.Lock()
+        _SOURCE_CACHE_LOCAL_LOCKS[key] = lock
         return lock
+
+
+def _evict_source_cache_if_needed(
+    cache_dir: Path,
+    *,
+    max_bytes: int | None = None,
+    protected_paths: set[Path] | None = None,
+) -> int:
+    """Evict oldest unlocked cached files down to 75% of max_bytes when over cap."""
+    cap = _source_cache_max_bytes() if max_bytes is None else max(0, int(max_bytes))
+    if cap <= 0:
+        return 0
+    try:
+        resolved = cache_dir.expanduser().resolve()
+    except OSError:
+        return 0
+    if "cube_split_source_cache" not in resolved.parts or resolved in {Path("/"), Path("/tmp")}:
+        return 0
+    low_watermark = int(cap * 0.75)
+    protected: set[Path] = set()
+    for p in protected_paths or ():
+        try:
+            protected.add(p.expanduser().resolve())
+        except OSError:
+            pass
+    candidates: list[tuple[int, int, Path]] = []
+    total_bytes = 0
+    try:
+        for root, _dirs, files in os.walk(resolved):
+            root_path = Path(root)
+            for name in files:
+                if name.endswith((".lock", ".part", ".tmp")):
+                    continue
+                entry = root_path / name
+                try:
+                    if entry.is_symlink():
+                        continue
+                    st = entry.stat()
+                except OSError:
+                    continue
+                total_bytes += int(st.st_size)
+                if not name.endswith(".identity"):
+                    candidates.append((int(st.st_mtime_ns), int(st.st_size), entry))
+    except OSError:
+        return 0
+    if total_bytes <= cap:
+        return 0
+    candidates.sort(key=lambda item: (item[0], str(item[2])))
+    cache_lock_path = cache_dir.parent / f".{cache_dir.name}.cache.lock"
+    evicted = 0
+    for _mtime_ns, file_size, candidate in candidates:
+        if total_bytes <= low_watermark:
+            break
+        try:
+            resolved_candidate = candidate.resolve()
+        except OSError:
+            continue
+        if resolved_candidate in protected:
+            continue
+        lock_path = _cache_lock_path_for_target(candidate)
+        local_lock = _source_cache_local_lock(lock_path)
+        if not local_lock.acquire(blocking=False):
+            continue
+        try:
+            try:
+                lock_path.parent.mkdir(parents=True, exist_ok=True)
+                lock_fh = lock_path.open("a+")
+            except OSError:
+                continue
+            try:
+                try:
+                    fcntl.flock(lock_fh.fileno(), fcntl.LOCK_EX | fcntl.LOCK_NB)
+                except OSError:
+                    continue
+                try:
+                    try:
+                        cache_lock_fh = cache_lock_path.open("a+")
+                    except OSError:
+                        continue
+                    try:
+                        try:
+                            fcntl.flock(cache_lock_fh.fileno(), fcntl.LOCK_SH | fcntl.LOCK_NB)
+                        except OSError:
+                            continue
+                        try:
+                            sidecar = _identity_sidecar_path(candidate)
+                            sidecar_size = 0
+                            try:
+                                sidecar_size = int(sidecar.stat().st_size)
+                            except OSError:
+                                pass
+                            try:
+                                current_stat = candidate.stat()
+                                if int(current_stat.st_mtime_ns) > _mtime_ns:
+                                    continue
+                                actual_size = int(current_stat.st_size)
+                            except OSError:
+                                actual_size = file_size
+                            try:
+                                candidate.unlink(missing_ok=True)
+                                evicted += 1
+                                total_bytes = max(0, total_bytes - actual_size)
+                            except OSError:
+                                continue
+                            try:
+                                sidecar.unlink(missing_ok=True)
+                                total_bytes = max(0, total_bytes - sidecar_size)
+                            except OSError:
+                                pass
+                            try:
+                                candidate.parent.rmdir()
+                            except OSError:
+                                pass
+                        finally:
+                            try:
+                                fcntl.flock(cache_lock_fh.fileno(), fcntl.LOCK_UN)
+                            except OSError:
+                                pass
+                    finally:
+                        cache_lock_fh.close()
+                finally:
+                    try:
+                        fcntl.flock(lock_fh.fileno(), fcntl.LOCK_UN)
+                    except OSError:
+                        pass
+            finally:
+                lock_fh.close()
+        finally:
+            local_lock.release()
+    return evicted
 
 
 DEFAULT_SOURCE_CACHE_RANGE_THRESHOLD_BYTES = 8 * 1024 * 1024
@@ -323,6 +507,21 @@ def cache_source_cog(
                             local=local_ref,
                             stat=current_stat,
                         )
+            if cache_hit:
+                # Throttled LRU touch: update sidecar stat fingerprint in
+                # lockstep so subsequent stat-based hits stay valid.
+                try:
+                    target_stat = target.stat()
+                    if time.time() - target_stat.st_mtime > _SOURCE_CACHE_MTIME_TOUCH_INTERVAL_SECONDS:
+                        os.utime(target, None)
+                        _write_identity_sidecar(
+                            target,
+                            remote=remote_identity,
+                            local=local_ref,
+                            stat=_local_stat_identity(target),
+                        )
+                except OSError:
+                    pass
             if not cache_hit:
                 target.unlink(missing_ok=True)
                 _identity_sidecar_path(target).unlink(missing_ok=True)
@@ -371,6 +570,11 @@ def cache_source_cog(
             # unlink a lock file that is still held by a completed operation.
             fcntl.flock(lock.fileno(), fcntl.LOCK_UN)
             fcntl.flock(cache_lock.fileno(), fcntl.LOCK_UN)
+    if not cache_hit:
+        _evict_source_cache_if_needed(
+            cache_dir,
+            protected_paths={target, _identity_sidecar_path(target)},
+        )
     if metrics is not None:
         metrics.update({
             "cache_hit": cache_hit,
@@ -1012,6 +1216,7 @@ def process_partition(rows: Iterator[Any], time_granularity: str, include_sample
             if open_path != row.asset_path:
                 if open_ds is not None:
                     open_ds.close()
+                _ensure_gdal_cachemax()
                 local_asset_path = resolve_asset_source_path(row.asset_path)
                 open_ds = rasterio.open(local_asset_path)
                 open_path = row.asset_path

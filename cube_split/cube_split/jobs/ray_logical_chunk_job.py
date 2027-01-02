@@ -37,6 +37,7 @@ from cube_split.jobs.logical_cover import (
     bucket_minimal_cells_by_chunk,
     cell_geometry_geojson,
     cell_key,
+    storage_cell_geometry_geojson,
     cell_owner_point,
     cell_record,
     normalize_cover_mode,
@@ -483,6 +484,7 @@ def _plan_logical_chunk(value: dict[str, Any]) -> dict[str, Any]:
     cells: dict[tuple[str, int, str | None], dict[str, Any]] = {}
     rows: list[dict[str, Any]] = []
     geometry_cache: dict[tuple[str, int, str | None], dict[str, Any]] = {}
+    storage_geometry_cache: dict[tuple[str, int, str | None], dict[str, Any]] = {}
     shape_cache: dict[tuple[str, int, str | None], Any] = {}
     owner_point_cache: dict[tuple[str, int, str | None], tuple[float, float]] = {}
     contain_cache: dict[tuple[str, int, str | None], bool] = {}
@@ -491,7 +493,7 @@ def _plan_logical_chunk(value: dict[str, Any]) -> dict[str, Any]:
         key = cell_key(cell)
         if key in cells:
             return
-        cell_geometry = cell_geometry_geojson(sdk, cell, grid_type, geometry_cache)
+        cell_geometry = storage_cell_geometry_geojson(sdk, cell, grid_type, storage_geometry_cache)
         topology_code = getattr(cell, "topology_code", None)
         cells[key] = {
             "output_id": logical_output_id(
@@ -736,7 +738,9 @@ def run_logical_chunk_jobs(
             logger.info("ray.initialized address=%s chunks=%s", payloads[0]["ray_address"] or "auto", len(payloads))
     else:
         driver_timing.add_counter("ray_init_reused")
-    plan_chunk = ray.remote(_plan_logical_chunk)
+    from cube_split.jobs.ray_entity_dataset_job import _cached_remote
+
+    plan_chunk = _cached_remote(ray, _plan_logical_chunk)
     queued = deque(range(len(payloads)))
     task_values = [iter(_logical_task_values(payload)) for payload in payloads]
     planned_ids: list[list[str]] = [[] for _ in payloads]

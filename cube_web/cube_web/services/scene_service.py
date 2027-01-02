@@ -347,7 +347,12 @@ class SceneDomainService:
             try:
                 local_path = Path(resolve_asset_source_path(
                     candidate["source_uri"],
-                    {"source_cache_dir": "/tmp/cube_split_source_cache/preview"},
+                    {
+                        "source_cache_dir": str(
+                            Path(runtime_config.env_text("CUBE_SOURCE_CACHE_DIR") or "/tmp/cube_split_source_cache")
+                            / "preview"
+                        )
+                    },
                 ))
                 observations = load_observations_from_file(
                     local_path,

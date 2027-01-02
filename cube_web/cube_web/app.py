@@ -97,6 +97,16 @@ def create_app() -> FastAPI:
             deletion_runtime.stop()
             if quality_runtime is not None:
                 quality_runtime.stop()
+            try:
+                partition_service.shutdown()
+            except Exception as exc:
+                logger.warning("Skipping partition executor shutdown error: %s", exc)
+            try:
+                from cube_web.services.db_pool import _PostgresPool
+
+                _PostgresPool.close_all()
+            except Exception as exc:
+                logger.warning("Skipping database pool shutdown error: %s", exc)
             logger.info("web.shutdown")
 
     web_app = FastAPI(title="cube-web", lifespan=lifespan)

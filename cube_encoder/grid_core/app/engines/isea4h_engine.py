@@ -5,8 +5,10 @@ No H3 or DGGRID imports at runtime.
 """
 from __future__ import annotations
 
-from collections import deque
+from collections import OrderedDict, deque
 from collections.abc import Iterator
+import os
+import threading
 
 from shapely import affinity
 from shapely.geometry import Polygon, box, mapping
@@ -35,7 +37,20 @@ _LEVEL_MAX = 15
 _GRID_TYPE = "isea4h"
 _WGS84_BOUNDS = box(-180.0, -90.0, 180.0, 90.0)
 _INDEXED_LEVEL_MAX_CELLS = 200_000
-_COVER_INDEX_CACHE: dict[int, tuple[object, list[object]]] = {}
+_DEFAULT_COVER_INDEX_CACHE_MAX_SIZE = 4
+_COVER_INDEX_CACHE: OrderedDict[int, tuple[object, list[object]]] = OrderedDict()
+_COVER_INDEX_CACHE_LOCK = threading.Lock()
+
+
+def _cover_index_cache_max_size() -> int:
+    raw = os.environ.get("CUBE_ISEA4H_COVER_INDEX_CACHE_MAX_SIZE", "")
+    text = str(raw).strip()
+    if not text:
+        return _DEFAULT_COVER_INDEX_CACHE_MAX_SIZE
+    try:
+        return max(0, int(text))
+    except ValueError:
+        return _DEFAULT_COVER_INDEX_CACHE_MAX_SIZE
 
 # Relative longitude shifts used by the cover intersection tests.  Because
 #   area(translate(cell, 360a) & translate(target, 360b))
@@ -283,14 +298,29 @@ class ISEA4HEngine(BaseGridEngine):
                 from shapely.strtree import STRtree
             except ImportError:  # pragma: no cover - Shapely is a runtime dependency
                 return None
-            cached_index = _COVER_INDEX_CACHE.get(level)
+            with _COVER_INDEX_CACHE_LOCK:
+                cached_index = _COVER_INDEX_CACHE.get(level)
+                if cached_index is not None:
+                    _COVER_INDEX_CACHE.move_to_end(level)
             if cached_index is None:
                 envelopes = [
                     box(*_cell_bbox(seqnum, level))
                     for seqnum in range(1, cell_count(level) + 1)
                 ]
-                cached_index = (STRtree(envelopes), envelopes)
-                _COVER_INDEX_CACHE[level] = cached_index
+                built_index = (STRtree(envelopes), envelopes)
+                max_size = _cover_index_cache_max_size()
+                with _COVER_INDEX_CACHE_LOCK:
+                    existing = _COVER_INDEX_CACHE.get(level)
+                    if existing is not None:
+                        _COVER_INDEX_CACHE.move_to_end(level)
+                        cached_index = existing
+                    else:
+                        cached_index = built_index
+                        if max_size > 0:
+                            _COVER_INDEX_CACHE[level] = cached_index
+                            _COVER_INDEX_CACHE.move_to_end(level)
+                            while len(_COVER_INDEX_CACHE) > max_size:
+                                _COVER_INDEX_CACHE.popitem(last=False)
             tree, _envelopes = cached_index
             candidates: set[int] = set()
             for variant in longitude_variants(search_target):

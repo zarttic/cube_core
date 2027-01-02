@@ -3,6 +3,7 @@ from __future__ import annotations
 import json
 import os
 import ssl
+import threading
 import time
 import urllib.error
 import urllib.request
@@ -17,6 +18,7 @@ from cube_web.services.config_store import _masked_dsn
 ACTIVE_CHECKS = ("postgres", "ray", "minio", "bucket")
 ALL_CHECKS = ("config", *ACTIVE_CHECKS)
 RAY_JOB_HEALTH_TIMEOUT_SECONDS = 5.0
+_RAY_PROBE_LOCK = threading.Lock()
 
 
 class _RejectRedirect(urllib.request.HTTPRedirectHandler):
@@ -168,22 +170,23 @@ def _check_ray() -> dict[str, Any]:
         }
     ray = None
     already_initialized = False
-    try:
-        import ray  # type: ignore
+    with _RAY_PROBE_LOCK:
+        try:
+            import ray  # type: ignore
 
-        already_initialized = ray.is_initialized()
-        if not already_initialized:
-            ray.init(address=address, ignore_reinit_error=True, include_dashboard=False, logging_level=ray_logging_level())
-        resources = ray.cluster_resources()
-        nodes = ray.nodes()
-    except Exception as exc:
-        return _fail("Ray health check failed", error_type=exc.__class__.__name__)
-    finally:
-        if ray is not None and not already_initialized:
-            try:
-                ray.shutdown()
-            except Exception:
-                pass
+            already_initialized = ray.is_initialized()
+            if not already_initialized:
+                ray.init(address=address, ignore_reinit_error=True, include_dashboard=False, logging_level=ray_logging_level())
+            resources = ray.cluster_resources()
+            nodes = ray.nodes()
+        except Exception as exc:
+            return _fail("Ray health check failed", error_type=exc.__class__.__name__)
+        finally:
+            if ray is not None and not already_initialized:
+                try:
+                    ray.shutdown()
+                except Exception:
+                    pass
     return {
         "status": "ok",
         "latency_ms": _elapsed_ms(start),

@@ -13,6 +13,7 @@ import json
 import logging
 import math
 import os
+from collections import OrderedDict
 from contextlib import nullcontext
 from datetime import UTC, datetime
 from hashlib import sha256
@@ -39,13 +40,60 @@ ENTITY_PLANNING_OVERLAP_DEGREES = 0.02
 DEFAULT_ENTITY_READ_BLOCK_PIXELS = 4_000_000
 DEFAULT_ENTITY_WAIT_TIMEOUT_SECONDS = 1.0
 DEFAULT_ENTITY_MIN_TASK_PIXELS = 262_144
+DEFAULT_ENTITY_COVER_CACHE_MAX_SIZE = 256
+DEFAULT_SOURCE_CHECKSUM_CACHE_MAX_SIZE = 2048
+DEFAULT_RAY_WORKER_MAX_CALLS = 100
+_REMOTE_FN_CACHE_MAX_SIZE = 32
 
-_ENTITY_COVER_CACHE: dict[tuple[str, int, str, tuple[float, ...]], list[dict[str, Any]]] = {}
+_ENTITY_COVER_CACHE: OrderedDict[tuple[str, int, str, tuple[float, ...]], list[dict[str, Any]]] = OrderedDict()
 _ENTITY_COVER_CACHE_LOCK = Lock()
 _RAY_INIT_LOCK = Lock()
-_SOURCE_CHECKSUM_CACHE: dict[tuple[str, int, int, int, int], tuple[str, int]] = {}
+_SOURCE_CHECKSUM_CACHE: OrderedDict[tuple[str, int, int, int, int], tuple[str, int]] = OrderedDict()
 _SOURCE_CHECKSUM_INFLIGHT: dict[tuple[str, int, int, int, int], Lock] = {}
 _SOURCE_CHECKSUM_CACHE_LOCK = Lock()
+_REMOTE_FN_CACHE: OrderedDict[tuple[int, Any, int], tuple[Any, Any, Any]] = OrderedDict()
+_REMOTE_FN_CACHE_LOCK = Lock()
+
+
+def _bounded_cache_max_size(env_name: str, default: int) -> int:
+    raw = runtime_config.env_text(env_name, str(default))
+    text = str(raw or "").strip()
+    if not text:
+        return default
+    try:
+        return max(0, int(text))
+    except ValueError:
+        return default
+
+
+def _ray_worker_max_calls() -> int:
+    """Worker task limit before Ray recycles the process (0 disables recycling)."""
+    return _bounded_cache_max_size("CUBE_RAY_WORKER_MAX_CALLS", DEFAULT_RAY_WORKER_MAX_CALLS)
+
+
+def _cached_remote(ray_module: Any, fn: Any, *, max_calls: int | None = None) -> Any:
+    """Reuse ray.remote handles across jobs while staying compatible with test fakes."""
+    resolved_max_calls = _ray_worker_max_calls() if max_calls is None else max(0, int(max_calls))
+    remote_attr = ray_module.remote
+    remote_func = getattr(remote_attr, "__func__", remote_attr)
+    key = (id(ray_module), fn, resolved_max_calls)
+    with _REMOTE_FN_CACHE_LOCK:
+        cached = _REMOTE_FN_CACHE.get(key)
+        if cached is not None and cached[0] is ray_module and cached[1] is remote_func:
+            _REMOTE_FN_CACHE.move_to_end(key)
+            return cached[2]
+        if resolved_max_calls > 0:
+            try:
+                remote_handle = remote_attr(max_calls=resolved_max_calls)(fn)
+            except TypeError:
+                remote_handle = remote_attr(fn)
+        else:
+            remote_handle = remote_attr(fn)
+        _REMOTE_FN_CACHE[key] = (ray_module, remote_func, remote_handle)
+        _REMOTE_FN_CACHE.move_to_end(key)
+        while len(_REMOTE_FN_CACHE) > _REMOTE_FN_CACHE_MAX_SIZE:
+            _REMOTE_FN_CACHE.popitem(last=False)
+        return remote_handle
 
 
 def _entity_ray_parallelism(default: int = DEFAULT_ENTITY_RAY_PARALLELISM) -> int:
@@ -429,6 +477,7 @@ def _sha256_file_cached(path: Path) -> tuple[str, int, bool]:
         with _SOURCE_CHECKSUM_CACHE_LOCK:
             cached = _SOURCE_CHECKSUM_CACHE.get(key)
             if cached is not None:
+                _SOURCE_CHECKSUM_CACHE.move_to_end(key)
                 return cached[0], cached[1], True
             inflight = _SOURCE_CHECKSUM_INFLIGHT.get(key)
             if inflight is None:
@@ -444,8 +493,15 @@ def _sha256_file_cached(path: Path) -> tuple[str, int, bool]:
             pass
     try:
         digest, size = _sha256_file(path)
-        with _SOURCE_CHECKSUM_CACHE_LOCK:
-            _SOURCE_CHECKSUM_CACHE[key] = (digest, size)
+        max_size = _bounded_cache_max_size(
+            "CUBE_SOURCE_CHECKSUM_CACHE_MAX_SIZE", DEFAULT_SOURCE_CHECKSUM_CACHE_MAX_SIZE
+        )
+        if max_size > 0:
+            with _SOURCE_CHECKSUM_CACHE_LOCK:
+                _SOURCE_CHECKSUM_CACHE[key] = (digest, size)
+                _SOURCE_CHECKSUM_CACHE.move_to_end(key)
+                while len(_SOURCE_CHECKSUM_CACHE) > max_size:
+                    _SOURCE_CHECKSUM_CACHE.popitem(last=False)
         return digest, size, False
     finally:
         with _SOURCE_CHECKSUM_CACHE_LOCK:
@@ -1252,6 +1308,7 @@ def _entity_cover_cells(
     with _ENTITY_COVER_CACHE_LOCK:
         cached = _ENTITY_COVER_CACHE.get(key)
         if cached is not None:
+            _ENTITY_COVER_CACHE.move_to_end(key)
             timing.add_counter("grid_cover_cache_hit_count")
             return cached
         sdk = CubeEncoderSDK()
@@ -1265,7 +1322,14 @@ def _entity_cover_cells(
                 crs="EPSG:4326",
             )
         serialized = [cell.model_dump(mode="json") for cell in covered]
-        _ENTITY_COVER_CACHE[key] = serialized
+        max_size = _bounded_cache_max_size(
+            "CUBE_ENTITY_COVER_CACHE_MAX_SIZE", DEFAULT_ENTITY_COVER_CACHE_MAX_SIZE
+        )
+        if max_size > 0:
+            _ENTITY_COVER_CACHE[key] = serialized
+            _ENTITY_COVER_CACHE.move_to_end(key)
+            while len(_ENTITY_COVER_CACHE) > max_size:
+                _ENTITY_COVER_CACHE.popitem(last=False)
         timing.add_counter("grid_cover_cache_miss_count")
         return serialized
 
@@ -1363,6 +1427,7 @@ def _execute_raster_dataset(value: dict[str, Any]) -> dict[str, Any]:
     import socket
     from concurrent.futures import ThreadPoolExecutor
 
+    os.environ.setdefault("GDAL_CACHEMAX", "128")
     import rasterio
     from grid_core.app.core.enums import BoundaryType
     from grid_core.app.models.grid_address import GridAddress
@@ -2062,7 +2127,7 @@ def run_entity_dataset_jobs(
         timing.set_attribute("batch_unit_index", index)
         timing.set_attribute("batch_unit_count", len(payloads))
 
-    execute_fn = ray.remote(_execute_raster_dataset)
+    execute_fn = _cached_remote(ray, _execute_raster_dataset)
     dynamic_locality = capacity_poll is not None and runtime_config.bool_option(
         runtime_config.env_text("CUBE_ENTITY_ELASTIC_LOCALITY", "0"), default=False
     )
@@ -2379,7 +2444,7 @@ def run_dataset_on_ray(
     # Non-isea4h payloads keep the single-task raster compatibility path; the
     # residual logical-window branch in _execute_raster_dataset is only reached
     # through this explicit boundary.
-    execute = ray.remote(_execute_raster_dataset)
+    execute = _cached_remote(ray, _execute_raster_dataset)
     with driver_timing.phase("ray.task_submit"):
         reference = execute.options(**_entity_task_options(
             payload.get("worker_container_limit"), include_num_cpus=False,

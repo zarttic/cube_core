@@ -47,9 +47,17 @@ def build_dataset_management_service() -> DatasetManagementService:
         return withdraw_publication(dataset_id, UUID(publication_id), reason, actor).model_dump(mode="json")
 
     def grid_object_cleanup(object_uris: tuple[str, ...]) -> dict[str, Any]:
+        from cube_web.services.minio_client import get_minio_client
+
         settings = runtime_config.minio_settings()
         store = PartitionObjectStore(
-            Minio(settings.endpoint, access_key=settings.access_key, secret_key=settings.secret_key, secure=settings.secure),
+            get_minio_client(
+                settings.endpoint,
+                settings.access_key,
+                settings.secret_key,
+                settings.secure,
+                minio_cls=Minio,
+            ),
             bucket=settings.bucket,
         )
         deleted_keys = store.remove_objects(object_uris)

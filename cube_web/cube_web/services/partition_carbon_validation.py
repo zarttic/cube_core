@@ -698,12 +698,15 @@ def validate_carbon_direct_output(
         from cube_split import runtime_config
         from minio import Minio
 
+        from cube_web.services.minio_client import get_minio_client
+
         settings = runtime_config.minio_settings()
-        client = Minio(
+        client = get_minio_client(
             settings.endpoint,
-            access_key=settings.access_key,
-            secret_key=settings.secret_key,
-            secure=settings.secure,
+            settings.access_key,
+            settings.secret_key,
+            settings.secure,
+            minio_cls=Minio,
         )
         pending_manifest: list[tuple[Any, ...]] = []
 

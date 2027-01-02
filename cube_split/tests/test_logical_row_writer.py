@@ -244,12 +244,12 @@ def test_write_chunk_rows_merges_in_foreign_key_order(monkeypatch) -> None:
     assert connection.autocommit is False
     assert connection.commits == 1
     inserts = [sql for action, sql in log if action == "execute" and sql.startswith("INSERT INTO partition_")]
-    assert [sql.split()[2] for sql in inserts] == ["partition_grid_cells", "partition_tiles", "partition_indexes"]
+    assert [sql.split()[2] for sql in inserts] == ["partition_tiles", "partition_indexes", "partition_grid_cells"]
     assert inserted == {"grid_cells": 2, "tiles": 2, "indexes": 2}
     # rows are copied into a session TEMP table, never straight into the target table
     copies = [sql for action, sql in log if action == "copy_start"]
     assert [sql.split()[1] for sql in copies] == [
-        "tmp_chunk_grid_cells", "tmp_chunk_tiles", "tmp_chunk_indexes",
+        "tmp_chunk_tiles", "tmp_chunk_indexes", "tmp_chunk_grid_cells",
     ]
     lock_index = next(
         index
@@ -316,7 +316,7 @@ def test_merge_temp_table_gives_up_after_max_attempts() -> None:
 
 
 def test_write_order_matches_target_tables() -> None:
-    assert WRITE_ORDER == ("grid_cells", "tiles", "indexes")
+    assert WRITE_ORDER == ("tiles", "indexes", "grid_cells")
     assert set(WRITE_ORDER) == set(TARGET_COLUMNS)
 
 

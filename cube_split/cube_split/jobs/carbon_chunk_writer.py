@@ -745,7 +745,11 @@ def _write_direct_rows(
     import psycopg
 
     totals: dict[str, dict[str, int]] = {}
-    with psycopg.connect(dsn, client_encoding="UTF8") as connection:
+    try:
+        conn_ctx = psycopg.connect(dsn, client_encoding="UTF8", connect_timeout=10)
+    except TypeError:
+        conn_ctx = psycopg.connect(dsn, client_encoding="UTF8")
+    with conn_ctx as connection:
         connection.autocommit = False
         with connection.cursor() as cursor:
             check_business_status(
