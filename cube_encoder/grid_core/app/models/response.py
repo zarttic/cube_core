@@ -1,6 +1,6 @@
 from __future__ import annotations
 
-from typing import Any, Dict, List
+from typing import Any, Dict, List, Optional
 
 from pydantic import BaseModel, Field
 
@@ -62,3 +62,33 @@ class ParentResponse(BaseResponse):
 
 class ChildrenResponse(BaseResponse):
     addresses: List[GridAddress]
+
+
+class SfcCodeEncodeResponse(BaseResponse):
+    rule: str
+    bit_width: int
+    grid_type: str
+    grid_level: int
+    spatial_index: str
+    center: List[float]
+    bbox: List[float]
+    timestamp: str
+    time_code: str
+    space_code: Optional[str] = None
+    code_hex: str
+    code_int: str
+
+
+class SfcCodeDecodeResponse(BaseResponse):
+    rule: str
+    bit_width: int
+    grid_type: str
+    grid_level: int
+    spatial_index: str
+    center: List[float]
+    bbox: List[float]
+    timestamp: str
+    time_code: str
+    space_code: Optional[str] = None
+    code_hex: str
+    code_int: str

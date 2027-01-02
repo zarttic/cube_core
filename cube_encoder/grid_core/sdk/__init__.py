@@ -1,3 +1,4 @@
+from grid_core.app.core.enums import SfcRule
 from grid_core.app.core.exceptions import GridCoreError, NotImplementedCapabilityError, ValidationError
 from grid_core.app.models.compact_grid_cell import CompactGridCell
 from grid_core.app.models.grid_address import GridAddress
@@ -12,6 +13,8 @@ from grid_core.app.models.request import (
     LocateRequest,
     NeighborsRequest,
     ParentRequest,
+    SfcCodeDecodeRequest,
+    SfcCodeEncodeRequest,
     STCodeBatchGenerateRequest,
     STCodeGenerateRequest,
     STCodeParseRequest,
@@ -25,17 +28,21 @@ from grid_core.app.models.response import (
     LocateResponse,
     NeighborsResponse,
     ParentResponse,
+    SfcCodeDecodeResponse,
+    SfcCodeEncodeResponse,
     STCodeBatchGenerateResponse,
     STCodeGenerateResponse,
     STCodeParseResponse,
 )
-from grid_core.app.models.st_code import STCode
+from grid_core.app.models.st_code import SfcSTCode, STCode
 
 from .client import CubeEncoderSDK
 
 __all__ = [
     # SDK client
     "CubeEncoderSDK",
+    # Enums
+    "SfcRule",
     # Exceptions
     "GridCoreError",
     "NotImplementedCapabilityError",
@@ -45,6 +52,7 @@ __all__ = [
     "GridCell",
     "CompactGridCell",
     "STCode",
+    "SfcSTCode",
     # Public level-range utilities.
     "LEVEL_RANGES",
     "validate_requested_grid_level",
@@ -57,6 +65,8 @@ __all__ = [
     "LocateRequest",
     "NeighborsRequest",
     "ParentRequest",
+    "SfcCodeEncodeRequest",
+    "SfcCodeDecodeRequest",
     "STCodeBatchGenerateRequest",
     "STCodeGenerateRequest",
     "STCodeParseRequest",
@@ -68,6 +78,8 @@ __all__ = [
     "LocateResponse",
     "NeighborsResponse",
     "ParentResponse",
+    "SfcCodeEncodeResponse",
+    "SfcCodeDecodeResponse",
     "STCodeBatchGenerateResponse",
     "STCodeGenerateResponse",
     "STCodeParseResponse",

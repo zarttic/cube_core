@@ -37,6 +37,43 @@ class CarbonObservationFact:
     cube_version: str
     run_id: str
     band_code: str | None = None
+    morton_code_64: int | None = None
+    hilbert_code_64: int | None = None
+    morton_code_128: str | None = None
+    hilbert_code_128: str | None = None
+
+
+_SAFE_ENCODE_ALL_SFC: Any = None
+
+
+def _get_safe_encode_sfc() -> Any:
+    global _SAFE_ENCODE_ALL_SFC
+    if _SAFE_ENCODE_ALL_SFC is None:
+        from grid_core.app.utils.sfc_code import safe_encode_all_sfc_codes
+
+        _SAFE_ENCODE_ALL_SFC = safe_encode_all_sfc_codes
+    return _SAFE_ENCODE_ALL_SFC
+
+
+def _resolve_carbon_fact_sfc(row: CarbonObservationFact) -> tuple[int | None, int | None, str | None, str | None]:
+    if (
+        row.morton_code_64 is not None
+        and row.hilbert_code_64 is not None
+        and row.morton_code_128 is not None
+        and row.hilbert_code_128 is not None
+    ):
+        return row.morton_code_64, row.hilbert_code_64, row.morton_code_128, row.hilbert_code_128
+    try:
+        return _get_safe_encode_sfc()(
+            row.center_lon,
+            row.center_lat,
+            row.acq_time or row.time_bucket,
+            row.grid_type,
+            row.grid_level,
+            time_granularity="second",
+        )
+    except Exception:
+        return None, None, None, None
 
 
 def parse_args() -> argparse.Namespace:
@@ -75,11 +112,19 @@ def ensure_carbon_tables_postgres(conn: Any) -> None:
               metadata_json JSONB NOT NULL,
               cube_version TEXT NOT NULL,
               run_id TEXT NOT NULL,
+              morton_code_64 NUMERIC(20, 0),
+              hilbert_code_64 NUMERIC(20, 0),
+              morton_code_128 VARCHAR(32),
+              hilbert_code_128 VARCHAR(32),
               ingest_time TIMESTAMPTZ NOT NULL DEFAULT NOW(),
               UNIQUE (satellite, observation_id, product_type, cube_version)
             );
             """
         )
+        cur.execute("ALTER TABLE rs_carbon_observation_fact ADD COLUMN IF NOT EXISTS morton_code_64 NUMERIC(20, 0);")
+        cur.execute("ALTER TABLE rs_carbon_observation_fact ADD COLUMN IF NOT EXISTS hilbert_code_64 NUMERIC(20, 0);")
+        cur.execute("ALTER TABLE rs_carbon_observation_fact ADD COLUMN IF NOT EXISTS morton_code_128 VARCHAR(32);")
+        cur.execute("ALTER TABLE rs_carbon_observation_fact ADD COLUMN IF NOT EXISTS hilbert_code_128 VARCHAR(32);")
         cur.execute(
             """
             CREATE INDEX IF NOT EXISTS idx_carbon_fact_grid_time
@@ -578,7 +623,11 @@ def upsert_carbon_facts_postgres(conn: Any, rows: list[CarbonObservationFact]) -
         source_index INTEGER,
         metadata_json JSONB NOT NULL,
         cube_version TEXT NOT NULL,
-        run_id TEXT NOT NULL
+        run_id TEXT NOT NULL,
+        morton_code_64 NUMERIC(20, 0),
+        hilbert_code_64 NUMERIC(20, 0),
+        morton_code_128 VARCHAR(32),
+        hilbert_code_128 VARCHAR(32)
     """
     merge_sql = """
         MERGE INTO rs_carbon_observation_fact target
@@ -605,17 +654,23 @@ def upsert_carbon_facts_postgres(conn: Any, rows: list[CarbonObservationFact]) -
           source_index = source.source_index,
           metadata_json = source.metadata_json,
           run_id = source.run_id,
+          morton_code_64 = source.morton_code_64,
+          hilbert_code_64 = source.hilbert_code_64,
+          morton_code_128 = source.morton_code_128,
+          hilbert_code_128 = source.hilbert_code_128,
           ingest_time = NOW()
         WHEN NOT MATCHED THEN INSERT (
           satellite, product_type, observation_id, acq_time, time_bucket,
           grid_type, grid_level, space_code, st_code, xco2, quality_flag,
           center_lon, center_lat, footprint_geojson, source_uri, source_index,
-          metadata_json, cube_version, run_id
+          metadata_json, cube_version, run_id,
+          morton_code_64, hilbert_code_64, morton_code_128, hilbert_code_128
         ) VALUES (
           source.satellite, source.product_type, source.observation_id, source.acq_time, source.time_bucket,
           source.grid_type, source.grid_level, source.space_code, source.st_code, source.xco2, source.quality_flag,
           source.center_lon, source.center_lat, source.footprint_geojson, source.source_uri, source.source_index,
-          source.metadata_json, source.cube_version, source.run_id
+          source.metadata_json, source.cube_version, source.run_id,
+          source.morton_code_64, source.hilbert_code_64, source.morton_code_128, source.hilbert_code_128
         )
     """
     with conn.cursor() as cur:
@@ -627,7 +682,8 @@ def upsert_carbon_facts_postgres(conn: Any, rows: list[CarbonObservationFact]) -
               satellite, product_type, observation_id, acq_time, time_bucket,
               grid_type, grid_level, space_code, st_code, xco2, quality_flag,
               center_lon, center_lat, footprint_geojson, source_uri, source_index,
-              metadata_json, cube_version, run_id
+              metadata_json, cube_version, run_id,
+              morton_code_64, hilbert_code_64, morton_code_128, hilbert_code_128
             ) FROM STDIN
             """
         ) as copy:
@@ -637,6 +693,7 @@ def upsert_carbon_facts_postgres(conn: Any, rows: list[CarbonObservationFact]) -
 
 
 def _carbon_fact_values(row: CarbonObservationFact) -> tuple[Any, ...]:
+    m64, h64, m128, h128 = _resolve_carbon_fact_sfc(row)
     return (
         row.satellite,
         row.product_type,
@@ -657,6 +714,10 @@ def _carbon_fact_values(row: CarbonObservationFact) -> tuple[Any, ...]:
         row.metadata_json,
         row.cube_version,
         row.run_id,
+        m64,
+        h64,
+        m128,
+        h128,
     )
 
 def _upsert_job_status_postgres(
@@ -756,9 +817,12 @@ def run_carbon_ingest(args: argparse.Namespace) -> dict[str, Any]:
         raise RuntimeError("Postgres backend requires `psycopg` package") from exc
 
     try:
-        conn_ctx = psycopg.connect(args.postgres_dsn, client_encoding="UTF8")
+        conn_ctx = psycopg.connect(args.postgres_dsn, client_encoding="UTF8", connect_timeout=10)
     except TypeError:
-        conn_ctx = psycopg.connect(args.postgres_dsn)
+        try:
+            conn_ctx = psycopg.connect(args.postgres_dsn, client_encoding="UTF8")
+        except TypeError:
+            conn_ctx = psycopg.connect(args.postgres_dsn)
 
     with conn_ctx as conn:
         try:

@@ -9,11 +9,11 @@ from __future__ import annotations
 
 from datetime import datetime
 
-from grid_core.app.core.enums import BoundaryType, CoverMode, GridType, TimeGranularity
+from grid_core.app.core.enums import BoundaryType, CoverMode, GridType, SfcRule, TimeGranularity
 from grid_core.app.models.compact_grid_cell import CompactGridCell
 from grid_core.app.models.grid_address import GridAddress
 from grid_core.app.models.grid_cell import GridCell
-from grid_core.app.models.st_code import STCode
+from grid_core.app.models.st_code import SfcSTCode, STCode
 from grid_core.app.services.code_service import CodeService
 from grid_core.app.services.grid_service import GridService
 from grid_core.app.services.topology_service import TopologyService
@@ -184,3 +184,37 @@ class CubeEncoderSDK:
 
     def parse_st_code(self, st_code: str) -> STCode:
         return self._code_service.parse_st_code(st_code)
+
+    @staticmethod
+    def _as_sfc_rule(rule: str | SfcRule) -> SfcRule:
+        return rule if isinstance(rule, SfcRule) else SfcRule(rule)
+
+    def generate_sfc_st_code(
+        self,
+        *,
+        timestamp: datetime,
+        rule: str | SfcRule = SfcRule.HILBERT,
+        bit_width: int = 64,
+        time_granularity: str | TimeGranularity = TimeGranularity.MINUTE,
+        point: list[float] | None = None,
+        grid_type: str | GridType | None = None,
+        requested_grid_level: int | None = None,
+        address: GridAddress | None = None,
+    ) -> SfcSTCode:
+        return self._code_service.generate_sfc_st_code(
+            timestamp=timestamp,
+            rule=self._as_sfc_rule(rule),
+            bit_width=bit_width,
+            time_granularity=self._as_time_granularity(time_granularity),
+            point=point,
+            grid_type=None if grid_type is None else self._as_grid_type(grid_type),
+            requested_grid_level=requested_grid_level,
+            address=address,
+        )
+
+    def parse_sfc_st_code(
+        self,
+        code: str | int,
+        bit_width: int | None = None,
+    ) -> SfcSTCode:
+        return self._code_service.parse_sfc_st_code(code, bit_width=bit_width)

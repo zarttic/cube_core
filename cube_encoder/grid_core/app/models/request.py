@@ -1,11 +1,11 @@
 from __future__ import annotations
 
 from datetime import datetime
-from typing import Any, Dict, List, Optional
+from typing import Any, Dict, List, Literal, Optional
 
 from pydantic import BaseModel, ConfigDict, Field, model_validator
 
-from grid_core.app.core.enums import BoundaryType, CoverMode, GridType, TimeGranularity
+from grid_core.app.core.enums import BoundaryType, CoverMode, GridType, SfcRule, TimeGranularity
 from grid_core.app.models.grid_address import GridAddress
 
 # ---------------------------------------------------------------------------
@@ -150,3 +150,52 @@ class STCodeBatchGenerateRequest(BaseModel):
     def _validate_level(self) -> "STCodeBatchGenerateRequest":
         validate_requested_grid_level(self.grid_type, self.requested_grid_level)
         return self
+
+
+# ---------------------------------------------------------------------------
+# Space-Filling Curve (Morton / Hilbert) 64-bit / 128-bit ST-code models.
+# Additive only; existing STCode* request contracts remain unchanged.
+# ---------------------------------------------------------------------------
+
+
+class SfcCodeEncodeRequest(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+    point: Optional[List[float]] = Field(default=None, min_length=2, max_length=2)
+    grid_type: Optional[GridType] = None
+    requested_grid_level: Optional[int] = None
+    address: Optional[GridAddress] = None
+    timestamp: datetime
+    rule: SfcRule = SfcRule.HILBERT
+    bit_width: Literal[64, 128] = 64
+    time_granularity: TimeGranularity = TimeGranularity.MINUTE
+
+    @model_validator(mode="after")
+    def _validate_locator(self) -> "SfcCodeEncodeRequest":
+        has_address = self.address is not None
+        has_point = self.point is not None
+        if has_address and has_point:
+            raise ValueError("Provide either 'address' or 'point' (+ grid_type + requested_grid_level), not both")
+        if not has_address and not has_point:
+            raise ValueError("Either 'address' or 'point' (+ grid_type + requested_grid_level) must be provided")
+        if has_address:
+            assert self.address is not None
+            validate_requested_grid_level(self.address.grid_type, self.address.grid_level)
+        else:
+            if self.grid_type is None or self.requested_grid_level is None:
+                raise ValueError("grid_type and requested_grid_level are required when encoding from point")
+            validate_requested_grid_level(self.grid_type, self.requested_grid_level)
+            assert self.point is not None
+            lon, lat = self.point
+            if lon < -180.0 or lon > 180.0:
+                raise ValueError("Point longitude must be in [-180, 180]")
+            if lat < -90.0 or lat > 90.0:
+                raise ValueError("Point latitude must be in [-90, 90]")
+        return self
+
+
+class SfcCodeDecodeRequest(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+    code: str = Field(min_length=1)
+    bit_width: Optional[Literal[64, 128]] = None

@@ -204,6 +204,10 @@ def schema_statements() -> tuple[str, ...]:
           UNIQUE (dataset_id, output_version, source_asset_id, band_code, grid_type, grid_level, space_code, time_bucket, st_code)
         )""",
         """ALTER TABLE partition_indexes ADD COLUMN IF NOT EXISTS attributes JSONB NOT NULL DEFAULT '{}'::jsonb""",
+        """ALTER TABLE partition_indexes ADD COLUMN IF NOT EXISTS morton_code_64 NUMERIC(20, 0)""",
+        """ALTER TABLE partition_indexes ADD COLUMN IF NOT EXISTS hilbert_code_64 NUMERIC(20, 0)""",
+        """ALTER TABLE partition_indexes ADD COLUMN IF NOT EXISTS morton_code_128 VARCHAR(32)""",
+        """ALTER TABLE partition_indexes ADD COLUMN IF NOT EXISTS hilbert_code_128 VARCHAR(32)""",
         """CREATE TABLE IF NOT EXISTS partition_quality_runs (
           quality_run_id UUID PRIMARY KEY, dataset_id TEXT NOT NULL, output_version TEXT NOT NULL,
           quality_sequence BIGINT NOT NULL CHECK (quality_sequence > 0), trigger TEXT NOT NULL CHECK (trigger IN ('automatic','manual')),
@@ -278,6 +282,7 @@ def schema_statements() -> tuple[str, ...]:
         )""",
         "CREATE INDEX IF NOT EXISTS idx_partition_quality_claim ON partition_quality_runs(status, available_at, claimed_at, created_at)",
         "CREATE INDEX IF NOT EXISTS idx_partition_indexes_tile_output_id ON partition_indexes(tile_output_id) WHERE tile_output_id IS NOT NULL",
+        "CREATE INDEX IF NOT EXISTS idx_partition_indexes_hilbert_64 ON partition_indexes(hilbert_code_64) WHERE hilbert_code_64 IS NOT NULL",
         "CREATE INDEX IF NOT EXISTS idx_partition_quality_errors_page ON partition_quality_errors(quality_run_id, created_at, quality_error_id)",
         "CREATE INDEX IF NOT EXISTS idx_partition_quality_errors_filter ON partition_quality_errors(quality_run_id, rule_code, error_code, source_asset_id, band_code, output_id, field_name)",
         "CREATE UNIQUE INDEX IF NOT EXISTS uq_partition_publication_live_snapshot ON partition_publications(dataset_id, output_version, quality_run_id) WHERE status IN ('publishing','active','withdrawing')",
