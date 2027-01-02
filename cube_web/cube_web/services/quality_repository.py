@@ -218,6 +218,27 @@ def _quality_run_with_dataset(row: dict[str, Any], dataset: dict[str, Any], *, i
     return _quality_run({**row, **dataset_fields}, is_current=is_current)
 
 
+def _dataset_with_output_batch(
+    tx: PartitionDomainTransaction,
+    dataset: dict[str, Any],
+    output_version: str,
+) -> dict[str, Any]:
+    with tx.cursor(row_factory=dict_row) as cur:
+        cur.execute(
+            "SELECT g.partition_run_id, pb.batch_name "
+            "FROM partition_data_unit_grid_status g "
+            "LEFT JOIN partition_batches pb ON pb.batch_id = g.partition_run_id "
+            "WHERE g.dataset_id = %s AND g.output_version = %s "
+            "ORDER BY g.updated_at DESC NULLS LAST, g.partition_run_id LIMIT 1",
+            (dataset["dataset_id"], output_version),
+        )
+        row = cur.fetchone()
+    if row is None:
+        return dataset
+    batch_id = row["partition_run_id"]
+    return {**dataset, "batch_id": batch_id, "batch_name": row.get("batch_name") or batch_id}
+
+
 def _quality_result(row: dict[str, Any]) -> QualityResult:
     return QualityResult(
         quality_run_id=row["quality_run_id"],
@@ -319,7 +340,11 @@ def _allocate_quality_run(
                     or _json_value(existing["rule_snapshot"]) != snapshot
                 ):
                     raise QualityTriggerConflict("trigger_event_id is already bound to another quality identity")
-                return _quality_run_with_dataset(existing, dataset, is_current=existing["quality_run_id"] == dataset.get("current_quality_run_id")), False
+                return _quality_run_with_dataset(
+                    existing,
+                    _dataset_with_output_batch(tx, dataset, output_version),
+                    is_current=existing["quality_run_id"] == dataset.get("current_quality_run_id"),
+                ), False
 
         sequence = int(dataset["quality_sequence"]) + 1
         cur.execute(
@@ -351,7 +376,11 @@ def _allocate_quality_run(
                 "quality_error_count = 0, quality_warning_count = 0, updated_at = now() WHERE dataset_id = %s",
                 (quality_run_id, dataset_id),
             )
-        return _quality_run_with_dataset(row, dataset, is_current=is_current), True
+        return _quality_run_with_dataset(
+            row,
+            _dataset_with_output_batch(tx, dataset, output_version),
+            is_current=is_current,
+        ), True
 
 
 def allocate_quality_run(
@@ -615,6 +644,70 @@ def finish_quality_result(tx: PartitionDomainTransaction, *, result: QualityResu
     return _quality_result(row)
 
 
+def finish_quality_results_batch(
+    tx: PartitionDomainTransaction,
+    *,
+    results: Sequence[QualityResult],
+) -> list[QualityResult]:
+    """Persist multiple rule results for one run in a single lock + multi-row INSERT."""
+    items = list(results)
+    if not items:
+        return []
+    quality_run_id = items[0].quality_run_id
+    if any(item.quality_run_id != quality_run_id for item in items):
+        raise ValueError("batch quality results must belong to the same quality_run_id")
+    run = lock_quality_run(tx, quality_run_id)
+    lease = quality_lease_from_transaction(tx, quality_run_id)
+    if (
+        lease is None
+        or run["status"] != "running"
+        or run["claimed_by"] != lease.claimed_by
+        or int(run["attempt_count"]) != lease.attempt_count
+    ):
+        raise StaleQualityLease(str(quality_run_id))
+    rule_codes = [item.rule_code for item in items]
+    with tx.cursor(row_factory=dict_row) as cur:
+        cur.execute(
+            "SELECT rule_code FROM partition_quality_results WHERE quality_run_id = %s",
+            (quality_run_id,),
+        )
+        existing_codes = {str(row["rule_code"]) for row in cur.fetchall()}
+    if existing_codes.intersection(rule_codes) or len(set(rule_codes)) != len(rule_codes):
+        return [finish_quality_result(tx, result=item) for item in items]
+
+    placeholders = ", ".join(["(%s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s)"] * len(items))
+    params: list[Any] = []
+    for item in items:
+        params.extend((
+            item.quality_run_id,
+            run["dataset_id"],
+            run["output_version"],
+            item.rule_code,
+            item.status,
+            item.finding_count,
+            item.error_count,
+            item.warning_count,
+            _jsonb(item.metrics),
+            item.execution_error,
+            item.started_at,
+            item.completed_at,
+        ))
+    with tx.cursor(row_factory=dict_row) as cur:
+        cur.execute(
+            "INSERT INTO partition_quality_results "
+            "(quality_run_id, dataset_id, output_version, rule_code, status, finding_count, error_count, warning_count, "
+            "metrics, execution_error, started_at, completed_at) VALUES "
+            + placeholders
+            + " RETURNING *",
+            params,
+        )
+        rows = cur.fetchall()
+    by_code = {str(row["rule_code"]): _quality_result(row) for row in rows}
+    if len(by_code) != len(items):
+        raise StaleQualityLease(str(quality_run_id))
+    return [by_code[item.rule_code] for item in items]
+
+
 def quality_result_totals(tx: PartitionDomainTransaction, quality_run_id: UUID) -> tuple[int, int]:
     with tx.cursor(row_factory=dict_row) as cur:
         cur.execute(
@@ -734,6 +827,165 @@ def iter_quality_results(
             yield _quality_result(row)
 
 
+def _safe_summary_query(
+    tx: PartitionDomainTransaction,
+    sql: str,
+    params: Sequence[Any],
+    *,
+    fetchall: bool = False,
+) -> Any:
+    try:
+        with tx.transaction():
+            with tx.cursor(row_factory=dict_row) as cur:
+                cur.execute(sql, params)
+                return cur.fetchall() if fetchall else cur.fetchone()
+    except Exception:
+        return [] if fetchall else None
+
+
+def get_quality_output_summary(
+    tx: PartitionDomainTransaction,
+    *,
+    dataset_id: str,
+    output_version: str,
+) -> dict[str, Any]:
+    """Return lightweight output, grid, tile, and index summary for quality export."""
+    summary: dict[str, Any] = {
+        "partition_method": None,
+        "requested_grid_level": None,
+        "output_status": None,
+        "grid_cell_count": 0,
+        "sample_space_codes": [],
+        "bbox": None,
+        "tile_count": 0,
+        "ready_tile_count": 0,
+        "failed_tile_count": 0,
+        "published_tile_count": 0,
+        "total_byte_size": 0,
+        "tile_kinds": [],
+        "min_time_bucket": None,
+        "max_time_bucket": None,
+        "index_count": 0,
+        "band_count": 0,
+        "asset_count": 0,
+    }
+    output_row = _safe_summary_query(
+        tx,
+        "SELECT partition_method, requested_grid_level, status AS output_status "
+        "FROM partition_output_versions "
+        "WHERE dataset_id = %s AND output_version = %s LIMIT 1",
+        (dataset_id, output_version),
+    )
+    if output_row:
+        summary["partition_method"] = output_row.get("partition_method")
+        if output_row.get("requested_grid_level") is not None:
+            try:
+                summary["requested_grid_level"] = int(output_row["requested_grid_level"])
+            except (TypeError, ValueError):
+                pass
+        summary["output_status"] = output_row.get("output_status")
+
+    cell_count_row = _safe_summary_query(
+        tx,
+        "SELECT count(*) AS grid_cell_count "
+        "FROM partition_grid_cells WHERE dataset_id = %s AND output_version = %s",
+        (dataset_id, output_version),
+    )
+    if cell_count_row and cell_count_row.get("grid_cell_count") is not None:
+        try:
+            summary["grid_cell_count"] = int(cell_count_row["grid_cell_count"])
+        except (TypeError, ValueError):
+            pass
+
+    sample_rows = _safe_summary_query(
+        tx,
+        "SELECT space_code FROM partition_grid_cells "
+        "WHERE dataset_id = %s AND output_version = %s "
+        "ORDER BY space_code LIMIT 10",
+        (dataset_id, output_version),
+        fetchall=True,
+    )
+    if sample_rows:
+        summary["sample_space_codes"] = [str(row["space_code"]) for row in sample_rows if row.get("space_code") is not None]
+
+    bbox_row = _safe_summary_query(
+        tx,
+        "SELECT "
+        "min((bbox->>0)::float8) AS min_lon, "
+        "min((bbox->>1)::float8) AS min_lat, "
+        "max((bbox->>2)::float8) AS max_lon, "
+        "max((bbox->>3)::float8) AS max_lat "
+        "FROM partition_grid_cells "
+        "WHERE dataset_id = %s AND output_version = %s "
+        "AND bbox IS NOT NULL "
+        "AND jsonb_typeof(bbox) = 'array' "
+        "AND jsonb_array_length(bbox) >= 4 "
+        "AND (bbox->>0) ~ '^-?[0-9]+(\\.[0-9]+)?([eE][+-]?[0-9]+)?$' "
+        "AND (bbox->>1) ~ '^-?[0-9]+(\\.[0-9]+)?([eE][+-]?[0-9]+)?$' "
+        "AND (bbox->>2) ~ '^-?[0-9]+(\\.[0-9]+)?([eE][+-]?[0-9]+)?$' "
+        "AND (bbox->>3) ~ '^-?[0-9]+(\\.[0-9]+)?([eE][+-]?[0-9]+)?$'",
+        (dataset_id, output_version),
+    )
+    if bbox_row and all(bbox_row.get(k) is not None for k in ("min_lon", "min_lat", "max_lon", "max_lat")):
+        try:
+            summary["bbox"] = [
+                round(float(bbox_row["min_lon"]), 6),
+                round(float(bbox_row["min_lat"]), 6),
+                round(float(bbox_row["max_lon"]), 6),
+                round(float(bbox_row["max_lat"]), 6),
+            ]
+        except (TypeError, ValueError):
+            pass
+
+    tile_row = _safe_summary_query(
+        tx,
+        "SELECT "
+        "count(*) AS tile_count, "
+        "COALESCE(sum(CASE WHEN status = 'ready' THEN 1 ELSE 0 END), 0) AS ready_tile_count, "
+        "COALESCE(sum(CASE WHEN status = 'failed' THEN 1 ELSE 0 END), 0) AS failed_tile_count, "
+        "COALESCE(sum(CASE WHEN publication_status = 'published' THEN 1 ELSE 0 END), 0) AS published_tile_count, "
+        "COALESCE(sum(COALESCE(byte_size, 0)), 0) AS total_byte_size, "
+        "array_agg(DISTINCT tile_kind) AS tile_kinds, "
+        "min(time_bucket) AS min_time_bucket, "
+        "max(time_bucket) AS max_time_bucket "
+        "FROM partition_tiles WHERE dataset_id = %s AND output_version = %s",
+        (dataset_id, output_version),
+    )
+    if tile_row:
+        for key in ("tile_count", "ready_tile_count", "failed_tile_count", "published_tile_count", "total_byte_size"):
+            if tile_row.get(key) is not None:
+                try:
+                    summary[key] = int(tile_row[key])
+                except (TypeError, ValueError):
+                    pass
+        raw_kinds = tile_row.get("tile_kinds")
+        if isinstance(raw_kinds, (list, tuple)):
+            summary["tile_kinds"] = sorted(str(item) for item in raw_kinds if item is not None)
+        if tile_row.get("min_time_bucket") is not None:
+            summary["min_time_bucket"] = str(tile_row["min_time_bucket"])
+        if tile_row.get("max_time_bucket") is not None:
+            summary["max_time_bucket"] = str(tile_row["max_time_bucket"])
+
+    index_row = _safe_summary_query(
+        tx,
+        "SELECT "
+        "count(*) AS index_count, "
+        "count(DISTINCT band_code) AS band_count, "
+        "count(DISTINCT source_asset_id) AS asset_count "
+        "FROM partition_indexes WHERE dataset_id = %s AND output_version = %s",
+        (dataset_id, output_version),
+    )
+    if index_row:
+        for key in ("index_count", "band_count", "asset_count"):
+            if index_row.get(key) is not None:
+                try:
+                    summary[key] = int(index_row[key])
+                except (TypeError, ValueError):
+                    pass
+
+    return summary
+
+
 def list_quality_scene_bands(tx: PartitionDomainTransaction, *, dataset_id: str, output_version: str) -> list[dict[str, Any]]:
     """Return scene/band units included in the quality run's output version."""
     with tx.cursor(row_factory=dict_row) as cur:
@@ -768,13 +1020,17 @@ def list_quality_scene_bands(tx: PartitionDomainTransaction, *, dataset_id: str,
 def get_quality_run(tx: PartitionDomainTransaction, *, quality_run_id: UUID) -> QualityRun:
     with tx.cursor(row_factory=dict_row) as cur:
         cur.execute(
-            "SELECT q.*, d.dataset_code, d.dataset_title, d.batch_id, pb.batch_name, d.data_type, d.product_type, d.partition_status, "
+            "SELECT q.*, d.dataset_code, d.dataset_title, COALESCE(ob.partition_run_id, d.batch_id) AS batch_id, "
+            "COALESCE(pb.batch_name, ob.partition_run_id, d.batch_id) AS batch_name, d.data_type, d.product_type, d.partition_status, "
             "o.grid_type, o.requested_grid_level AS grid_level, o.grid_cell_count AS checked_grid_count, "
             "(SELECT SUM((r.metrics->>'download_wait_sec')::float8) FROM partition_quality_results r "
             "WHERE r.quality_run_id=q.quality_run_id) AS download_wait_sec, "
             "q.quality_run_id = d.current_quality_run_id AS is_current "
             "FROM partition_quality_runs q JOIN partition_datasets d ON d.dataset_id = q.dataset_id "
-            "LEFT JOIN partition_batches pb ON pb.batch_id = d.batch_id "
+            "LEFT JOIN LATERAL (SELECT g.partition_run_id FROM partition_data_unit_grid_status g "
+            "WHERE g.dataset_id=q.dataset_id AND g.output_version=q.output_version "
+            "ORDER BY g.updated_at DESC NULLS LAST, g.partition_run_id LIMIT 1) ob ON TRUE "
+            "LEFT JOIN partition_batches pb ON pb.batch_id = COALESCE(ob.partition_run_id, d.batch_id) "
             "LEFT JOIN partition_output_versions o ON o.dataset_id=q.dataset_id AND o.output_version=q.output_version "
             "WHERE q.quality_run_id = %s",
             (quality_run_id,),
@@ -832,13 +1088,17 @@ def list_quality_runs(
     direction = "DESC" if sort_order == "desc" else "ASC"
     with tx.cursor(row_factory=dict_row) as cur:
         cur.execute(
-            "SELECT q.*, d.dataset_code, d.dataset_title, d.batch_id, pb.batch_name, d.data_type, d.product_type, d.partition_status, "
+            "SELECT q.*, d.dataset_code, d.dataset_title, COALESCE(ob.partition_run_id, d.batch_id) AS batch_id, "
+            "COALESCE(pb.batch_name, ob.partition_run_id, d.batch_id) AS batch_name, d.data_type, d.product_type, d.partition_status, "
             "o.grid_type, o.requested_grid_level AS grid_level, o.grid_cell_count AS checked_grid_count, "
             "(SELECT SUM((r.metrics->>'download_wait_sec')::float8) FROM partition_quality_results r "
             "WHERE r.quality_run_id=q.quality_run_id) AS download_wait_sec, "
             "q.quality_run_id = d.current_quality_run_id AS is_current "
             "FROM partition_quality_runs q JOIN partition_datasets d ON d.dataset_id = q.dataset_id "
-            "LEFT JOIN partition_batches pb ON pb.batch_id = d.batch_id "
+            "LEFT JOIN LATERAL (SELECT g.partition_run_id FROM partition_data_unit_grid_status g "
+            "WHERE g.dataset_id=q.dataset_id AND g.output_version=q.output_version "
+            "ORDER BY g.updated_at DESC NULLS LAST, g.partition_run_id LIMIT 1) ob ON TRUE "
+            "LEFT JOIN partition_batches pb ON pb.batch_id = COALESCE(ob.partition_run_id, d.batch_id) "
             "LEFT JOIN partition_output_versions o ON o.dataset_id=q.dataset_id AND o.output_version=q.output_version "
             f"WHERE {' AND '.join(clauses)} ORDER BY {_RUN_SORT_COLUMNS[sort_by]} {direction}, q.quality_run_id {direction} LIMIT %s OFFSET %s",
             (*params, limit, offset),

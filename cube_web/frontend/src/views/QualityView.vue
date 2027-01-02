@@ -335,9 +335,9 @@ async function cancelPartition() {
 async function exportQualityErrors(qualityRun) {
   try {
     await store.exportQualityRun(qualityRun, 'csv');
-    ElMessage.success('质检结果已下载（CSV）');
+    ElMessage.success('质检报告已下载（CSV，含质检性能与明细）');
   } catch (requestError) {
-    notifyApiError(requestError, { scope: 'QualityView', message: qualityExecutionErrorLabel(requestError) || '质检结果下载失败' });
+    notifyApiError(requestError, { scope: 'QualityView', message: qualityExecutionErrorLabel(requestError) || '质检报告下载失败' });
   }
 }
 

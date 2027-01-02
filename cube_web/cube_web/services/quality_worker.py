@@ -32,6 +32,7 @@ from cube_web.services.quality_repository import (
     assert_quality_result_totals,
     complete_quality_run_if_current,
     finish_quality_result,
+    finish_quality_results_batch,
     require_open_gauss_domain_store,
     set_quality_lease_on_transaction,
     start_quality_run,
@@ -51,6 +52,23 @@ from cube_web.services.quality_rules import (
 logger = logging.getLogger(__name__)
 
 DEFAULT_QUALITY_MAX_WORKERS = 4
+_DEFAULT_FINISH_QUALITY_RESULT = finish_quality_result
+
+_DISPATCH_WAKEUP = Event()
+_EXECUTE_WAKEUP = Event()
+_INGEST_WAKEUP = Event()
+
+
+def notify_quality_dispatch() -> None:
+    _DISPATCH_WAKEUP.set()
+
+
+def notify_quality_execute() -> None:
+    _EXECUTE_WAKEUP.set()
+
+
+def notify_ingest_ready() -> None:
+    _INGEST_WAKEUP.set()
 
 
 def _resolve_quality_max_workers() -> int:
@@ -462,6 +480,15 @@ def execute_quality_run(lease: QualityLease, *, readability_executor: Readabilit
                 raise RuntimeError(f"quality dataset disappeared: {run.dataset_id}")
             registry = default_rule_registry()
             object_reader = quality_object_reader()
+            want_pixel_samples = dataset["data_type"] != "carbon" and any(
+                snapshot.code in {"nodata_ratio", "pixel_anomaly"}
+                for snapshot in run.rule_snapshot
+            )
+            if isinstance(object_reader, QualityObjectReader) and want_pixel_samples:
+                object_reader.prefetch_pixel_samples = True
+            use_batch_persist = finish_quality_result is _DEFAULT_FINISH_QUALITY_RESULT
+            pending_results: list[QualityResult] = []
+            created_ingest_count = 0
             download_clock = _download_wait_clock(object_reader)
             carbon_snapshots = tuple(
                 snapshot for snapshot in run.rule_snapshot if snapshot.code in CARBON_INDEX_RULE_CODES
@@ -494,7 +521,10 @@ def execute_quality_run(lease: QualityLease, *, readability_executor: Readabilit
                                 ),
                                 download_clock=download_clock,
                             ))
-                        results.append(finish_quality_result(tx, result=carbon_results[snapshot.code]))
+                        if use_batch_persist:
+                            pending_results.append(carbon_results[snapshot.code])
+                        else:
+                            results.append(finish_quality_result(tx, result=carbon_results[snapshot.code]))
                         continue
                     if prefetched is not None and snapshot.code == "asset_readability":
                         started, findings = prefetched.started_at, prefetched.findings
@@ -518,23 +548,24 @@ def execute_quality_run(lease: QualityLease, *, readability_executor: Readabilit
                     status = "fail" if errors else "warn" if warnings else "pass"
                     execution_error = None
                 except Exception as rule_error:
-                    results.append(
-                        finish_quality_result(
-                            tx,
-                            result=QualityResult(
-                                quality_run_id=lease.quality_run_id,
-                                rule_code=snapshot.code,
-                                status="error",
-                                finding_count=0,
-                                error_count=0,
-                                warning_count=0,
-                                metrics=_rule_metrics(download_clock, download_wait_started),
-                                execution_error=_safe_execution_error(rule_error, "quality rule execution failed"),
-                                started_at=started,
-                                completed_at=datetime.now(UTC),
-                            ),
-                        )
+                    failed_result = QualityResult(
+                        quality_run_id=lease.quality_run_id,
+                        rule_code=snapshot.code,
+                        status="error",
+                        finding_count=0,
+                        error_count=0,
+                        warning_count=0,
+                        metrics=_rule_metrics(download_clock, download_wait_started),
+                        execution_error=_safe_execution_error(rule_error, "quality rule execution failed"),
+                        started_at=started,
+                        completed_at=datetime.now(UTC),
                     )
+                    if use_batch_persist:
+                        pending_results.append(failed_result)
+                        results.extend(finish_quality_results_batch(tx, results=pending_results))
+                        pending_results.clear()
+                    else:
+                        results.append(finish_quality_result(tx, result=failed_result))
                     raise RuntimeError(f"quality rule failed: {snapshot.code}") from rule_error
                 result = QualityResult(
                     quality_run_id=lease.quality_run_id,
@@ -548,7 +579,13 @@ def execute_quality_run(lease: QualityLease, *, readability_executor: Readabilit
                     started_at=started,
                     completed_at=datetime.now(UTC),
                 )
-                results.append(finish_quality_result(tx, result=result))
+                if use_batch_persist:
+                    pending_results.append(result)
+                else:
+                    results.append(finish_quality_result(tx, result=result))
+            if pending_results:
+                results.extend(finish_quality_results_batch(tx, results=pending_results))
+                pending_results.clear()
             error_count = sum(result.error_count for result in results)
             warning_count = sum(result.warning_count for result in results)
             assert_quality_result_totals(
@@ -568,15 +605,24 @@ def execute_quality_run(lease: QualityLease, *, readability_executor: Readabilit
                 execution_error=None,
                 completed_at=datetime.now(UTC),
             )
-            if is_current:
-                with tx.cursor() as cur:
-                    cur.execute(
-                        "UPDATE partition_data_unit_grid_status SET quality_status=%s,error_message=%s,updated_at=now() "
-                        "WHERE dataset_id=%s AND output_version=%s AND partition_status='completed'",
-                        (terminal_status, None if terminal_status in {"pass", "warn"} else "quality validation failed", run.dataset_id, run.output_version),
-                    )
+            with tx.cursor() as cur:
+                cur.execute(
+                    "UPDATE partition_data_unit_grid_status g SET quality_status=%s,error_message=%s,updated_at=now() "
+                    "WHERE g.dataset_id=%s AND g.output_version=%s AND g.partition_status='completed' "
+                    "AND NOT EXISTS (SELECT 1 FROM partition_quality_runs newer "
+                    "JOIN partition_quality_runs current ON current.quality_run_id=%s "
+                    "WHERE newer.dataset_id=g.dataset_id AND newer.output_version=g.output_version "
+                    "AND newer.quality_sequence > current.quality_sequence)",
+                    (
+                        terminal_status,
+                        None if terminal_status in {"pass", "warn"} else "quality validation failed",
+                        run.dataset_id,
+                        run.output_version,
+                        lease.quality_run_id,
+                    ),
+                )
             if is_current and auto_ingest_after_quality_enabled():
-                create_ingest_runs_after_quality(
+                created_ingest_count = create_ingest_runs_after_quality(
                     tx,
                     quality_run_id=lease.quality_run_id,
                     dataset_id=run.dataset_id,
@@ -584,6 +630,8 @@ def execute_quality_run(lease: QualityLease, *, readability_executor: Readabilit
                     quality_status=terminal_status,
                 )
             logger.info("quality.run_finished status=%s", terminal_status)
+        if created_ingest_count:
+            notify_ingest_ready()
     except (StaleQualityLease, QualityCompletionConflict):
         raise
     except Exception as exc:
@@ -647,22 +695,30 @@ class QualityRuntime:
 
     def stop(self) -> None:
         self._stop.set()
+        _DISPATCH_WAKEUP.set()
+        _EXECUTE_WAKEUP.set()
+        _INGEST_WAKEUP.set()
         for thread in self._threads:
             thread.join(timeout=max(1.0, self.poll_seconds * 4))
         self._threads = []
 
     def _dispatch_loop(self) -> None:
         while not self._stop.is_set():
+            _DISPATCH_WAKEUP.clear()
             try:
                 # 每轮少处理一些事件：一轮的时长不再随 backlog 线性增长，
                 # 新事件（output-version.completed）等的是一轮短迭代而不是一整批。
-                dispatch_quality_events(worker_id=f"{self.worker_id}:dispatch", limit=20)
+                allocated = dispatch_quality_events(worker_id=f"{self.worker_id}:dispatch", limit=20)
+                if allocated:
+                    notify_quality_execute()
             except Exception:
                 logger.exception("quality outbox dispatch failed")
-            self._stop.wait(self.poll_seconds)
+            if not self._stop.is_set():
+                _DISPATCH_WAKEUP.wait(self.poll_seconds)
 
     def _execute_loop(self) -> None:
         while not self._stop.is_set():
+            _EXECUTE_WAKEUP.clear()
             try:
                 store = require_open_gauss_domain_store()
                 with store.transaction() as tx:
@@ -672,7 +728,8 @@ class QualityRuntime:
                 self._execute_claimed_runs(leases)
             except Exception:
                 logger.exception("quality worker iteration failed")
-            self._stop.wait(self.poll_seconds)
+            if not self._stop.is_set():
+                _EXECUTE_WAKEUP.wait(self.poll_seconds)
 
     def _execute_claimed_runs(self, leases: list[QualityLease]) -> None:
         if self._stop.is_set() or not leases:
@@ -710,6 +767,7 @@ class QualityRuntime:
 
     def _ingest_loop(self) -> None:
         while not self._stop.is_set():
+            _INGEST_WAKEUP.clear()
             try:
                 if self._ingest_executor is None:
                     process_queued_ingest_scenes(limit=10, max_workers=self.ingest_workers)
@@ -717,7 +775,8 @@ class QualityRuntime:
                     self._ingest_executor()
             except Exception:
                 logger.exception("ingest worker iteration failed")
-            self._stop.wait(self.poll_seconds)
+            if not self._stop.is_set():
+                _INGEST_WAKEUP.wait(self.poll_seconds)
 
     def _postprocess_loop(self) -> None:
         assert self._reconcile_postprocess is not None

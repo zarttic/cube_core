@@ -296,7 +296,7 @@ describe('PartitionQualityDrawer', () => {
     expect(wrapper.text()).toContain('具体原因');
     expect(wrapper.text()).toContain('栅格文件读取异常');
     expect(wrapper.text()).not.toContain('source object does not exist or cannot be opened');
-    await wrapper.findAll('button').find((button) => button.text() === '导出质检结果').trigger('click');
+    await wrapper.findAll('button').find((button) => button.text() === '下载错误明细').trigger('click');
     expect(wrapper.emitted('export-quality-errors')[0][0]).toMatchObject({ quality_run_id: 'quality-run-1' });
   });
 
@@ -324,7 +324,7 @@ describe('PartitionQualityDrawer', () => {
     });
 
     expect(wrapper.get('[data-testid="force-cancel-partition"]').text()).toContain('强制终止剖分');
-    expect(wrapper.get('[data-testid="quality-export-content-quality-run-pass"]').text()).toContain('导出质检结果');
+    expect(wrapper.get('[data-testid="quality-export-content-quality-run-pass"]').text()).toContain('导出质检内容');
   });
 
   it('shows a detail load error with a retry action and keeps existing detail visible on refresh failure', async () => {
