@@ -13,6 +13,7 @@ from uuid import uuid4
 from cube_split.ingest.dataset_cleanup import (
     SOURCE_BUCKET_PREFIXES,
     SOURCE_PATH_MARKERS,
+    make_ingest_job_id,
 )
 from psycopg.rows import dict_row
 from psycopg.types.json import Jsonb
@@ -26,6 +27,7 @@ from cube_web.services.dataset_deletion import (
     execute_deletion_plan,
 )
 from cube_web.services.db_pool import _PostgresPool
+from cube_web.services.error_messages import sanitize_ingest_record_errors
 
 
 class ManagedDatasetNotFound(LookupError):
@@ -183,6 +185,8 @@ class DatasetManagementService:
         items, total = self.repository.list_detail(
             dataset_id, detail, limit=page_size, offset=(page - 1) * page_size
         )
+        if detail == "ingest-records":
+            items = [sanitize_ingest_record_errors(item) for item in items]
         return {"items": items, "total": total, "page": page, "page_size": page_size}
 
     def update_metadata(
@@ -288,7 +292,9 @@ class DatasetManagementService:
 
     def retry_failed_band_ingest(self, dataset_id: str, band_unit_id: str, *, actor: str) -> dict[str, Any]:
         self.get_dataset(dataset_id)
-        return self.repository.retry_failed_band_ingest(dataset_id, band_unit_id, actor=actor)
+        return sanitize_ingest_record_errors(
+            self.repository.retry_failed_band_ingest(dataset_id, band_unit_id, actor=actor)
+        )
 
     def validate_band_grid_deletion(self, dataset_id: str, band_unit_id: str, grid_type: str) -> None:
         self.get_dataset(dataset_id)
@@ -1214,11 +1220,14 @@ class OpenGaussDatasetManagementRepository:
         if grid_type not in {"geohash", "mgrs", "isea4h"}:
             raise ValueError(f"unsupported grid type: {grid_type}")
         with self._connection() as connection, connection.cursor(row_factory=dict_row) as cursor:
+            # 入队前预校验必须是纯只读：后台 delete_band_grid 会在自身事务里复查同样的守卫并持有行锁，
+            # 此处若 FOR UPDATE 会被后台删除任务的 scene_bands/status 行锁阻塞直至 statement_timeout（HTTP 500）。
+            # openGauss 无 lock_timeout GUC；保留 statement_timeout 兜底避免异常情况下 HTTP 线程长时间等待。
+            cursor.execute("SET LOCAL statement_timeout = '15s'")
             cursor.execute(
                 """SELECT sb.asset_id AS source_asset_id,sb.band_code,sb.scene_id
                      FROM scene_bands sb JOIN scenes s ON s.scene_id=sb.scene_id
-                    WHERE sb.band_unit_id=%s AND s.dataset_id=%s
-                    FOR UPDATE""",
+                    WHERE sb.band_unit_id=%s AND s.dataset_id=%s""",
                 (band_unit_id, dataset_id),
             )
             band = cursor.fetchone()
@@ -1227,8 +1236,7 @@ class OpenGaussDatasetManagementRepository:
             cursor.execute(
                 """SELECT partition_status,quality_status,ingest_status
                      FROM partition_data_unit_grid_status
-                    WHERE dataset_id=%s AND band_unit_id=%s AND grid_type=%s
-                    FOR UPDATE""",
+                    WHERE dataset_id=%s AND band_unit_id=%s AND grid_type=%s""",
                 (dataset_id, band_unit_id, grid_type),
             )
             statuses = cursor.fetchall()
@@ -1278,6 +1286,8 @@ class OpenGaussDatasetManagementRepository:
         object_uris: set[str] = set()
         affected_versions: set[str] = set()
         with self._connection() as connection, connection.cursor(row_factory=dict_row) as cursor:
+            # 单个删除事务最长运行 120s；超时后由连接上下文回滚释放全部行锁，杜绝小时级持锁。
+            cursor.execute("SET LOCAL statement_timeout = '120s'")
             cursor.execute(
                 """SELECT sb.asset_id AS source_asset_id,sb.band_code,sb.scene_id
                      FROM scene_bands sb JOIN scenes s ON s.scene_id=sb.scene_id
@@ -1342,7 +1352,10 @@ class OpenGaussDatasetManagementRepository:
             tile_rows = cursor.fetchall()
             tile_ids = [str(row["output_id"]) for row in tile_rows]
             affected_versions.update(str(row["output_version"]) for row in tile_rows if row.get("output_version"))
-            object_uris.update(str(row["tile_uri"]) for row in tile_rows if row.get("tile_uri"))
+            object_uris.update(
+                str(row["tile_uri"]) for row in tile_rows
+                if _owned_partition_object(row.get("tile_uri"), dataset_id)
+            )
 
             cursor.execute(
                 """SELECT output_id,output_version,value_ref_uri
@@ -1358,6 +1371,17 @@ class OpenGaussDatasetManagementRepository:
             deleted_ingest_records = 0
             ingest_run_ids: set[str] = set()
             if affected_versions:
+                # 先锁父表 ingest_runs 再锁子表 ingest_run_scenes（固定排序），与 ingest_repository._lock_run
+                # （ingest_runs -> ingest_run_scenes）保持同一加锁顺序，消除 AB-BA 互等。
+                cursor.execute(
+                    """SELECT ir.ingest_run_id FROM ingest_runs ir
+                        WHERE ir.dataset_id=%s AND ir.ingest_run_id IN (
+                              SELECT irs.ingest_run_id FROM ingest_run_scenes irs
+                               WHERE irs.scene_id=%s AND irs.output_version = ANY(%s::text[]))
+                        ORDER BY ir.ingest_run_id FOR UPDATE""",
+                    (dataset_id, band["scene_id"], sorted(affected_versions)),
+                )
+                cursor.fetchall()
                 cursor.execute(
                     """SELECT irs.ingest_run_id,irs.scene_id,irs.output_version,irs.band_unit_ids
                          FROM ingest_run_scenes irs
@@ -1429,43 +1453,15 @@ class OpenGaussDatasetManagementRepository:
             )
             deleted_tiles = cursor.rowcount
 
+            deleted_ingest_rows_by_table = self._delete_band_ingest_rows(
+                cursor, dataset_id, band_unit_id, affected_versions, object_uris
+            )
+
             deleted_grid_cells = 0
             for output_version in sorted(affected_versions):
-                cursor.execute(
-                    """UPDATE partition_grid_cells g SET
-                             tile_count=(SELECT count(*) FROM partition_tiles t
-                                          WHERE t.dataset_id=g.dataset_id AND t.output_version=g.output_version
-                                            AND t.grid_type=g.grid_type AND t.grid_level=g.grid_level
-                                            AND t.space_code=g.space_code
-                                            AND t.topology_code IS NOT DISTINCT FROM g.topology_code),
-                             index_count=(SELECT count(*) FROM partition_indexes i
-                                           WHERE i.dataset_id=g.dataset_id AND i.output_version=g.output_version
-                                             AND i.grid_type=g.grid_type AND i.grid_level=g.grid_level
-                                             AND i.space_code=g.space_code
-                                             AND i.topology_code IS NOT DISTINCT FROM g.topology_code)
-                       WHERE g.dataset_id=%s AND g.output_version=%s AND g.grid_type=%s""",
-                    (dataset_id, output_version, grid_type),
+                deleted_grid_cells += self._recount_and_prune_grid_cells(
+                    cursor, dataset_id, output_version, grid_type
                 )
-                cursor.execute(
-                    """DELETE FROM partition_grid_cells g
-                       WHERE g.dataset_id=%s AND g.output_version=%s AND g.grid_type=%s
-                         AND NOT EXISTS (
-                               SELECT 1 FROM partition_tiles t
-                                WHERE t.dataset_id=g.dataset_id AND t.output_version=g.output_version
-                                  AND t.grid_type=g.grid_type AND t.grid_level=g.grid_level
-                                  AND t.space_code=g.space_code
-                                  AND t.topology_code IS NOT DISTINCT FROM g.topology_code
-                         )
-                         AND NOT EXISTS (
-                               SELECT 1 FROM partition_indexes i
-                                WHERE i.dataset_id=g.dataset_id AND i.output_version=g.output_version
-                                  AND i.grid_type=g.grid_type AND i.grid_level=g.grid_level
-                                  AND i.space_code=g.space_code
-                                  AND i.topology_code IS NOT DISTINCT FROM g.topology_code
-                         )""",
-                    (dataset_id, output_version, grid_type),
-                )
-                deleted_grid_cells += cursor.rowcount
 
             if affected_versions:
                 versions = sorted(affected_versions)
@@ -1531,20 +1527,35 @@ class OpenGaussDatasetManagementRepository:
                         (dataset_id,),
                     )
 
-            safe_prefix = f"/partition/{dataset_id}/versions/"
-            for uri in sorted(object_uris):
-                parsed = urlparse(uri)
-                if parsed.scheme != "s3" or not parsed.netloc or not parsed.path.startswith(safe_prefix):
-                    continue
-                cursor.execute(
-                    """SELECT EXISTS (
-                             SELECT 1 FROM partition_tiles WHERE tile_uri=%s
-                             UNION ALL SELECT 1 FROM partition_indexes WHERE value_ref_uri=%s
-                           ) AS referenced""",
-                    (uri, uri),
-                )
-                if not cursor.fetchone()["referenced"]:
-                    object_uris.discard(uri)
+            # 只允许清理本数据集版本目录下自有的生成对象（remove_objects 只接受 partition/ 前缀下的配置桶键）。
+            candidate_uris = sorted(
+                uri for uri in object_uris if _owned_partition_object(uri, dataset_id)
+            )
+            object_uris.intersection_update(candidate_uris)
+            if candidate_uris:
+                # tile_uri / value_ref_uri 均无索引，原逐 URI EXISTS 每次全表扫两张 239 万行表（实测 6.72s/URI），
+                # 数千 URI 在单事务内扫描数小时并持锁。改为临时表一次批量求仍被引用的集合。
+                tmp_uris = f"tmp_del_uris_{uuid4().hex[:8]}"
+                try:
+                    cursor.execute(f"CREATE TEMP TABLE {tmp_uris} (uri text PRIMARY KEY)")
+                    with cursor.copy(f"COPY {tmp_uris} (uri) FROM STDIN") as copy:
+                        for uri in candidate_uris:
+                            copy.write_row((uri,))
+                    cursor.execute(
+                        f"""SELECT u.uri FROM {tmp_uris} u
+                            WHERE EXISTS (SELECT 1 FROM partition_tiles t WHERE t.tile_uri=u.uri)
+                               OR EXISTS (SELECT 1 FROM partition_indexes i WHERE i.value_ref_uri=u.uri)"""
+                    )
+                    referenced_uris = {str(row["uri"]) for row in cursor.fetchall()}
+                    # 仍被其它保留记录引用的对象不能删；无人引用的孤儿对象才交给 remove_objects 清理。
+                    for uri in candidate_uris:
+                        if uri in referenced_uris:
+                            object_uris.discard(uri)
+                finally:
+                    try:
+                        cursor.execute(f"DROP TABLE IF EXISTS {tmp_uris}")
+                    except Exception:
+                        pass
 
             object_cleanup_id = None
             if object_uris:
@@ -1567,19 +1578,165 @@ class OpenGaussDatasetManagementRepository:
                     (Jsonb(attributes), dataset_id),
                 )
 
-        return {
-            "dataset_id": dataset_id,
-            "band_unit_id": band_unit_id,
-            "grid_type": grid_type,
-            "deleted_statuses": deleted_statuses,
-            "deleted_tiles": deleted_tiles,
-            "deleted_indexes": deleted_indexes,
-            "deleted_grid_cells": deleted_grid_cells,
-            "deleted_ingest_records": deleted_ingest_records,
-            "affected_output_versions": sorted(affected_versions),
-            "object_uris": sorted(object_uris),
-            "object_cleanup_id": object_cleanup_id,
-        }
+            return {
+                "dataset_id": dataset_id,
+                "band_unit_id": band_unit_id,
+                "grid_type": grid_type,
+                "deleted_statuses": deleted_statuses,
+                "deleted_tiles": deleted_tiles,
+                "deleted_indexes": deleted_indexes,
+                "deleted_grid_cells": deleted_grid_cells,
+                "deleted_ingest_records": deleted_ingest_records,
+                "deleted_ingest_rows": sum(deleted_ingest_rows_by_table.values()),
+                "deleted_ingest_rows_by_table": deleted_ingest_rows_by_table,
+                "affected_output_versions": sorted(affected_versions),
+                "object_uris": sorted(object_uris),
+                "object_cleanup_id": object_cleanup_id,
+            }
+
+    @staticmethod
+    def _delete_band_ingest_rows(
+        cursor: Any,
+        dataset_id: str,
+        band_unit_id: str,
+        affected_versions: set[str],
+        object_uris: set[str],
+    ) -> dict[str, int]:
+        """Remove this band's rows in the ``rs_*`` ingest tables within the deletion transaction.
+
+        ``delete_band_grid`` previously deleted only ``ingest_runs`` / ``ingest_run_scenes``,
+        leaving ``rs_cube_cell_fact`` (and ``rs_entity_tile_asset`` / carbon facts) behind so
+        data services could still serve deleted tiles.  ``run_id`` is
+        ``make_ingest_job_id(dataset_id, output_version, band_unit_id)`` (see ``ingest_worker``),
+        which is unique per band and cannot touch another band's facts in a shared version.
+        Tables without a ``dataset`` column are filtered by ``run_id`` only; tables carrying
+        ``dataset`` are additionally scoped by ``dataset = %s``.  Missing tables are skipped.
+        """
+        versions = sorted({str(value) for value in affected_versions if value})
+        job_ids = sorted({make_ingest_job_id(dataset_id, version, band_unit_id) for version in versions})
+        if not job_ids:
+            return {}
+
+        candidate_specs: list[tuple[str, str, tuple[Any, ...], str | None]] = [
+            ("rs_cube_cell_fact", "run_id = ANY(%s::text[])", (job_ids,), "value_ref_uri"),
+            ("rs_carbon_observation_fact", "run_id = ANY(%s::text[])", (job_ids,), None),
+            ("rs_entity_tile_asset", "dataset = %s AND run_id = ANY(%s::text[])", (dataset_id, job_ids), "tile_uri"),
+            ("rs_raw_scene_asset", "dataset = %s AND run_id = ANY(%s::text[])", (dataset_id, job_ids), "raw_cog_uri"),
+            ("rs_product_cell_fact", "dataset = %s AND run_id = ANY(%s::text[])", (dataset_id, job_ids), None),
+            ("rs_product_asset", "dataset = %s AND run_id = ANY(%s::text[])", (dataset_id, job_ids), "cog_uri"),
+            ("rs_ingest_job", "job_id = ANY(%s::text[])", (job_ids,), None),
+        ]
+        table_names = sorted({spec[0] for spec in candidate_specs})
+        cursor.execute(
+            """SELECT c.relname FROM pg_class c
+                JOIN pg_namespace n ON n.oid = c.relnamespace
+               WHERE c.relname = ANY(%s::text[])
+                 AND c.relkind IN ('r', 'p')
+                 AND n.nspname = ANY(current_schemas(false))""",
+            (table_names,),
+        )
+        known_tables: set[str] = set()
+        for row in cursor.fetchall():
+            value = row.get("relname") if isinstance(row, dict) else row[0]
+            if value is not None:
+                known_tables.add(str(value))
+
+        deleted_by_table: dict[str, int] = {}
+        for table, predicate, params, uri_column in candidate_specs:
+            if table not in known_tables:
+                continue
+            if uri_column:
+                cursor.execute(
+                    f"SELECT {uri_column} FROM {table} WHERE {predicate}",
+                    params,
+                )
+                for row in cursor.fetchall():
+                    value = row.get(uri_column) if isinstance(row, dict) else row[0]
+                    if _owned_partition_object(value, dataset_id):
+                        object_uris.add(str(value))
+            cursor.execute(f"DELETE FROM {table} WHERE {predicate}", params)
+            deleted_by_table[table] = max(int(cursor.rowcount or 0), 0)
+        return deleted_by_table
+
+    @staticmethod
+    def _recount_and_prune_grid_cells(cursor: Any, dataset_id: str, output_version: str, grid_type: str) -> int:
+        """Recount shared grid cells via grouped aggregates and prune/update by PK.
+
+        The former per-cell correlated count subqueries (``IS NOT DISTINCT FROM`` plus non-prefix
+        ``space_code`` index columns) cost ~245 ms per cell and locked every band's shared cells for
+        hours. Python dict keys keep exact ``None`` vs string topology semantics without SQL NULL-join
+        traps; only changed cells are updated and only true orphans (both counts zero) are deleted.
+        """
+        cursor.execute(
+            """SELECT space_code,topology_code,grid_level,count(*) AS cnt FROM partition_tiles
+                WHERE dataset_id=%s AND output_version=%s AND grid_type=%s
+                GROUP BY space_code,topology_code,grid_level""",
+            (dataset_id, output_version, grid_type),
+        )
+        tile_counts = {(r["space_code"], r["topology_code"], r["grid_level"]): int(r["cnt"]) for r in cursor.fetchall()}
+        cursor.execute(
+            """SELECT space_code,topology_code,grid_level,count(*) AS cnt FROM partition_indexes
+                WHERE dataset_id=%s AND output_version=%s AND grid_type=%s
+                GROUP BY space_code,topology_code,grid_level""",
+            (dataset_id, output_version, grid_type),
+        )
+        index_counts = {(r["space_code"], r["topology_code"], r["grid_level"]): int(r["cnt"]) for r in cursor.fetchall()}
+        # FOR UPDATE 先把本版本共享格网行锁住：两个共享 output_version 的并发删除在此串行，
+        # 后拿锁的事务在后续聚合语句（READ COMMITTED 逐语句快照）中读到前者已提交的最新计数，避免按过期快照误删/误写。
+        cursor.execute(
+            """SELECT output_id,space_code,topology_code,grid_level,tile_count,index_count
+                 FROM partition_grid_cells
+                WHERE dataset_id=%s AND output_version=%s AND grid_type=%s
+                FOR UPDATE""",
+            (dataset_id, output_version, grid_type),
+        )
+        orphan_ids: list[str] = []
+        changed: list[tuple[str, int, int]] = []
+        for row in cursor.fetchall():
+            key = (row["space_code"], row["topology_code"], row["grid_level"])
+            new_tc = tile_counts.get(key, 0)
+            new_ic = index_counts.get(key, 0)
+            oid = str(row["output_id"])
+            if new_tc == 0 and new_ic == 0:
+                orphan_ids.append(oid)
+            elif int(row["tile_count"] or 0) != new_tc or int(row["index_count"] or 0) != new_ic:
+                changed.append((oid, new_tc, new_ic))
+
+        if not orphan_ids and not changed:
+            return 0
+
+        suffix = uuid4().hex[:8]
+        tmp_del = f"tmp_gc_del_{suffix}"
+        tmp_upd = f"tmp_gc_upd_{suffix}"
+        try:
+            if orphan_ids:
+                cursor.execute(f"CREATE TEMP TABLE {tmp_del} (output_id text PRIMARY KEY)")
+                with cursor.copy(f"COPY {tmp_del} (output_id) FROM STDIN") as copy:
+                    for oid in orphan_ids:
+                        copy.write_row((oid,))
+            if changed:
+                cursor.execute(
+                    f"CREATE TEMP TABLE {tmp_upd} (output_id text PRIMARY KEY,tile_count integer,index_count integer)"
+                )
+                with cursor.copy(f"COPY {tmp_upd} (output_id,tile_count,index_count) FROM STDIN") as copy:
+                    for item in changed:
+                        copy.write_row(item)
+            if changed:
+                cursor.execute(
+                    f"""UPDATE partition_grid_cells g SET tile_count=u.tile_count,index_count=u.index_count
+                         FROM {tmp_upd} u WHERE g.output_id=u.output_id"""
+                )
+            if orphan_ids:
+                cursor.execute(
+                    f"DELETE FROM partition_grid_cells g USING {tmp_del} d WHERE g.output_id=d.output_id"
+                )
+            return len(orphan_ids)
+        finally:
+            for table_name in (tmp_del, tmp_upd):
+                try:
+                    cursor.execute(f"DROP TABLE IF EXISTS {table_name}")
+                except Exception:
+                    pass
 
     def record_object_cleanup_pending(
         self, dataset_id: str, object_uris: tuple[str, ...], *, error: str | None, actor: str

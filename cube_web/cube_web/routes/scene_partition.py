@@ -9,6 +9,7 @@ from pydantic import BaseModel, Field
 
 from cube_web.routes.auth import current_actor, require_admin
 from cube_web.services import load_batch_deletion
+from cube_web.services.carbon_monthly import get_carbon_monthly_aggregates
 from cube_web.services.db_pool import _PostgresPool
 from cube_web.services.scene_contracts import (
     CarbonFootprintPreviewRequest,
@@ -153,6 +154,29 @@ def create_scene_partition_router(
             return service.preview_carbon_grid(payload)
         except ValueError as exc:
             raise HTTPException(status_code=422, detail=str(exc)) from exc
+
+    @router.get("/carbon/monthly-aggregates")
+    def carbon_monthly_aggregates(
+        request: Request,
+        dataset_id: str,
+        output_version: str | None = None,
+        month: str | None = None,
+        satellite: str | None = None,
+        page: int = 1,
+        page_size: int = 20,
+    ) -> dict:
+        require_admin(current_actor(request))
+        try:
+            return get_carbon_monthly_aggregates(
+                dataset_id=dataset_id,
+                output_version=output_version,
+                month=month,
+                satellite=satellite,
+                page=page,
+                page_size=page_size,
+            )
+        except ValueError as exc:
+            raise HTTPException(status_code=404, detail=str(exc)) from exc
 
     @router.post("/runs", response_model=ScenePartitionRunResponse, status_code=202)
     def submit_partition_run(payload: ScenePartitionRunRequest, request: Request) -> dict:

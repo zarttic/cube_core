@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import queue
 import threading
+import time
 from typing import Any
 
 from cube_split import runtime_config
@@ -29,6 +30,50 @@ def _acquire_timeout_seconds() -> float:
     return float(_env_int("CUBE_WEB_PG_POOL_ACQUIRE_TIMEOUT_SECONDS", 30))
 
 
+def _connect_timeout_seconds() -> int:
+    return _env_int("CUBE_WEB_PG_POOL_CONNECT_TIMEOUT_SECONDS", 10, minimum=1)
+
+
+def _max_lifetime_seconds() -> float:
+    return float(_env_int("CUBE_WEB_PG_POOL_MAX_LIFETIME_SECONDS", 1800, minimum=0))
+
+
+def _max_idle_seconds() -> float:
+    return float(_env_int("CUBE_WEB_PG_POOL_MAX_IDLE_SECONDS", 300, minimum=0))
+
+
+def _ping_idle_seconds() -> float:
+    return float(_env_int("CUBE_WEB_PG_POOL_PING_IDLE_SECONDS", 30, minimum=0))
+
+
+def _ping_connection(conn: Any) -> bool:
+    """Validate an idle connection with SELECT 1, tolerating minimal mocks."""
+    cursor_fn = getattr(conn, "cursor", None)
+    if cursor_fn is None:
+        return True
+    try:
+        with cursor_fn() as cur:
+            cur.execute("SELECT 1")
+            cur.fetchone()
+    except AttributeError:
+        return True
+    except BaseException:
+        return False
+    rollback = getattr(conn, "rollback", None)
+    if callable(rollback):
+        try:
+            rollback()
+        except BaseException:
+            return False
+    return True
+
+
+def _unpack_pool_entry(item: Any, now: float) -> tuple[Any, float, float]:
+    if isinstance(item, tuple) and len(item) == 3:
+        return item
+    return item, now, now
+
+
 class _PostgresPool:
     """Minimal thread-safe PostgreSQL/OpenGauss connection pool.
 
@@ -51,12 +96,17 @@ class _PostgresPool:
         self._max_size = max_size
         self._queue: queue.Queue[Any] = queue.Queue()
         self._created = 0
+        self._conn_created_at: dict[int, float] = {}
         self._lock = threading.Lock()
 
     def _new_conn(self):
         import psycopg
 
-        return psycopg.connect(self._dsn, client_encoding="UTF8")
+        timeout = _connect_timeout_seconds()
+        try:
+            return psycopg.connect(self._dsn, client_encoding="UTF8", connect_timeout=timeout)
+        except TypeError:
+            return psycopg.connect(self._dsn, client_encoding="UTF8")
 
     def _reserve_slot(self) -> bool:
         with self._lock:
@@ -65,9 +115,16 @@ class _PostgresPool:
             self._created += 1
             return True
 
-    def _decrement_created(self) -> None:
+    def _decrement_created(self, conn: Any = None) -> None:
         with self._lock:
+            if conn is not None:
+                self._conn_created_at.pop(id(conn), None)
             self._created -= 1
+
+    def _track_created_at(self, conn: Any, created_at: float) -> float:
+        with self._lock:
+            self._conn_created_at[id(conn)] = created_at
+        return created_at
 
     def _create_tracked(self):
         """Create a connection after reserving a slot, rolling it back on failure."""
@@ -79,6 +136,7 @@ class _PostgresPool:
         if getattr(conn, "closed", False):
             self._discard(conn)
             raise RuntimeError("database connection was closed during creation")
+        self._track_created_at(conn, time.monotonic())
         return conn
 
     def _ensure_min_size(self) -> None:
@@ -89,50 +147,94 @@ class _PostgresPool:
                     return
                 self._created += 1
             conn = self._create_tracked()
-            self._queue.put(conn)
+            now = self._conn_created_at.get(id(conn), time.monotonic())
+            self._queue.put((conn, now, now))
 
     def _discard(self, conn) -> None:
         try:
             conn.close()
         except BaseException:
             pass
-        self._decrement_created()
+        self._decrement_created(conn)
 
     def _acquire(self):
         self._ensure_min_size()
         while True:
             try:
-                conn = self._queue.get_nowait()
+                item = self._queue.get_nowait()
             except queue.Empty:
                 if self._reserve_slot():
                     return self._create_tracked()
                 timeout = _acquire_timeout_seconds()
                 try:
-                    conn = self._queue.get(timeout=timeout)
+                    item = self._queue.get(timeout=timeout)
                 except queue.Empty:
                     # A slot may have been discarded while this borrower waited.
                     if self._reserve_slot():
                         return self._create_tracked()
                     try:
-                        conn = self._queue.get_nowait()
+                        item = self._queue.get_nowait()
                     except queue.Empty:
                         raise RuntimeError(
                             f"Timed out acquiring a database connection after {timeout:.0f}s "
                             f"(pool max_size={self._max_size}, dsn pool exhausted)"
                         ) from None
+            now = time.monotonic()
+            conn, created_at, last_used_at = _unpack_pool_entry(item, now)
             if getattr(conn, "closed", False):
                 self._discard(conn)
                 continue
+            max_lifetime = _max_lifetime_seconds()
+            if max_lifetime > 0 and (now - created_at) >= max_lifetime:
+                self._discard(conn)
+                continue
+            max_idle = _max_idle_seconds()
+            idle_for = now - last_used_at
+            if max_idle > 0 and idle_for >= max_idle:
+                self._discard(conn)
+                continue
+            ping_idle = _ping_idle_seconds()
+            if ping_idle > 0 and idle_for >= ping_idle and not _ping_connection(conn):
+                self._discard(conn)
+                continue
+            self._track_created_at(conn, created_at)
             return conn
 
-    def _release(self, conn):
+    def _release(self, conn, created_at: float | None = None):
         if getattr(conn, "closed", False):
             self._discard(conn)
             return
-        self._queue.put(conn)
+        now = time.monotonic()
+        if created_at is None:
+            with self._lock:
+                created_at = self._conn_created_at.get(id(conn), now)
+        max_lifetime = _max_lifetime_seconds()
+        if max_lifetime > 0 and (now - created_at) >= max_lifetime:
+            self._discard(conn)
+            return
+        self._queue.put((conn, created_at, now))
+
+    def close(self) -> None:
+        """Close all idle pooled connections cleanly."""
+        while True:
+            try:
+                item = self._queue.get_nowait()
+            except queue.Empty:
+                break
+            conn, _, _ = _unpack_pool_entry(item, time.monotonic())
+            self._discard(conn)
 
     def connection(self):
         return _PoolContext(self)
+
+    @classmethod
+    def close_all(cls) -> None:
+        """Close idle connections across all registered DSN pools."""
+        with cls._pools_lock:
+            pools = list(cls._pools.values())
+            cls._pools.clear()
+        for pool in pools:
+            pool.close()
 
     @classmethod
     def for_dsn(cls, dsn: str, min_size: int = _DEFAULT_MIN_SIZE, max_size: int | None = None) -> "_PostgresPool":

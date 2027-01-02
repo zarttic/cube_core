@@ -1,7 +1,19 @@
 from fastapi import APIRouter
 
-from grid_core.app.models.request import STCodeBatchGenerateRequest, STCodeGenerateRequest, STCodeParseRequest
-from grid_core.app.models.response import STCodeBatchGenerateResponse, STCodeGenerateResponse, STCodeParseResponse
+from grid_core.app.models.request import (
+    SfcCodeDecodeRequest,
+    SfcCodeEncodeRequest,
+    STCodeBatchGenerateRequest,
+    STCodeGenerateRequest,
+    STCodeParseRequest,
+)
+from grid_core.app.models.response import (
+    SfcCodeDecodeResponse,
+    SfcCodeEncodeResponse,
+    STCodeBatchGenerateResponse,
+    STCodeGenerateResponse,
+    STCodeParseResponse,
+)
 from grid_core.app.services.code_service import CodeService
 
 router = APIRouter(prefix="/code", tags=["code"])
@@ -38,3 +50,50 @@ def batch_generate_st(req: STCodeBatchGenerateRequest) -> STCodeBatchGenerateRes
         time_granularity=req.time_granularity,
     )
     return STCodeBatchGenerateResponse(st_codes=st_codes, statistics={"count": len(st_codes)})
+
+
+@router.post("/sfc/encode", response_model=SfcCodeEncodeResponse)
+def encode_sfc(req: SfcCodeEncodeRequest) -> SfcCodeEncodeResponse:
+    result = service.generate_sfc_st_code(
+        timestamp=req.timestamp,
+        rule=req.rule,
+        bit_width=req.bit_width,
+        time_granularity=req.time_granularity,
+        point=req.point,
+        grid_type=req.grid_type,
+        requested_grid_level=req.requested_grid_level,
+        address=req.address,
+    )
+    return SfcCodeEncodeResponse(
+        rule=result.rule,
+        bit_width=result.bit_width,
+        grid_type=result.grid_type,
+        grid_level=result.grid_level,
+        spatial_index=result.spatial_index,
+        center=result.center,
+        bbox=result.bbox,
+        timestamp=result.timestamp,
+        time_code=result.time_code,
+        space_code=result.space_code,
+        code_hex=result.code_hex,
+        code_int=result.code_int,
+    )
+
+
+@router.post("/sfc/decode", response_model=SfcCodeDecodeResponse)
+def decode_sfc(req: SfcCodeDecodeRequest) -> SfcCodeDecodeResponse:
+    result = service.parse_sfc_st_code(req.code, bit_width=req.bit_width)
+    return SfcCodeDecodeResponse(
+        rule=result.rule,
+        bit_width=result.bit_width,
+        grid_type=result.grid_type,
+        grid_level=result.grid_level,
+        spatial_index=result.spatial_index,
+        center=result.center,
+        bbox=result.bbox,
+        timestamp=result.timestamp,
+        time_code=result.time_code,
+        space_code=result.space_code,
+        code_hex=result.code_hex,
+        code_int=result.code_int,
+    )

@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import json
+from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass
 from datetime import UTC, datetime
 from typing import Any, Callable
@@ -228,7 +229,11 @@ def _load_snapshot(
             tile_ref_column = "i.tile_output_id,"
         else:
             attribute_columns = "CAST(i.attributes AS TEXT) AS attributes,"
-            index_lock = " FOR SHARE OF i,a,sb,g" if lock_for_remote_write else ""
+            # 非 carbon 也不在主索引查询里逐行 JOIN partition_grid_cells：
+            # space_code 在格网唯一索引中位于未约束的 normalized_topology_code 之后，且 topology_code 的 OR IS NULL
+            # 条件不可 sargable，6.99 万行索引会退化成每行数万次索引元组扫描（实测约 15.6 ms/行、全量 >18 分钟）。
+            # 格网几何/bbox 与缺格网校验统一由下方批量 cells 字典回填完成；远程写锁由批量格网 SELECT FOR SHARE 覆盖。
+            index_lock = " FOR SHARE OF i,a,sb" if lock_for_remote_write else ""
             tile_relation = (
                 "(SELECT output_id,width,height,checksum FROM partition_tiles "
                 "WHERE dataset_id=%s AND output_version=%s FOR SHARE)" if lock_for_remote_write else "partition_tiles"
@@ -236,11 +241,7 @@ def _load_snapshot(
             tile_params = (output_dataset_id, output_version) if lock_for_remote_write else ()
             tile_columns = ",t.width,t.height,t.checksum AS tile_checksum"
             tile_ref_column = ""
-            grid_join = (
-                "JOIN partition_grid_cells g ON g.dataset_id=i.dataset_id AND g.output_version=i.output_version "
-                " AND g.grid_type=i.grid_type AND g.grid_level=i.grid_level AND g.space_code=i.space_code "
-                " AND (g.topology_code=i.topology_code OR (g.topology_code IS NULL AND i.topology_code IS NULL)) "
-            )
+            grid_join = ""
         cur.execute(
             "SELECT i.output_id,i.dataset_id,i.output_version,i.source_asset_id,i.band_code,"
             "i.acquisition_time,i.time_bucket,i.grid_type,i.grid_level,i.topology_code,i.space_code,i.st_code,"
@@ -268,7 +269,7 @@ def _load_snapshot(
         # 把它们逐行 JOIN 出来意味着上万次随机 TOAST 读(实测 6.62 s 里占 1.8 s), 一次性批量取回再回填
         # 只要 0.01 s。carbon 主查询不再 JOIN 格元/瓦片，避免逐行索引探测(实测 6,000 行主查询
         # 0.34 s -> 0.09 s)，仍由下面的逐行校验拒绝缺少格元的索引行。
-        cell_lock = " FOR SHARE" if lock_for_remote_write and is_carbon else ""
+        cell_lock = " FOR SHARE" if lock_for_remote_write else ""
         cur.execute(
             "SELECT grid_type, grid_level, space_code, topology_code, bbox, geometry "
             "FROM partition_grid_cells WHERE dataset_id=%s AND output_version=%s" + cell_lock,
@@ -398,6 +399,7 @@ def prepare_managed_raster_rows(
                 "nodata": None, "valid_pixel_ratio": 1.0, "partition_type": "entity", "data_type": dataset["data_type"],
             })
     facts: list[CubeFactRecord] = []
+    provenance_cache: dict[tuple[str, tuple[str, ...]], str] = {}
     for key, candidates in fact_candidates.items():
         winner_row, winner_scene, _ = max(candidates, key=lambda item: (item[2], str(item[1]["scene_id"])))
         cell_key = (key[0], key[1], key[2], str(winner_row.get("topology_code") or ""))
@@ -413,10 +415,19 @@ def prepare_managed_raster_rows(
             )
             cell_geom_text[cell_key] = geom_text
         candidate_scene_ids = sorted({str(item[1]["scene_id"]) for item in candidates})
+        winner_scene_id = str(winner_scene["scene_id"])
+        prov_key = (winner_scene_id, tuple(candidate_scene_ids))
+        provenance_text = provenance_cache.get(prov_key)
+        if provenance_text is None:
+            provenance_text = json.dumps(
+                {"winner_scene_id": winner_scene_id, "candidate_scene_ids": candidate_scene_ids, "rule": "quality_approved_output"},
+                separators=(",", ":"),
+            )
+            provenance_cache[prov_key] = provenance_text
         facts.append(CubeFactRecord(
             key[0], key[1], key[2], key[3], key[4], str(winner_row["st_code"]), *bounds, geom_text,
             str(winner_row["value_ref_uri"]), len(candidate_scene_ids),
-            json.dumps({"winner_scene_id": str(winner_scene["scene_id"]), "candidate_scene_ids": candidate_scene_ids, "rule": "quality_approved_output"}),
+            provenance_text,
             "quality_approved_output", version, job_id,
         ))
     return ManagedRasterRows(dataset["dataset_id"], sensor, list(raw.values()), facts, entity_rows)
@@ -572,8 +583,7 @@ def _verify_targets(conn: Any, job_id: str, version: str, result: ManagedIngestR
             )
             cur.execute(
                 f"""SELECT count(*) FROM {table}
-                    WHERE CAST(run_id AS VARCHAR(128))=%s::varchar(128)
-                      AND CAST({version_columns[table]} AS VARCHAR(128))=%s::varchar(128){geometry_clause}""",
+                    WHERE run_id=%s AND {version_columns[table]}=%s{geometry_clause}""",
                 (job_id, version),
             )
             actual = int(cur.fetchone()[0])
@@ -606,8 +616,9 @@ def _verify_minio_objects(snapshot: dict[str, Any]) -> None:
             value_uris.add(uri)
             if row.get("tile_checksum"):
                 tile_checksums[uri] = str(row["tile_checksum"])
-    uris = source_uris | value_uris
-    for uri in sorted(uris):
+    uris = sorted(source_uris | value_uris)
+
+    def verify_uri(uri: str) -> None:
         parsed = urlparse(uri)
         if parsed.scheme != "s3" or not parsed.netloc or not parsed.path.lstrip("/"):
             raise RuntimeError(f"managed ingest object is not a valid MinIO URI: {uri}")
@@ -625,6 +636,14 @@ def _verify_minio_objects(snapshot: dict[str, Any]) -> None:
             actual_checksum = metadata.get("checksum-sha256") or metadata.get("x-amz-meta-checksum-sha256")
             if actual_checksum != expected_checksum:
                 raise RuntimeError(f"managed entity tile checksum mismatch: {uri}")
+
+    if len(uris) <= 1:
+        for uri in uris:
+            verify_uri(uri)
+        return
+    with ThreadPoolExecutor(max_workers=min(8, len(uris))) as pool:
+        for _ in pool.map(verify_uri, uris):
+            pass
 
 
 def _timestamp() -> str:

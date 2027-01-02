@@ -342,6 +342,50 @@ describe('PartitionView map workspace', () => {
     expect(wrapper.get('[data-testid="partition-map-stub"]').attributes('data-geometry-count')).toBe('2');
   });
 
+  it('passes null preview_crs for MGRS preview when assets use geographic CRS', async () => {
+    requestJson.mockResolvedValue({
+      cells: [{ space_code: '30UUD', grid_level: 0, geometry: null, bbox: [-6, 52, -4.5, 53] }],
+      preview_cells: [{
+        space_code: 'preview-30-300000-5700000',
+        grid_level: 0,
+        geometry: {
+          type: 'Polygon',
+          coordinates: [[[-6, 51.5], [-4.5, 51.5], [-4.5, 52.5], [-6, 52.5], [-6, 51.5]]],
+        },
+      }],
+      statistics: { cell_count: 18 },
+    });
+    const store = usePartitionStore();
+    store.setDatasets('radar', [{
+      dataset_id: 'radar-mgrs',
+      data_type: 'radar',
+      crs: 'EPSG:4326',
+      scenes: [{ scene_id: 'scene-radar' }],
+      assets: [{ source_asset_id: 'asset-radar', bbox: [-6.65, 50.91, -2.46, 52.82], crs: 'EPSG:4326' }],
+      partition: { grid_type: 'mgrs', requested_grid_level: 0, partition_method: 'logical' },
+    }]);
+    const wrapper = mount(PartitionView, {
+      global: {
+        stubs: {
+          GlobeMap: GlobeMapStub, ...layoutStubs, GridParameters: true,
+          BatchAssetsPanel: true, QualityView: true, DataManagementView: true,
+          'el-drawer': { template: '<div><slot /></div>' },
+        },
+      },
+    });
+
+    await wrapper.get('[data-testid="partition-module-radar"]').trigger('click');
+    await wrapper.get('[data-testid="load-map"]').trigger('click');
+    await flushPromises();
+
+    const coverCall = requestJson.mock.calls.find(([path]) => path === '/v1/grid/cover');
+    expect(coverCall[1]).toEqual(expect.objectContaining({
+      grid_type: 'mgrs', preview_mode: 'continuous', preview_crs: null,
+    }));
+    expect(wrapper.vm.activeGridGeometries).toHaveLength(1);
+    expect(wrapper.vm.activeGridGeometries[0].label).toBe('preview-30-300000-5700000');
+  });
+
   it('loads selected carbon source footprints onto the map', async () => {
     const store = usePartitionStore();
     store.setDatasets('carbon', [{
@@ -1173,7 +1217,7 @@ describe('PartitionView map workspace', () => {
 
     await wrapper.vm.submit();
 
-    expect(successMessage).toHaveBeenCalledWith('已合并到已有剖分记录（第 2 次剖分）：partition-run-open');
+    expect(successMessage).toHaveBeenCalledWith('剖分任务已提交，剖分批次：partition-run-open（已合并到已有剖分记录，第 2 次剖分）');
     successMessage.mockRestore();
   });
 

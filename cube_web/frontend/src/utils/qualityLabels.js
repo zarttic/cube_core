@@ -32,6 +32,7 @@ const ruleLabels = {
   carbon_schema: '碳卫星数据结构',
   carbon_coordinates: '碳卫星坐标有效性', carbon_xco2_range: 'XCO2 数值范围',
   carbon_sif_range: 'SIF 数值范围',
+  nodata_ratio: 'NoData 比例检查', pixel_anomaly: '像元异常检查',
 };
 
 const errorLabels = {
@@ -49,6 +50,7 @@ const errorLabels = {
   invalid_coordinates: '观测坐标无效', xco2_out_of_range: 'XCO2 数值超出范围',
   sif_out_of_range: 'SIF 数值超出范围',
   missing_quality_flag: '缺少质量标识', output_count_mismatch: '输出数量不一致',
+  nodata_ratio_exceeded: 'NoData 比例超限', pixel_value_anomaly: '存在异常像元',
 };
 
 export function isActiveQualityRuleCode(code) {

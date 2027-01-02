@@ -5,7 +5,8 @@ from __future__ import annotations
 import json
 import logging
 import math
-from collections import deque
+import threading
+from collections import OrderedDict, deque
 from pathlib import Path
 from typing import Any, Callable
 from urllib.parse import urlparse
@@ -31,6 +32,49 @@ logger = logging.getLogger(__name__)
 DEFAULT_CARBON_MAX_IN_FLIGHT = 4
 DEFAULT_CARBON_MAX_IN_FLIGHT_CAP = 64
 DEFAULT_CARBON_MAX_RETRIES = 1
+DEFAULT_RAY_WORKER_MAX_CALLS = 100
+_REMOTE_CACHE_MAX_SIZE = 32
+_REMOTE_CACHE: OrderedDict[tuple[int, int, Any, int], tuple[Any, Any, Any]] = OrderedDict()
+_REMOTE_CACHE_LOCK = threading.Lock()
+
+
+def _ray_worker_max_calls() -> int:
+    raw = str(runtime_config.env_text("CUBE_RAY_WORKER_MAX_CALLS", str(DEFAULT_RAY_WORKER_MAX_CALLS)) or "").strip()
+    if not raw:
+        return DEFAULT_RAY_WORKER_MAX_CALLS
+    try:
+        return max(0, int(raw))
+    except ValueError:
+        return DEFAULT_RAY_WORKER_MAX_CALLS
+
+
+def _cached_remote(ray_module: Any, fn: Any, *, max_calls: int | None = None) -> Any:
+    effective_max_calls = _ray_worker_max_calls() if max_calls is None else max(0, int(max_calls))
+    remote_attr = ray_module.remote
+    remote_id_target = getattr(remote_attr, "__func__", remote_attr)
+    key = (id(ray_module), id(remote_id_target), fn, effective_max_calls)
+    with _REMOTE_CACHE_LOCK:
+        entry = _REMOTE_CACHE.get(key)
+        if entry is not None and entry[0] is ray_module and entry[1] is remote_id_target:
+            _REMOTE_CACHE.move_to_end(key)
+            return entry[2]
+    if effective_max_calls > 0:
+        try:
+            remote_fn = remote_attr(max_calls=effective_max_calls)(fn)
+        except TypeError:
+            remote_fn = remote_attr(fn)
+    else:
+        remote_fn = remote_attr(fn)
+    with _REMOTE_CACHE_LOCK:
+        existing = _REMOTE_CACHE.get(key)
+        if existing is not None and existing[0] is ray_module and existing[1] is remote_id_target:
+            _REMOTE_CACHE.move_to_end(key)
+            return existing[2]
+        _REMOTE_CACHE[key] = (ray_module, remote_id_target, remote_fn)
+        _REMOTE_CACHE.move_to_end(key)
+        while len(_REMOTE_CACHE) > _REMOTE_CACHE_MAX_SIZE:
+            _REMOTE_CACHE.popitem(last=False)
+    return remote_fn
 
 
 class SourceObjectMissingError(ValueError):
@@ -1322,7 +1366,7 @@ def _run_carbon_dataset_jobs(
             )
     else:
         driver_timing.add_counter("ray_init_reused")
-    execute = ray.remote(_execute_carbon_dataset_payload)
+    execute = _cached_remote(ray, _execute_carbon_dataset_payload)
     max_retries = _carbon_max_retries()
     limit = _carbon_max_in_flight(payloads[0].get("worker_container_limit"), ray=ray)
     driver_timing.set_attribute("max_in_flight", limit)
@@ -1390,7 +1434,7 @@ def _run_carbon_dataset_jobs(
         })
 
     if plan_tasks:
-        plan_remote = ray.remote(_carbon_plan_asset_payload)
+        plan_remote = _cached_remote(ray, _carbon_plan_asset_payload)
 
         def on_plan_success(task: dict[str, Any], result: Any) -> None:
             try:
@@ -2065,7 +2109,15 @@ class NormalizedPartitionDatasetRunner:
         settings = runtime_config.minio_settings()
         if not all((settings.endpoint, settings.access_key, settings.secret_key)):
             return
-        client = Minio(settings.endpoint, access_key=settings.access_key, secret_key=settings.secret_key, secure=settings.secure)
+        from cube_web.services.minio_client import get_minio_client
+
+        client = get_minio_client(
+            settings.endpoint,
+            settings.access_key,
+            settings.secret_key,
+            settings.secure,
+            minio_cls=Minio,
+        )
         failures: list[str] = []
         checked_objects: set[tuple[str, str]] = set()
         for payload in payloads:

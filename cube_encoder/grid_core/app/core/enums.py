@@ -24,3 +24,8 @@ class TimeGranularity(str, Enum):
     HOUR = "hour"
     DAY = "day"
     MONTH = "month"
+
+
+class SfcRule(str, Enum):
+    MORTON = "morton"
+    HILBERT = "hilbert"

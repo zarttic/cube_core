@@ -4,6 +4,7 @@ import { DownloadOutline } from '@vicons/ionicons5';
 
 import DetailDrawer from '@/components/DetailDrawer.vue';
 import StatusTag from '@/components/StatusTag.vue';
+import CarbonAggregateDialog from '@/views/quality/CarbonAggregateDialog.vue';
 import { gridDefinition, nativeLevelLabel } from '@/utils/grid';
 import { formatShanghaiTime } from '@/utils/time';
 import {
@@ -23,6 +24,15 @@ const props = defineProps({
 });
 const emit = defineEmits(['close', 'retry-detail', 'cancel-partition', 'retry-failed-partition', 'retry-quality-run', 'export-quality-errors', 'open-quality-detail']);
 const cancelConfirmVisible = ref(false);
+const carbonAggregateVisible = ref(false);
+const carbonAggregateDatasetId = ref('');
+const carbonAggregateOutputVersion = ref('');
+
+function openCarbonAggregates(datasetId, outputVersion = '') {
+  carbonAggregateDatasetId.value = datasetId;
+  carbonAggregateOutputVersion.value = outputVersion || '';
+  carbonAggregateVisible.value = true;
+}
 
 const treeProps = { children: 'children', label: 'label' };
 const title = computed(() => props.detail ? `剖分批次 ${props.detail.partition_run_id}` : '剖分批次质检');
@@ -72,6 +82,7 @@ const qualityRuns = computed(() => (props.detail?.datasets || []).flatMap((datas
     dataset_id: run.dataset_id || dataset.dataset_id,
     dataset_code: run.dataset_code || dataset.dataset_code,
     dataset_title: run.dataset_title || dataset.dataset_title,
+    data_type: run.data_type || dataset.data_type || '',
     datasetLabel: dataset.dataset_title || dataset.dataset_code || dataset.dataset_id,
   }))
 ));
@@ -407,8 +418,9 @@ const tree = computed(() => (props.detail?.datasets || []).map((dataset) => ({
           <header>
             <strong>{{ run.datasetLabel }}</strong><StatusTag domain="quality" :value="run.status" size="small" />
             <el-button v-if="['fail', 'error'].includes(run.status)" link type="primary" :loading="submitting" @click="emit('retry-quality-run', run)">立刻重试</el-button>
-            <el-button v-if="canExportQualityRun(run)" :data-testid="`quality-export-content-${run.quality_run_id}`" link type="primary" :icon="DownloadOutline" :loading="exporting" @click="emit('export-quality-errors', run)">导出质检结果</el-button>
+            <el-button v-if="canExportQualityRun(run)" :data-testid="`quality-export-content-${run.quality_run_id}`" link type="primary" :icon="DownloadOutline" :loading="exporting" @click="emit('export-quality-errors', run)">{{ ['fail', 'error'].includes(run.status) ? '下载错误明细' : '导出质检内容' }}</el-button>
             <el-button v-if="!isActiveQualityRun(run) && run.quality_run_id" :data-testid="`quality-view-issues-${run.quality_run_id}`" link type="primary" @click="emit('open-quality-detail', run)">查看问题明细</el-button>
+            <el-button v-if="run.data_type === 'carbon' && run.dataset_id" :data-testid="`open-carbon-aggregates-${run.quality_run_id}`" link type="primary" @click="openCarbonAggregates(run.dataset_id, run.output_version)">月度聚合核对</el-button>
           </header>
           <div v-if="run.items?.length" class="quality-item-list">
             <div v-for="item in run.items" :key="item.rule_code" class="quality-item-row">
@@ -465,7 +477,7 @@ const tree = computed(() => (props.detail?.datasets || []).map((dataset) => ({
         </div>
       </details>
       <details class="attempt-history">
-        <summary>剖分执行历史 <span>{{ sortedAttempts.length }} 次</span></summary>
+        <summary>剖分尝试历史 <span>{{ sortedAttempts.length }} 次</span></summary>
         <div v-for="attempt in pagedAttempts" :key="attempt.task_id" class="attempt-row" :data-testid="`partition-attempt-${attempt.attempt_no}`">
           <span>#{{ attempt.attempt_no }} · {{ attemptOperationLabel(attempt.operation) }}</span>
           <StatusTag domain="partition" :value="attempt.status" size="small" />
@@ -478,6 +490,16 @@ const tree = computed(() => (props.detail?.datasets || []).map((dataset) => ({
           <button type="button" data-testid="attempt-next" :disabled="attemptPage >= attemptPageCount" @click="setAttemptPage(attemptPage + 1)">下一页</button>
         </div>
       </details>
+      <section v-if="!qualityRuns.length && (detail.datasets || []).some((dataset) => dataset.data_type === 'carbon')" class="drawer-actions" data-testid="carbon-aggregate-fallback-actions">
+        <el-button
+          v-for="dataset in (detail.datasets || []).filter((item) => item.data_type === 'carbon')"
+          :key="dataset.dataset_id"
+          data-testid="open-carbon-aggregates-dataset"
+          link
+          type="primary"
+          @click="openCarbonAggregates(dataset.dataset_id, '')"
+        >{{ dataset.dataset_title || dataset.dataset_id }} · 月度聚合核对</el-button>
+      </section>
     </template>
     <el-dialog v-if="cancelConfirmVisible" v-model="cancelConfirmVisible" title="强制终止剖分？" width="min(440px, 92vw)" append-to-body>
       <p class="confirm-copy">将请求取消当前剖分任务，执行中的任务可能稍后才停止。本批次未完成的输出不会发布，取消提交后不能撤销。</p>
@@ -486,6 +508,12 @@ const tree = computed(() => (props.detail?.datasets || []).map((dataset) => ({
         <el-button type="danger" data-testid="force-cancel-confirm-button" :loading="submitting" :disabled="submitting" @click="confirmCancel">强制终止</el-button>
       </template>
     </el-dialog>
+    <CarbonAggregateDialog
+      v-if="carbonAggregateVisible"
+      v-model="carbonAggregateVisible"
+      :dataset-id="carbonAggregateDatasetId"
+      :output-version="carbonAggregateOutputVersion"
+    />
   </DetailDrawer>
 </template>
 

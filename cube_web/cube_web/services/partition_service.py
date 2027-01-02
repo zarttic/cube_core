@@ -19,7 +19,19 @@ TaskResultHook = Callable[[str, dict], None]
 TaskErrorHook = Callable[[str, str], None]
 
 DEFAULT_PARTITION_MAX_WORKERS = 4
+DEFAULT_PARTITION_TASK_HISTORY_LIMIT = 2000
+_TERMINAL_STATUSES = frozenset({"completed", "succeeded", "failed", "cancelled"})
 logger = logging.getLogger(__name__)
+
+
+def _resolve_task_history_limit() -> int:
+    raw = runtime_config.env_text("CUBE_WEB_PARTITION_TASK_HISTORY_LIMIT")
+    if not raw:
+        return DEFAULT_PARTITION_TASK_HISTORY_LIMIT
+    try:
+        return max(1, int(raw))
+    except ValueError:
+        return DEFAULT_PARTITION_TASK_HISTORY_LIMIT
 
 
 def _safe_task_error(exc: Exception | str) -> str:
@@ -61,13 +73,44 @@ class PartitionTask:
 
 
 class PartitionTaskStore:
-    def __init__(self, max_workers: int | None = None) -> None:
+    def __init__(self, max_workers: int | None = None, history_limit: int | None = None) -> None:
         self._tasks: dict[str, PartitionTask] = {}
         self._cancellation_checks: dict[str, Callable[[], bool] | None] = {}
         self._allow_running_cancel: dict[str, bool] = {}
         self._lock = Lock()
         self.max_workers = max_workers if max_workers is not None else _resolve_max_workers()
+        self._history_limit = (
+            max(1, int(history_limit)) if history_limit is not None else _resolve_task_history_limit()
+        )
         self._executor = ThreadPoolExecutor(max_workers=self.max_workers, thread_name_prefix="cube-web-partition")
+        self._shutdown_done = False
+
+    def _cleanup_terminal_locked(self, task_id: str) -> None:
+        self._cancellation_checks.pop(task_id, None)
+        self._allow_running_cancel.pop(task_id, None)
+        self._prune_terminal_tasks_locked()
+
+    def _prune_terminal_tasks_locked(self) -> None:
+        terminal = [
+            (task.updated_at, tid)
+            for tid, task in self._tasks.items()
+            if task.status in _TERMINAL_STATUSES
+        ]
+        overflow = len(terminal) - self._history_limit
+        if overflow <= 0:
+            return
+        terminal.sort()
+        for _, tid in terminal[:overflow]:
+            self._tasks.pop(tid, None)
+            self._cancellation_checks.pop(tid, None)
+            self._allow_running_cancel.pop(tid, None)
+
+    def shutdown(self, wait: bool = False) -> None:
+        with self._lock:
+            if self._shutdown_done:
+                return
+            self._shutdown_done = True
+        self._executor.shutdown(wait=wait, cancel_futures=False)
 
     def _new_task(self, data_type: str, operation: str, task_id: str | None = None) -> PartitionTask:
         now = time.time()
@@ -160,6 +203,9 @@ class PartitionTaskStore:
                 return None
             if task.status == "queued":
                 task.status = "cancelled"
+                task.updated_at = time.time()
+                self._cleanup_terminal_locked(task_id)
+                return task
             elif task.status == "running" and self._allow_running_cancel.get(task_id, True):
                 task.status = "cancel_requested"
             task.updated_at = time.time()
@@ -177,10 +223,11 @@ class PartitionTaskStore:
             task = self._tasks.get(task_id)
             if task is None:
                 return None
-            if task.status not in {"completed", "failed", "cancelled"}:
+            if task.status not in _TERMINAL_STATUSES:
                 task.status = "cancelled"
                 task.error = "Partition task cancelled"
                 task.updated_at = time.time()
+                self._cleanup_terminal_locked(task_id)
             return task
 
     def _set_task(self, task_id: str, **updates) -> None:
@@ -189,6 +236,8 @@ class PartitionTaskStore:
             for key, value in updates.items():
                 setattr(task, key, value)
             task.updated_at = time.time()
+            if task.status in _TERMINAL_STATUSES:
+                self._cleanup_terminal_locked(task_id)
 
     def _start_task(self, task_id: str) -> bool:
         with self._lock:
@@ -237,6 +286,7 @@ class PartitionTaskStore:
             task.status = "completed"
             task.result = result
             task.updated_at = time.time()
+            self._cleanup_terminal_locked(task_id)
             return True
 
     def _run(
@@ -360,3 +410,6 @@ class PartitionService:
         if task is None:
             raise HTTPException(status_code=404, detail=f"Partition task not found: {task_id}")
         return task
+
+    def shutdown(self, wait: bool = False) -> None:
+        self.task_store.shutdown(wait=wait)

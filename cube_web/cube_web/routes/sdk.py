@@ -22,6 +22,10 @@ from grid_core.sdk import (
     NeighborsResponse,
     ParentRequest,
     ParentResponse,
+    SfcCodeDecodeRequest,
+    SfcCodeDecodeResponse,
+    SfcCodeEncodeRequest,
+    SfcCodeEncodeResponse,
     STCodeBatchGenerateRequest,
     STCodeBatchGenerateResponse,
     STCodeGenerateRequest,
@@ -162,6 +166,51 @@ def create_sdk_router(sdk: CubeEncoderSDK) -> APIRouter:
             time_granularity=req.time_granularity,
         )
         return STCodeBatchGenerateResponse(st_codes=st_codes, statistics={"count": len(st_codes)})
+
+    @router.post("/code/sfc/encode", response_model=SfcCodeEncodeResponse)
+    def encode_sfc(req: SfcCodeEncodeRequest) -> SfcCodeEncodeResponse:
+        result = sdk.generate_sfc_st_code(
+            timestamp=req.timestamp,
+            rule=req.rule,
+            bit_width=req.bit_width,
+            time_granularity=req.time_granularity,
+            point=req.point,
+            grid_type=req.grid_type,
+            requested_grid_level=req.requested_grid_level,
+            address=req.address,
+        )
+        return SfcCodeEncodeResponse(
+            rule=result.rule,
+            bit_width=result.bit_width,
+            grid_type=result.grid_type,
+            grid_level=result.grid_level,
+            spatial_index=result.spatial_index,
+            center=result.center,
+            bbox=result.bbox,
+            timestamp=result.timestamp,
+            time_code=result.time_code,
+            space_code=result.space_code,
+            code_hex=result.code_hex,
+            code_int=result.code_int,
+        )
+
+    @router.post("/code/sfc/decode", response_model=SfcCodeDecodeResponse)
+    def decode_sfc(req: SfcCodeDecodeRequest) -> SfcCodeDecodeResponse:
+        result = sdk.parse_sfc_st_code(req.code, bit_width=req.bit_width)
+        return SfcCodeDecodeResponse(
+            rule=result.rule,
+            bit_width=result.bit_width,
+            grid_type=result.grid_type,
+            grid_level=result.grid_level,
+            spatial_index=result.spatial_index,
+            center=result.center,
+            bbox=result.bbox,
+            timestamp=result.timestamp,
+            time_code=result.time_code,
+            space_code=result.space_code,
+            code_hex=result.code_hex,
+            code_int=result.code_int,
+        )
 
     @router.post("/query/st")
     def spatiotemporal_query(req: SpatiotemporalQueryRequest) -> dict:

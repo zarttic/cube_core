@@ -10,7 +10,7 @@ from typing import Any
 
 def compress_logical_chunk(content: bytes) -> bytes:
     """Compress chunk rows deterministically so retries remain idempotent."""
-    return gzip.compress(content, mtime=0)
+    return gzip.compress(content, compresslevel=1, mtime=0)
 
 
 def serialize_logical_chunk_rows(rows: list[dict[str, Any]]) -> bytes:

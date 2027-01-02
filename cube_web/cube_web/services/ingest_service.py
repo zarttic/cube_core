@@ -2,6 +2,7 @@ from __future__ import annotations
 
 from uuid import uuid4
 
+from cube_web.services.error_messages import sanitize_error_message
 from cube_web.services.ingest_contracts import CreateIngestRun, IngestPage, IngestRun
 from cube_web.services.ingest_repository import IngestRepository
 from cube_web.services.quality_ingest_bridge import request_manual_ingest_collection
@@ -82,7 +83,10 @@ class IngestRunService:
         return self.repository.complete_scene(ingest_run_id, scene_id)
 
     def fail_scene(self, ingest_run_id: str, scene_id: str, error_message: str) -> IngestRun:
-        return self.repository.fail_scene(ingest_run_id, scene_id, error_message)
+        if not error_message.strip():
+            raise ValueError("error_message must not be empty")
+        safe_error = sanitize_error_message(error_message, default="入库执行失败") or "入库执行失败"
+        return self.repository.fail_scene(ingest_run_id, scene_id, safe_error)
 
     def retry_failed(self, ingest_run_id: str, band_unit_ids: tuple[str, ...] | None = None, *, requested_by: str = "system") -> IngestRun:
         return self.repository.retry_failed(ingest_run_id, band_unit_ids, requested_by=requested_by)

@@ -1280,6 +1280,94 @@ def test_completed_task_can_retry_explicit_quality_failed_band_units() -> None:
     assert [call["dataset_id"] for call in runner.calls] == ["dataset-ok", "dataset-ok"]
 
 
+def test_quality_failed_unit_filter_excludes_completed_datasets_and_bands() -> None:
+    payload = _request_with_datasets("dataset-ok", "dataset-fail").model_dump(mode="json")
+    fail_ds = payload["datasets"][1]
+    second_asset = {
+        **fail_ds["assets"][0],
+        "source_asset_id": "asset-dataset-fail-2",
+        "cog_uri": "s3://cube/loader/dataset-fail-2.tif",
+    }
+    fail_ds["assets"].append(second_asset)
+    fail_ds["bands"].append({
+        **fail_ds["bands"][0],
+        "source_asset_id": "asset-dataset-fail-2",
+        "band_code": "B02",
+        "band_name": "Band 2",
+        "display_order": 2,
+    })
+    request = StrictPartitionRequest.model_validate(payload)
+
+    filtered = _filter_retry_datasets(
+        request.datasets,
+        {"dataset-fail": {"asset-dataset-fail:B01"}},
+    )
+
+    assert [d.dataset_id for d in filtered] == ["dataset-fail"]
+    assert [b.band_code for b in filtered[0].bands] == ["B01"]
+    assert [a.source_asset_id for a in filtered[0].assets] == ["asset-dataset-fail"]
+
+    # Failure-execution selectors must also drop fully completed datasets.
+    failed_map = _failed_band_unit_ids({
+        "runner_result": {
+            "datasets": [
+                {
+                    "dataset_id": "dataset-ok",
+                    "status": "completed",
+                    "scenes": [{"scene_id": "s-ok", "band_unit_id": "asset-dataset-ok:B01", "status": "completed"}],
+                },
+                {
+                    "dataset_id": "dataset-fail",
+                    "status": "partial_failure",
+                    "scenes": [
+                        {"scene_id": "s-fail-1", "band_unit_id": "asset-dataset-fail:B01", "status": "failed"},
+                        {"scene_id": "s-ok-2", "band_unit_id": "asset-dataset-fail-2:B02", "status": "completed"},
+                    ],
+                },
+            ]
+        }
+    })
+    failed_filtered = _filter_retry_datasets(request.datasets, failed_map)
+    assert [d.dataset_id for d in failed_filtered] == ["dataset-fail"]
+    assert [b.band_code for b in failed_filtered[0].bands] == ["B01"]
+
+    with pytest.raises(HTTPException, match="no failed data units"):
+        _filter_retry_datasets(request.datasets, {})
+
+
+def test_completed_multi_dataset_retry_runs_only_quality_failed_dataset() -> None:
+    store = InMemoryPartitionJobStore()
+    runner = FakeRunner()
+    workflow = _workflow(FakeDomainStore(), runner, store)
+
+    first = workflow.submit_strict("optical", _request_with_datasets("dataset-ok", "dataset-fail"))
+    deadline = time.monotonic() + 2
+    while time.monotonic() < deadline:
+        first_attempt = store.get_attempt(first.task_id)
+        if first_attempt and first_attempt["status"] == "succeeded":
+            break
+        time.sleep(0.01)
+    assert store.get_attempt(first.task_id)["status"] == "succeeded"
+
+    second = workflow.retry_task(
+        first.task_id,
+        retry_band_unit_ids={"dataset-fail": {"asset-dataset-fail:B01"}},
+        retry_strategy="quality_failed_units",
+    )
+    deadline = time.monotonic() + 2
+    while time.monotonic() < deadline:
+        second_attempt = store.get_attempt(second.task_id)
+        if second_attempt and second_attempt["status"] == "succeeded":
+            break
+        time.sleep(0.01)
+
+    second_attempt = store.get_attempt(second.task_id)
+    assert second_attempt is not None
+    assert second_attempt["status"] == "succeeded"
+    assert [d["dataset_id"] for d in second_attempt["payload"]["datasets"]] == ["dataset-fail"]
+    assert [call["dataset_id"] for call in runner.calls] == ["dataset-ok", "dataset-fail", "dataset-fail"]
+
+
 def test_retry_rejects_missing_and_non_latest_tasks() -> None:
     store = InMemoryPartitionJobStore()
     workflow = _workflow(FakeDomainStore(), FakeRunner(), store)

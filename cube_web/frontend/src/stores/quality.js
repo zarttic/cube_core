@@ -312,16 +312,40 @@ export const useQualityStore = defineStore('quality', () => {
     }
   }
 
-  async function exportRunErrors(row, format = 'csv') {
-    return exportQualityRun(row, format);
-  }
-
   async function exportQualityRun(row, format = 'csv') {
     if (!row?.quality_run_id) return null;
     exporting.value = true;
     try {
       const result = await download(`/v1/quality/records/${encodeURIComponent(row.quality_run_id)}/export?format=${format}`);
       saveDownload(result, `${row.dataset_code || 'dataset'}-quality.${format}`);
+      return result;
+    } finally {
+      exporting.value = false;
+    }
+  }
+
+  async function exportQualityRunErrors(row, format = 'csv') {
+    if (!row?.quality_run_id) return null;
+    exporting.value = true;
+    try {
+      const result = await download(`/v1/quality/records/${encodeURIComponent(row.quality_run_id)}/errors/export?format=${format}`);
+      saveDownload(result, `${row.dataset_code || 'dataset'}-quality-errors.${format}`);
+      return result;
+    } finally {
+      exporting.value = false;
+    }
+  }
+
+  async function exportRunErrors(row, format = 'csv') {
+    return exportQualityRunErrors(row, format);
+  }
+
+  async function exportQualityRunResults(row, format = 'csv') {
+    if (!row?.quality_run_id) return null;
+    exporting.value = true;
+    try {
+      const result = await download(`/v1/quality/records/${encodeURIComponent(row.quality_run_id)}/results/export?format=${format}`);
+      saveDownload(result, `${row.dataset_code || 'dataset'}-quality-results.${format}`);
       return result;
     } finally {
       exporting.value = false;
@@ -389,6 +413,8 @@ export const useQualityStore = defineStore('quality', () => {
     exportErrors,
     exportRunErrors,
     exportQualityRun,
+    exportQualityRunErrors,
+    exportQualityRunResults,
     loadRuleCatalog,
     rerun,
     closeDetail,

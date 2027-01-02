@@ -24,6 +24,17 @@ export function derivedPartitionMethod(gridType) {
   return '';
 }
 
+export function mgrsPreviewUtmCrs(value) {
+  const text = String(value || '').trim().toUpperCase();
+  const match = /^(?:EPSG:)?(326\d{2}|327\d{2})$/.exec(text);
+  if (!match) return null;
+  const epsg = Number(match[1]);
+  if ((epsg >= 32601 && epsg <= 32660) || (epsg >= 32701 && epsg <= 32760)) {
+    return `EPSG:${epsg}`;
+  }
+  return null;
+}
+
 export function nativeLevelLabel(gridType, level) {
   if (!gridDefinition(gridType)) return '';
   const numericLevel = Number(level);

@@ -338,6 +338,18 @@ describe('QualityView partition batch list', () => {
     );
   });
 
+  it('exports unified quality report CSV including performance and details from the batch drawer', async () => {
+    download.mockReset().mockResolvedValue({ blob: new Blob(['csv']), filename: 'export.csv' });
+    const wrapper = mount(QualityView, { global: { stubs } });
+    await flushPromises();
+
+    await wrapper.vm.exportQualityErrors({ quality_run_id: 'quality-run-fail', dataset_code: 'DS-1', status: 'fail' });
+    expect(download).toHaveBeenLastCalledWith('/v1/quality/records/quality-run-fail/export?format=csv');
+
+    await wrapper.vm.exportQualityErrors({ quality_run_id: 'quality-run-warn', dataset_code: 'DS-2', status: 'warn' });
+    expect(download).toHaveBeenLastCalledWith('/v1/quality/records/quality-run-warn/export?format=csv');
+  });
+
   it('force stops the selected partition run through the run-level endpoint', async () => {
     requestGet.mockResolvedValue({ items: [], total: 0, page: 1, page_size: 20, datasets: [] });
     requestPost.mockResolvedValue({ partition_run_id: 'partition-run-running', status: 'cancelled' });

@@ -201,3 +201,34 @@ def test_worker_accepts_completed_output_from_another_grid() -> None:
 
     assert output_dataset_id == "dataset-a"
     assert "current_output_version" not in repository.pool.connection_value.cursor_value.queries[0]
+
+
+def test_worker_sanitizes_database_errors_before_persisting() -> None:
+    repository = _Repository()
+    repository.claim_queued_outputs = lambda **_kwargs: ({
+        "dataset_id": "dataset-a", "output_version": "v1",
+        "items": ({"ingest_run_id": "run-a", "scene_id": "scene-a", "dataset_id": "dataset-a", "output_version": "v1", "band_unit_ids": ["band-a"]},),
+    },)
+    raw_error = (
+        'duplicate key value violates unique constraint "rs_cube_cell_fact_grid_type_grid_level_space_code_time_buck_key" '
+        "DETAIL: Key (grid_type, grid_level, space_code, time_bucket, band, cube_version)="
+        "(mgrs, 0, 49SFU, 202106, band1, v1) already exists."
+    )
+
+    def fail(*_args, **_kwargs):
+        raise RuntimeError(raw_error)
+
+    completed = process_queued_ingest_scenes(
+        repository=repository,
+        verifier=lambda *_args: "dataset-a",
+        executor=fail,
+    )
+
+    assert completed == 0
+    assert len(repository.failed) == 1
+    run_id, scene_id, message = repository.failed[0]
+    assert (run_id, scene_id) == ("run-a", "scene-a")
+    assert "唯一键冲突" in message
+    assert "相同的格元或观测记录已存在" in message
+    for leaked in ("duplicate key", "DETAIL:", "rs_cube_cell_fact", "49SFU", "constraint"):
+        assert leaked not in message

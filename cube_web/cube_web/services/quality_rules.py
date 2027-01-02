@@ -30,8 +30,13 @@ OPTIONAL_QUALITY_RULE_CODES = frozenset(
         "carbon_coordinates",
         "carbon_xco2_range",
         "carbon_sif_range",
+        "nodata_ratio",
+        "pixel_anomaly",
     }
 )
+
+_NODATA_RATIO_WARN_THRESHOLD = 0.999
+_PIXEL_ANOMALY_MAX_ABS = 1_000_000_000.0
 
 RULE_NAMES = {
     "index_schema": "索引结构完整性",
@@ -48,6 +53,8 @@ RULE_NAMES = {
     "carbon_coordinates": "碳卫星坐标有效性",
     "carbon_xco2_range": "XCO2 数值范围",
     "carbon_sif_range": "SIF 数值范围",
+    "nodata_ratio": "NoData 比例检查",
+    "pixel_anomaly": "像元异常检查",
 }
 
 RULE_DESCRIPTIONS = {
@@ -65,6 +72,8 @@ RULE_DESCRIPTIONS = {
     "carbon_coordinates": "验证碳卫星观测经纬度是否存在且处于合法范围。",
     "carbon_xco2_range": "检查XCO2观测值是否落在物理合理范围内。",
     "carbon_sif_range": "检查 TanSat SIF 观测值是否落在产品允许范围内。",
+    "nodata_ratio": "抽样检查源数据有效像元比例，NoData 比例超过阈值时告警。",
+    "pixel_anomaly": "抽样检查源数据像元的非有限值和数值范围，发现异常像元时告警。",
 }
 
 OPTICAL_AUXILIARY_VARIABLE_BANDS = frozenset({
@@ -399,6 +408,27 @@ def _asset_readability(context: RuleContext) -> Iterable[QualityFinding]:
         "AND i.output_version = %s AND i.source_asset_id = a.source_asset_id)",
     )
     if (
+        rows
+        and context.data_type != "carbon"
+        and type(context.object_reader) is QualityObjectReader
+    ):
+        remote_candidates = [
+            {
+                "uri": str(row.get("cog_uri") or row.get("source_uri") or ""),
+                "source_format": str(row.get("source_format") or ""),
+                "expected_checksum": str(row.get("checksum") or ""),
+            }
+            for row in rows
+            if str(row.get("source_format") or "") == "cog"
+            and _is_supported_object_uri(str(row.get("cog_uri") or row.get("source_uri") or ""))
+            and re.fullmatch(r"[0-9a-f]{64}", str(row.get("checksum") or "")) is not None
+        ]
+        if remote_candidates:
+            context.object_reader.preload_remote_inspections(
+                remote_candidates,
+                sample_pixels=bool(getattr(context.object_reader, "prefetch_pixel_samples", False)),
+            )
+    if (
         len(rows) > 1
         and context.data_type != "carbon"
         and type(context.object_reader) is QualityObjectReader
@@ -649,6 +679,112 @@ def _window_bounds(context: RuleContext) -> Iterable[QualityFinding]:
                 output_id=row["output_id"],
                 field="window",
             )
+
+
+def _iter_source_inspections(context: RuleContext) -> Iterable[tuple[Mapping[str, Any], Any]]:
+    """Sample source COG assets for optional pixel-level checks.
+
+    Unreadable objects are deliberately skipped here: ``asset_readability``
+    owns that failure and reports the authoritative error.
+    """
+    if context.data_type == "carbon" or context.object_reader is None:
+        return
+    rows = _rows(
+        context,
+        "SELECT a.source_asset_id, a.cog_uri, a.source_format, a.checksum "
+        "FROM partition_dataset_assets a WHERE a.dataset_id = %s AND EXISTS ("
+        "SELECT 1 FROM partition_indexes i WHERE i.dataset_id = a.dataset_id "
+        "AND i.output_version = %s AND i.source_asset_id = a.source_asset_id) "
+        "ORDER BY a.source_asset_id",
+    )
+    eligible = [
+        (row, str(row.get("cog_uri") or ""), str(row.get("checksum") or "") or None)
+        for row in rows
+        if str(row.get("source_format") or "") == "cog" and str(row.get("cog_uri") or "")
+    ]
+    if len(eligible) > 1 and type(context.object_reader) is QualityObjectReader:
+        def _inspect_one(item: tuple[Mapping[str, Any], str, str | None]):
+            row, cog_uri, checksum = item
+            try:
+                with _ASSET_INSPECT_SLOTS:
+                    inspection = context.object_reader.inspect(
+                        cog_uri,
+                        "cog",
+                        sample_pixels=True,
+                        expected_checksum=checksum,
+                    )
+            except Exception:
+                return None
+            return row, inspection
+
+        with ThreadPoolExecutor(
+            max_workers=min(_ASSET_INSPECT_PER_RUN_WORKERS, len(eligible)),
+            thread_name_prefix="cube-web-quality-sample",
+        ) as pool:
+            for outcome in pool.map(_inspect_one, eligible):
+                if outcome is not None:
+                    yield outcome
+        return
+    for row, cog_uri, checksum in eligible:
+        try:
+            inspection = context.object_reader.inspect(
+                cog_uri,
+                "cog",
+                sample_pixels=True,
+                expected_checksum=checksum,
+            )
+        except Exception:
+            continue
+        yield row, inspection
+
+
+def _nodata_ratio(context: RuleContext) -> Iterable[QualityFinding]:
+    threshold = _NODATA_RATIO_WARN_THRESHOLD
+    for row, inspection in _iter_source_inspections(context):
+        sample_pixels = inspection.sample_pixels
+        valid_pixels = inspection.valid_pixels
+        if not sample_pixels or valid_pixels is None:
+            continue
+        ratio = 1.0 - float(valid_pixels) / float(sample_pixels)
+        if ratio > threshold:
+            yield QualityFinding(
+                "nodata_ratio_exceeded",
+                f"NoData 比例 {ratio:.3f} 超过阈值 {threshold:.3f}",
+                source_asset_id=str(row["source_asset_id"]),
+                field="nodata_ratio",
+                context={
+                    "nodata_ratio": round(ratio, 6),
+                    "sample_pixels": int(sample_pixels),
+                    "valid_pixels": int(valid_pixels),
+                    "threshold": threshold,
+                },
+            )
+
+
+def _pixel_anomaly(context: RuleContext) -> Iterable[QualityFinding]:
+    limit = _PIXEL_ANOMALY_MAX_ABS
+    for row, inspection in _iter_source_inspections(context):
+        non_finite = int(inspection.non_finite_pixels or 0)
+        low = inspection.sample_min
+        high = inspection.sample_max
+        out_of_range = (
+            (low is not None and low < -limit)
+            or (high is not None and high > limit)
+        )
+        if not non_finite and not out_of_range:
+            continue
+        yield QualityFinding(
+            "pixel_value_anomaly",
+            f"异常像元：非有限值 {non_finite} 个，抽样值域 [{low}, {high}]",
+            source_asset_id=str(row["source_asset_id"]),
+            field="pixel_value",
+            context={
+                "non_finite_pixels": non_finite,
+                "sample_min": low,
+                "sample_max": high,
+                "max_abs": limit,
+            },
+        )
 
 
 def _open_stream_cursor(repository: Any, cursor_name: str):
@@ -1271,6 +1407,8 @@ def default_rule_registry() -> RuleRegistry:
         "carbon_coordinates": _carbon_coordinates,
         "carbon_xco2_range": _carbon_xco2_range,
         "carbon_sif_range": _carbon_sif_range,
+        "nodata_ratio": _nodata_ratio,
+        "pixel_anomaly": _pixel_anomaly,
     }
     rules = [
         RegisteredRule(
@@ -1348,4 +1486,18 @@ def default_rule_registry() -> RuleRegistry:
             ),
         )
     )
+    for code, parameters in (
+        ("nodata_ratio", {"max_nodata_ratio": _NODATA_RATIO_WARN_THRESHOLD}),
+        ("pixel_anomaly", {"max_abs_value": _PIXEL_ANOMALY_MAX_ABS}),
+    ):
+        rules.append(
+            RegisteredRule(
+                code=code,
+                name=RULE_NAMES[code],
+                applicability={"data_types": ["optical", "radar", "product"]},
+                mandatory=False,
+                parameters=parameters,
+                evaluator=evaluators[code],
+            )
+        )
     return RuleRegistry(rules)

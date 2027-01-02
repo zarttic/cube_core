@@ -100,6 +100,38 @@ def cell_geometry_geojson(sdk: Any, cell: Any, grid_type: str, cache: dict[tuple
     return geometry
 
 
+def storage_cell_geometry_geojson(
+    sdk: Any,
+    cell: Any,
+    grid_type: str,
+    cache: dict[tuple[str, int, str | None], dict[str, Any]],
+) -> dict[str, Any]:
+    """GeoJSON persisted into ``partition_grid_cells`` rows.
+
+    MGRS cells use the coarser storage lattice (1 000 m spacing) so an L0 cell is
+    ~16 KB instead of ~164 KB; every other grid type already has compact cells
+    and continues to use the exact SDK geometry.  Spatial ownership/contain
+    checks still use ``cell_geometry_geojson`` (the exact lattice).
+    """
+    key = cell_key(cell)
+    cached = cache.get(key)
+    if cached is not None:
+        return cached
+    geometry = getattr(cell, "geometry", None)
+    if geometry is None and str(grid_type or "").strip().lower() == "mgrs":
+        from grid_core.app.engines.mgrs.geometry import cell_geometry_storage_geojson
+        from grid_core.app.engines.mgrs.topology import _domain_for_address
+
+        code = str(cell.space_code)
+        geometry = cell_geometry_storage_geojson(
+            code, int(cell.grid_level), _domain_for_address(code)
+        )
+    else:
+        geometry = cell_geometry_geojson(sdk, cell, grid_type, cache)
+    cache[key] = geometry
+    return geometry
+
+
 def _shape_for_cell(
     sdk: Any,
     cell: Any,

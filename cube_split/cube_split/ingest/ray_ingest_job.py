@@ -81,6 +81,46 @@ class CubeFactRecord:
     quality_rule: str
     cube_version: str
     run_id: str
+    morton_code_64: int | None = None
+    hilbert_code_64: int | None = None
+    morton_code_128: str | None = None
+    hilbert_code_128: str | None = None
+
+
+_SAFE_ENCODE_ALL_SFC: Any = None
+
+
+def _get_safe_encode_sfc() -> Any:
+    global _SAFE_ENCODE_ALL_SFC
+    if _SAFE_ENCODE_ALL_SFC is None:
+        from grid_core.app.utils.sfc_code import safe_encode_all_sfc_codes
+
+        _SAFE_ENCODE_ALL_SFC = safe_encode_all_sfc_codes
+    return _SAFE_ENCODE_ALL_SFC
+
+
+def _resolve_cube_fact_sfc(row: CubeFactRecord) -> tuple[int | None, int | None, str | None, str | None]:
+    if (
+        row.morton_code_64 is not None
+        and row.hilbert_code_64 is not None
+        and row.morton_code_128 is not None
+        and row.hilbert_code_128 is not None
+    ):
+        return row.morton_code_64, row.hilbert_code_64, row.morton_code_128, row.hilbert_code_128
+    try:
+        encode_fn = _get_safe_encode_sfc()
+        center_lon = (float(row.cell_min_lon) + float(row.cell_max_lon)) * 0.5
+        center_lat = (float(row.cell_min_lat) + float(row.cell_max_lat)) * 0.5
+        return encode_fn(
+            center_lon,
+            center_lat,
+            row.time_bucket,
+            row.grid_type,
+            row.grid_level,
+            time_granularity="day",
+        )
+    except Exception:
+        return None, None, None, None
 
 
 def parse_args() -> argparse.Namespace:
@@ -173,6 +213,10 @@ def ensure_tables(conn: sqlite3.Connection) -> None:
           quality_rule TEXT NOT NULL,
           cube_version TEXT NOT NULL,
           run_id TEXT NOT NULL,
+          morton_code_64 TEXT,
+          hilbert_code_64 TEXT,
+          morton_code_128 TEXT,
+          hilbert_code_128 TEXT,
           ingest_time TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP,
           UNIQUE (grid_type, grid_level, space_code, time_bucket, band, cube_version)
         );
@@ -195,10 +239,37 @@ def ensure_tables(conn: sqlite3.Connection) -> None:
     columns = {row[1] for row in conn.execute("PRAGMA table_info(rs_cube_cell_fact)").fetchall()}
     if "cell_geom" not in columns:
         conn.execute("ALTER TABLE rs_cube_cell_fact ADD COLUMN cell_geom TEXT")
+    for sfc_col in ("morton_code_64", "hilbert_code_64", "morton_code_128", "hilbert_code_128"):
+        if sfc_col not in columns:
+            conn.execute(f"ALTER TABLE rs_cube_cell_fact ADD COLUMN {sfc_col} TEXT")
     conn.commit()
 
 
+_ENSURED_TABLES_DSNS: set[str] = set()
+_ENSURED_TABLES_LOCK = __import__("threading").Lock()
+
+
+def _conn_schema_cache_key(conn: Any) -> str | None:
+    info = getattr(conn, "info", None)
+    dsn = getattr(info, "dsn", None)
+    if isinstance(dsn, str) and dsn.strip():
+        return dsn.strip()
+    return None
+
+
 def ensure_tables_postgres(conn: Any) -> None:
+    cache_key = _conn_schema_cache_key(conn)
+    if cache_key is not None and cache_key in _ENSURED_TABLES_DSNS:
+        return
+    with _ENSURED_TABLES_LOCK:
+        if cache_key is not None and cache_key in _ENSURED_TABLES_DSNS:
+            return
+        _ensure_tables_postgres_unlocked(conn)
+        if cache_key is not None:
+            _ENSURED_TABLES_DSNS.add(cache_key)
+
+
+def _ensure_tables_postgres_unlocked(conn: Any) -> None:
     require_ingest_spatial_capability(conn)
     with conn.cursor() as cur:
         cur.execute(
@@ -239,6 +310,10 @@ def ensure_tables_postgres(conn: Any) -> None:
               quality_rule TEXT NOT NULL,
               cube_version TEXT NOT NULL,
               run_id TEXT NOT NULL,
+              morton_code_64 NUMERIC(20, 0),
+              hilbert_code_64 NUMERIC(20, 0),
+              morton_code_128 VARCHAR(32),
+              hilbert_code_128 VARCHAR(32),
               ingest_time TIMESTAMPTZ NOT NULL DEFAULT NOW(),
               UNIQUE (grid_type, grid_level, space_code, time_bucket, band, cube_version)
             );
@@ -249,6 +324,16 @@ def ensure_tables_postgres(conn: Any) -> None:
             ALTER TABLE rs_cube_cell_fact
             ADD COLUMN IF NOT EXISTS cell_geom geometry(Polygon, 4326);
             """
+        )
+        cur.execute("ALTER TABLE rs_cube_cell_fact ADD COLUMN IF NOT EXISTS morton_code_64 NUMERIC(20, 0);")
+        cur.execute("ALTER TABLE rs_cube_cell_fact ADD COLUMN IF NOT EXISTS hilbert_code_64 NUMERIC(20, 0);")
+        cur.execute("ALTER TABLE rs_cube_cell_fact ADD COLUMN IF NOT EXISTS morton_code_128 VARCHAR(32);")
+        cur.execute("ALTER TABLE rs_cube_cell_fact ADD COLUMN IF NOT EXISTS hilbert_code_128 VARCHAR(32);")
+        cur.execute(
+            "CREATE INDEX IF NOT EXISTS idx_rs_cube_cell_fact_hilbert_64 ON rs_cube_cell_fact (hilbert_code_64);"
+        )
+        cur.execute(
+            "CREATE INDEX IF NOT EXISTS idx_rs_cube_cell_fact_morton_64 ON rs_cube_cell_fact (morton_code_64);"
         )
         cur.execute(
             """
@@ -479,6 +564,7 @@ def build_cube_fact_records(
 ) -> list[CubeFactRecord]:
     sdk = CubeEncoderSDK()
     geometry_cache: dict[tuple[str, int, str, str | None], str] = {}
+    sfc_cache: dict[tuple[str, int, str, str], tuple[int | None, int | None, str | None, str | None]] = {}
     grouped: dict[tuple[str, int, str, str, str], list[dict]] = {}
     for row in rows:
         key = (
@@ -511,6 +597,26 @@ def build_cube_fact_records(
                 sdk=sdk,
             )
             geometry_cache[geometry_key] = cell_geom_geojson
+        min_lon = float(winner["cell_min_lon"])
+        min_lat = float(winner["cell_min_lat"])
+        max_lon = float(winner["cell_max_lon"])
+        max_lat = float(winner["cell_max_lat"])
+        sfc_key = (key[0], key[1], key[2], key[3])
+        sfc_val = sfc_cache.get(sfc_key)
+        if sfc_val is None:
+            try:
+                sfc_val = _get_safe_encode_sfc()(
+                    (min_lon + max_lon) * 0.5,
+                    (min_lat + max_lat) * 0.5,
+                    key[3],
+                    key[0],
+                    key[1],
+                    time_granularity="day",
+                )
+            except Exception:
+                sfc_val = (None, None, None, None)
+            sfc_cache[sfc_key] = sfc_val
+        m64, h64, m128, h128 = sfc_val
         facts.append(
             CubeFactRecord(
                 grid_type=key[0],
@@ -519,10 +625,10 @@ def build_cube_fact_records(
                 time_bucket=key[3],
                 band=key[4],
                 st_code=winner["st_code"],
-                cell_min_lon=float(winner["cell_min_lon"]),
-                cell_min_lat=float(winner["cell_min_lat"]),
-                cell_max_lon=float(winner["cell_max_lon"]),
-                cell_max_lat=float(winner["cell_max_lat"]),
+                cell_min_lon=min_lon,
+                cell_min_lat=min_lat,
+                cell_max_lon=max_lon,
+                cell_max_lat=max_lat,
                 cell_geom_geojson=cell_geom_geojson,
                 value_ref_uri=_build_window_ref_uri(winner_asset_uri, winner),
                 source_scene_count=len({row["scene_id"] for row in candidates}),
@@ -530,6 +636,10 @@ def build_cube_fact_records(
                 quality_rule=quality_rule,
                 cube_version=cube_version,
                 run_id=run_id,
+                morton_code_64=m64,
+                hilbert_code_64=h64,
+                morton_code_128=m128,
+                hilbert_code_128=h128,
             )
         )
     return facts
@@ -646,28 +756,10 @@ def upsert_raw_assets(conn: sqlite3.Connection, rows: list[RawAssetRecord]) -> N
 
 
 def upsert_cube_facts(conn: sqlite3.Connection, rows: list[CubeFactRecord]) -> None:
-    conn.executemany(
-        """
-        INSERT INTO rs_cube_cell_fact (
-          grid_type, grid_level, space_code, time_bucket, band, st_code,
-          cell_min_lon, cell_min_lat, cell_max_lon, cell_max_lat,
-          cell_geom, value_ref_uri, source_scene_count, provenance_json, quality_rule, cube_version, run_id
-        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
-        ON CONFLICT(grid_type, grid_level, space_code, time_bucket, band, cube_version) DO UPDATE SET
-          st_code=excluded.st_code,
-          cell_min_lon=excluded.cell_min_lon,
-          cell_min_lat=excluded.cell_min_lat,
-          cell_max_lon=excluded.cell_max_lon,
-          cell_max_lat=excluded.cell_max_lat,
-          cell_geom=excluded.cell_geom,
-          value_ref_uri=excluded.value_ref_uri,
-          source_scene_count=excluded.source_scene_count,
-          provenance_json=excluded.provenance_json,
-          quality_rule=excluded.quality_rule,
-          run_id=excluded.run_id,
-          ingest_time=CURRENT_TIMESTAMP
-        """,
-        [
+    payload: list[tuple[Any, ...]] = []
+    for row in rows:
+        m64, h64, m128, h128 = _resolve_cube_fact_sfc(row)
+        payload.append(
             (
                 row.grid_type,
                 row.grid_level,
@@ -686,9 +778,39 @@ def upsert_cube_facts(conn: sqlite3.Connection, rows: list[CubeFactRecord]) -> N
                 row.quality_rule,
                 row.cube_version,
                 row.run_id,
+                None if m64 is None else str(m64),
+                None if h64 is None else str(h64),
+                m128,
+                h128,
             )
-            for row in rows
-        ],
+        )
+    conn.executemany(
+        """
+        INSERT INTO rs_cube_cell_fact (
+          grid_type, grid_level, space_code, time_bucket, band, st_code,
+          cell_min_lon, cell_min_lat, cell_max_lon, cell_max_lat,
+          cell_geom, value_ref_uri, source_scene_count, provenance_json, quality_rule, cube_version, run_id,
+          morton_code_64, hilbert_code_64, morton_code_128, hilbert_code_128
+        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+        ON CONFLICT(grid_type, grid_level, space_code, time_bucket, band, cube_version) DO UPDATE SET
+          st_code=excluded.st_code,
+          cell_min_lon=excluded.cell_min_lon,
+          cell_min_lat=excluded.cell_min_lat,
+          cell_max_lon=excluded.cell_max_lon,
+          cell_max_lat=excluded.cell_max_lat,
+          cell_geom=excluded.cell_geom,
+          value_ref_uri=excluded.value_ref_uri,
+          source_scene_count=excluded.source_scene_count,
+          provenance_json=excluded.provenance_json,
+          quality_rule=excluded.quality_rule,
+          run_id=excluded.run_id,
+          morton_code_64=excluded.morton_code_64,
+          hilbert_code_64=excluded.hilbert_code_64,
+          morton_code_128=excluded.morton_code_128,
+          hilbert_code_128=excluded.hilbert_code_128,
+          ingest_time=CURRENT_TIMESTAMP
+        """,
+        payload,
     )
 
 
@@ -769,6 +891,10 @@ def upsert_cube_facts_postgres(conn: Any, rows: list[CubeFactRecord], batch_size
         "quality_rule",
         "cube_version",
         "run_id",
+        "morton_code_64",
+        "hilbert_code_64",
+        "morton_code_128",
+        "hilbert_code_128",
     )
     casts = (
         "text",
@@ -788,6 +914,10 @@ def upsert_cube_facts_postgres(conn: Any, rows: list[CubeFactRecord], batch_size
         "text",
         "text",
         "text",
+        "numeric(20,0)",
+        "numeric(20,0)",
+        "varchar(32)",
+        "varchar(32)",
     )
     # UPDATE 分支刻意不重写 cell_geom: 同一 (grid_type, grid_level, space_code) 的网格几何是确定的,
     # 而这三列都在 ON 键里, 因此对 MATCHED 行重写几何只是重复解析 GeoJSON 并重过一遍 typmod 校验
@@ -816,40 +946,52 @@ def upsert_cube_facts_postgres(conn: Any, rows: list[CubeFactRecord], batch_size
           provenance_json = source.provenance_json,
           quality_rule = source.quality_rule,
           run_id = source.run_id,
+          morton_code_64 = COALESCE(target.morton_code_64, source.morton_code_64),
+          hilbert_code_64 = COALESCE(target.hilbert_code_64, source.hilbert_code_64),
+          morton_code_128 = COALESCE(target.morton_code_128, source.morton_code_128),
+          hilbert_code_128 = COALESCE(target.hilbert_code_128, source.hilbert_code_128),
           ingest_time = NOW()
         WHEN NOT MATCHED THEN INSERT (
           grid_type, grid_level, space_code, time_bucket, band, st_code,
           cell_min_lon, cell_min_lat, cell_max_lon, cell_max_lat,
-          cell_geom, value_ref_uri, source_scene_count, provenance_json, quality_rule, cube_version, run_id
+          cell_geom, value_ref_uri, source_scene_count, provenance_json, quality_rule, cube_version, run_id,
+          morton_code_64, hilbert_code_64, morton_code_128, hilbert_code_128
         ) VALUES (
           source.grid_type, source.grid_level, source.space_code, source.time_bucket, source.band, source.st_code,
           source.cell_min_lon, source.cell_min_lat, source.cell_max_lon, source.cell_max_lat,
           ST_SetSRID(ST_GeomFromGeoJSON(source.cell_geom_geojson), 4326), source.value_ref_uri,
-          source.source_scene_count, source.provenance_json, source.quality_rule, source.cube_version, source.run_id
+          source.source_scene_count, source.provenance_json, source.quality_rule, source.cube_version, source.run_id,
+          source.morton_code_64, source.hilbert_code_64, source.morton_code_128, source.hilbert_code_128
         )
     """
-    values = [
-        (
-            row.grid_type,
-            row.grid_level,
-            row.space_code,
-            row.time_bucket,
-            row.band,
-            row.st_code,
-            row.cell_min_lon,
-            row.cell_min_lat,
-            row.cell_max_lon,
-            row.cell_max_lat,
-            row.cell_geom_geojson,
-            row.value_ref_uri,
-            row.source_scene_count,
-            row.provenance_json,
-            row.quality_rule,
-            row.cube_version,
-            row.run_id,
+    values: list[tuple[Any, ...]] = []
+    for row in rows:
+        m64, h64, m128, h128 = _resolve_cube_fact_sfc(row)
+        values.append(
+            (
+                row.grid_type,
+                row.grid_level,
+                row.space_code,
+                row.time_bucket,
+                row.band,
+                row.st_code,
+                row.cell_min_lon,
+                row.cell_min_lat,
+                row.cell_max_lon,
+                row.cell_max_lat,
+                row.cell_geom_geojson,
+                row.value_ref_uri,
+                row.source_scene_count,
+                row.provenance_json,
+                row.quality_rule,
+                row.cube_version,
+                row.run_id,
+                m64,
+                h64,
+                m128,
+                h128,
+            )
         )
-        for row in rows
-    ]
     with conn.cursor() as cur:
         temp = _copy_rows_to_temp(cur, columns=columns, casts=casts, rows=values, suffix="cube_facts")
         try:
@@ -1195,9 +1337,12 @@ def run_ingest(args: argparse.Namespace) -> dict:
         raise RuntimeError("Postgres backend requires `psycopg` package") from exc
 
     try:
-        conn_ctx = psycopg.connect(args.postgres_dsn, client_encoding="UTF8")
+        conn_ctx = psycopg.connect(args.postgres_dsn, client_encoding="UTF8", connect_timeout=10)
     except TypeError:
-        conn_ctx = psycopg.connect(args.postgres_dsn)
+        try:
+            conn_ctx = psycopg.connect(args.postgres_dsn, client_encoding="UTF8")
+        except TypeError:
+            conn_ctx = psycopg.connect(args.postgres_dsn)
 
     with conn_ctx as conn:
         try:

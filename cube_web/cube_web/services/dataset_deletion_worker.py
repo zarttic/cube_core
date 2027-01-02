@@ -229,13 +229,16 @@ def finalize_deletion(
 
 def cleanup_partition_objects(prefix: str, *, on_progress: Any = None) -> dict[str, Any]:
     """Remove every generated object under the dataset's own prefix, in batches."""
+    from cube_web.services.minio_client import get_minio_client
+
     settings = runtime_config.minio_settings()
     store = PartitionObjectStore(
-        Minio(
+        get_minio_client(
             settings.endpoint,
-            access_key=settings.access_key,
-            secret_key=settings.secret_key,
-            secure=settings.secure,
+            settings.access_key,
+            settings.secret_key,
+            settings.secure,
+            minio_cls=Minio,
         ),
         bucket=settings.bucket,
     )

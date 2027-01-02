@@ -47,6 +47,7 @@ def cover_geometry(
     if not aoi.is_valid:
         aoi = make_valid(aoi)
     aoi_variants = wrapped_geometry_variants(aoi)
+    aoi_bounds = [variant.bounds for variant in aoi_variants]
 
     selected: dict[str, tuple[GridAddress, CompactGridCell]] = {}
 
@@ -69,28 +70,46 @@ def cover_geometry(
         domain = _domain_for_address(code)
         clipped = cell_geometry_clipped(code, precision, domain)
 
-        # Check intersection with AOI (handle antimeridian variants)
-        intersects = any(clipped.intersects(v) for v in aoi_variants)
+        # Check intersection with AOI (handle antimeridian variants), skipping
+        # variants whose bbox is disjoint from the cell before overlay work.
+        c_minx, c_miny, c_maxx, c_maxy = clipped.bounds
+        overlapping = [
+            (variant, bounds)
+            for variant, bounds in zip(aoi_variants, aoi_bounds)
+            if not (
+                c_maxx < bounds[0]
+                or c_minx > bounds[2]
+                or c_maxy < bounds[1]
+                or c_miny > bounds[3]
+            )
+        ]
+        intersects = any(clipped.intersects(v) for v, _ in overlapping)
         if not intersects:
             continue
 
         # Selection rules
         if cover_mode in {CoverMode.INTERSECT.value, CoverMode.MINIMAL.value}:
             # Intersect: positive area intersection (exclude boundary-only contact)
-            for aoi_v in aoi_variants:
+            for aoi_v, _ in overlapping:
                 inter = clipped.intersection(aoi_v)
                 if not inter.is_empty and inter.area > 0.0:
                     _add_cell(code, precision, domain, clipped, selected)
                     break
         else:  # CONTAIN
             # Contain: AOI must fully cover the clipped cell
-            for aoi_v in aoi_variants:
-                if aoi_v.covers(clipped):
+            for aoi_v, bounds in overlapping:
+                if (
+                    bounds[0] <= c_minx
+                    and bounds[1] <= c_miny
+                    and bounds[2] >= c_maxx
+                    and bounds[3] >= c_maxy
+                    and aoi_v.covers(clipped)
+                ):
                     _add_cell(code, precision, domain, clipped, selected)
                     break
 
         # Expand to neighbors using the UTM offset approach
-        for nb_code in _neighbor_codes(code, precision, domain):
+        for nb_code in _neighbor_codes(code, precision, domain, visited=visited):
             if nb_code not in visited:
                 queue.append(nb_code)
 
@@ -156,7 +175,13 @@ def _try_add_code(lon: float, lat: float, precision: int, out: set[str]) -> None
         return
 
 
-def _neighbor_codes(code: str, precision: int, domain: GridDomain) -> list[str]:
+def _neighbor_codes(
+    code: str,
+    precision: int,
+    domain: GridDomain,
+    *,
+    visited: set[str] | None = None,
+) -> list[str]:
     """Return immediate neighbor candidate codes (k=1 grid expansion)."""
     from grid_core.app.engines.mgrs.projection import cell_size_metres, projected_to_wgs84
 
@@ -175,7 +200,7 @@ def _neighbor_codes(code: str, precision: int, domain: GridDomain) -> list[str]:
         # UTMToMGRS chooses only one of those aliases, so add the adjacent
         # band candidates explicitly or a cover crossing the boundary gets
         # a visible gap.
-        _add_adjacent_band_aliases(code, precision, candidates)
+        _add_adjacent_band_aliases(code, precision, candidates, visited=visited)
 
         for dx in (-1, 0, 1):
             for dy in (-1, 0, 1):
@@ -190,7 +215,7 @@ def _neighbor_codes(code: str, precision: int, domain: GridDomain) -> list[str]:
                     )
                 except MGRSError:
                     continue
-                _add_valid_neighbor(cand, precision, candidates)
+                _add_valid_neighbor(cand, precision, candidates, visited=visited)
 
         # Cross-zone: also try via lat/lon
         fwd = projected_to_wgs84(domain)
@@ -210,7 +235,7 @@ def _neighbor_codes(code: str, precision: int, domain: GridDomain) -> list[str]:
                         cand = _converter.toMGRS(lat, lon, MGRSPrecision=precision)
                     except MGRSError:
                         continue
-                    _add_valid_neighbor(cand, precision, candidates)
+                    _add_valid_neighbor(cand, precision, candidates, visited=visited)
     else:
         # UPS: offset via polar projection
         from grid_core.app.engines.mgrs.projection import wgs84_to_projected
@@ -237,12 +262,18 @@ def _neighbor_codes(code: str, precision: int, domain: GridDomain) -> list[str]:
                         cand = _converter.toMGRS(cand_lat, cand_lon, MGRSPrecision=precision)
                     except MGRSError:
                         continue
-                    _add_valid_neighbor(cand, precision, candidates)
+                    _add_valid_neighbor(cand, precision, candidates, visited=visited)
 
     return list(candidates)
 
 
-def _add_adjacent_band_aliases(code: str, precision: int, out: set[str]) -> None:
+def _add_adjacent_band_aliases(
+    code: str,
+    precision: int,
+    out: set[str],
+    *,
+    visited: set[str] | None = None,
+) -> None:
     """Add valid aliases for the UTM square at an adjacent latitude band."""
     canonical = code.replace(" ", "").upper()
     zone_digits = 2 if len(canonical) > 1 and canonical[1].isdigit() else 1
@@ -260,12 +291,22 @@ def _add_adjacent_band_aliases(code: str, precision: int, out: set[str]) -> None
             + _UTM_BANDS[adjacent_index]
             + canonical[band_position + 1:]
         )
-        _add_valid_neighbor(alias, precision, out)
+        _add_valid_neighbor(alias, precision, out, visited=visited)
 
 
-def _add_valid_neighbor(code: str, precision: int, out: set[str]) -> None:
+def _add_valid_neighbor(
+    code: str,
+    precision: int,
+    out: set[str],
+    *,
+    visited: set[str] | None = None,
+) -> None:
     """Add only neighbor codes with positive geometry in their declared domain."""
     canonical = code.replace(" ", "").upper()
+    if canonical in out:
+        return
+    if visited is not None and canonical in visited:
+        return
     try:
         domain = _domain_for_address(canonical)
         cell_geometry_clipped(canonical, precision, domain)

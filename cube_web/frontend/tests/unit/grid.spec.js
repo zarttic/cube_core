@@ -1,6 +1,6 @@
 import { describe, expect, it } from 'vitest';
 
-import { derivedPartitionMethod, gridDefinitions, nativeLevelLabel, recommendedGridLevel } from '@/utils/grid';
+import { derivedPartitionMethod, gridDefinitions, mgrsPreviewUtmCrs, nativeLevelLabel, recommendedGridLevel } from '@/utils/grid';
 
 describe('grid contract', () => {
   it('exposes only production grids and derives their methods', () => {
@@ -23,5 +23,15 @@ describe('grid contract', () => {
     expect(recommendedGridLevel(1000, 'isea4h')).toBe(3);
     expect(recommendedGridLevel(1000.001, 'isea4h')).toBe(2);
     expect(recommendedGridLevel(undefined, 'geohash')).toBe(5);
+  });
+
+  it('keeps UTM crs codes for MGRS preview and ignores geographic crs', () => {
+    expect(mgrsPreviewUtmCrs('EPSG:32648')).toBe('EPSG:32648');
+    expect(mgrsPreviewUtmCrs('epsg:32730')).toBe('EPSG:32730');
+    expect(mgrsPreviewUtmCrs('32630')).toBe('EPSG:32630');
+    expect(mgrsPreviewUtmCrs('EPSG:4326')).toBeNull();
+    expect(mgrsPreviewUtmCrs('EPSG:32600')).toBeNull();
+    expect(mgrsPreviewUtmCrs('EPSG:3857')).toBeNull();
+    expect(mgrsPreviewUtmCrs(null)).toBeNull();
   });
 });

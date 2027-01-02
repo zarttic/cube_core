@@ -30,6 +30,7 @@ from cube_web.services.partition_chunk_validation import (
     LOGICAL_CHUNK_KINDS,
     TARGET_TABLES,
     LogicalChunkValidationError,
+    chunk_location,
     chunk_row_digest,
     descriptor_matches_manifest,
     iter_chunk_records,
@@ -71,6 +72,99 @@ _PUBLIC_TILE_COLUMNS = (
 )
 
 _COPY_BATCH_SIZE = 512
+_SFC_INDEX_COLUMNS = ("morton_code_64", "hilbert_code_64", "morton_code_128", "hilbert_code_128")
+_SAFE_ENCODE_ALL_SFC: Any = None
+
+
+def _get_safe_encode_sfc() -> Any:
+    global _SAFE_ENCODE_ALL_SFC
+    if _SAFE_ENCODE_ALL_SFC is None:
+        from grid_core.app.utils.sfc_code import safe_encode_all_sfc_codes
+
+        _SAFE_ENCODE_ALL_SFC = safe_encode_all_sfc_codes
+    return _SAFE_ENCODE_ALL_SFC
+
+
+def _optional_index_sfc_codes(
+    payload: dict[str, Any],
+    *,
+    grid_type: Any,
+    grid_level: Any,
+) -> tuple[int | None, int | None, str | None, str | None]:
+    m64 = payload.get("morton_code_64")
+    h64 = payload.get("hilbert_code_64")
+    m128 = payload.get("morton_code_128")
+    h128 = payload.get("hilbert_code_128")
+    if m64 is not None or h64 is not None or m128 is not None or h128 is not None:
+        return (
+            None if m64 is None else int(m64),
+            None if h64 is None else int(h64),
+            None if m128 is None else str(m128),
+            None if h128 is None else str(h128),
+        )
+    try:
+        lon: float | None = None
+        lat: float | None = None
+        bbox = payload.get("bbox")
+        if isinstance(bbox, (list, tuple)) and len(bbox) == 4:
+            lon = (float(bbox[0]) + float(bbox[2])) * 0.5
+            lat = (float(bbox[1]) + float(bbox[3])) * 0.5
+        else:
+            attrs = payload.get("attributes")
+            if isinstance(attrs, dict) and attrs.get("center_lon") is not None and attrs.get("center_lat") is not None:
+                lon = float(attrs["center_lon"])
+                lat = float(attrs["center_lat"])
+        if lon is None or lat is None:
+            return None, None, None, None
+        ts = payload.get("acquisition_time") or payload.get("time_bucket")
+        return _get_safe_encode_sfc()(
+            lon,
+            lat,
+            ts,
+            payload.get("grid_type", grid_type),
+            payload.get("grid_level", grid_level),
+            time_granularity="day",
+        )
+    except Exception:
+        return None, None, None, None
+
+
+def _verify_chunk_object_stat(
+    client: Any,
+    descriptor: dict[str, Any],
+    *,
+    bucket: str,
+    dataset_id: str,
+    output_version: str,
+) -> str:
+    """Verify immutable direct-write chunk presence/size without downloading it.
+
+    Direct writers already computed and recorded the chunk checksum/size; the
+    driver only needs the object to exist at the expected URI with that exact
+    byte size.  Full gzip/JSONL/sha256 verification remains available via
+    ``CUBE_LOGICAL_DIRECT_VERIFY_MODE=full`` and is always used for staging.
+    """
+    chunk_id = str(descriptor.get("chunk_id") or "")
+    object_bucket, key = chunk_location(
+        descriptor,
+        bucket=bucket,
+        dataset_id=dataset_id,
+        output_version=output_version,
+    )
+    try:
+        stat = client.stat_object(object_bucket, key)
+    except Exception as exc:
+        raise LogicalChunkValidationError(f"logical chunk object is missing: {chunk_id}") from exc
+    try:
+        actual_size = int(getattr(stat, "size", None))
+    except (TypeError, ValueError) as exc:
+        raise LogicalChunkValidationError(f"logical chunk size mismatch: {chunk_id}") from exc
+    expected_size = int(descriptor.get("byte_size") or 0)
+    if actual_size != expected_size:
+        raise LogicalChunkValidationError(
+            f"logical chunk size mismatch: {chunk_id} ({actual_size} != {expected_size})"
+        )
+    return chunk_id
 
 
 def _direct_write_counts(chunks: tuple[Any, ...]) -> dict[str, int] | None:
@@ -1233,12 +1327,15 @@ class OpenGaussPartitionDomainStore(InMemoryPartitionDomainStore):
         from cube_split import runtime_config
         from minio import Minio
 
+        from cube_web.services.minio_client import get_minio_client
+
         settings = runtime_config.minio_settings()
-        client = Minio(
+        client = get_minio_client(
             settings.endpoint,
-            access_key=settings.access_key,
-            secret_key=settings.secret_key,
-            secure=settings.secure,
+            settings.access_key,
+            settings.secret_key,
+            settings.secure,
+            minio_cls=Minio,
         )
         temp = f"tmp_plan_rows_{uuid.uuid4().hex[:12]}"
         self._execute(
@@ -1429,17 +1526,37 @@ class OpenGaussPartitionDomainStore(InMemoryPartitionDomainStore):
         from cube_split import runtime_config
         from minio import Minio
 
+        from cube_web.services.minio_client import get_minio_client
+
         settings = runtime_config.minio_settings()
-        client = Minio(
+        client = get_minio_client(
             settings.endpoint,
-            access_key=settings.access_key,
-            secret_key=settings.secret_key,
-            secure=settings.secure,
+            settings.access_key,
+            settings.secret_key,
+            settings.secure,
+            minio_cls=Minio,
+        )
+
+        direct_verify_mode = str(
+            runtime_config.env_text("CUBE_LOGICAL_DIRECT_VERIFY_MODE", "stat") or "stat"
+        ).strip().lower()
+        stat_verify = (
+            not carbon_direct
+            and direct_verify_mode == "stat"
+            and _direct_write_counts(tuple(descriptors)) is not None
         )
 
         def verify_one(descriptor: dict[str, Any]) -> str:
             if carbon_direct:
                 return verify_carbon_chunk_artifact(
+                    client,
+                    descriptor,
+                    bucket=settings.bucket,
+                    dataset_id=dataset_id,
+                    output_version=version,
+                )
+            if stat_verify:
+                return _verify_chunk_object_stat(
                     client,
                     descriptor,
                     bucket=settings.bucket,
@@ -1507,8 +1624,16 @@ class OpenGaussPartitionDomainStore(InMemoryPartitionDomainStore):
         from cube_split import runtime_config
         from minio import Minio
 
+        from cube_web.services.minio_client import get_minio_client
+
         settings = runtime_config.minio_settings()
-        client = Minio(settings.endpoint, access_key=settings.access_key, secret_key=settings.secret_key, secure=settings.secure)
+        client = get_minio_client(
+            settings.endpoint,
+            settings.access_key,
+            settings.secret_key,
+            settings.secure,
+            minio_cls=Minio,
+        )
         for descriptor in rows:
             for record in iter_chunk_records(
                 client,
@@ -1588,13 +1713,16 @@ class OpenGaussPartitionDomainStore(InMemoryPartitionDomainStore):
                     (dataset_id, version, dataset_id, version, "tiles"))
             with _timing_phase(timing, "opengauss.promote.indexes"):
                 self._execute(connection,
-                    "INSERT INTO partition_indexes (output_id,dataset_id,output_version,tile_output_id,source_asset_id,band_code,acquisition_time,time_bucket,grid_type,grid_level,grid_level_name,topology_code,space_code,st_code,value_ref_uri,attributes) "
-                    "SELECT DISTINCT ON (staged.output_id) staged.output_id,%s,%s,NULL,staged.source_asset_id,staged.band_code,staged.acquisition_time,staged.time_bucket,staged.grid_type,staged.grid_level,staged.grid_level_name,staged.topology_code,staged.space_code,staged.st_code,staged.value_ref_uri,staged.attributes "
+                    "INSERT INTO partition_indexes (output_id,dataset_id,output_version,tile_output_id,source_asset_id,band_code,acquisition_time,time_bucket,grid_type,grid_level,grid_level_name,topology_code,space_code,st_code,value_ref_uri,attributes,morton_code_64,hilbert_code_64,morton_code_128,hilbert_code_128) "
+                    "SELECT DISTINCT ON (staged.output_id) staged.output_id,%s,%s,NULL,staged.source_asset_id,staged.band_code,staged.acquisition_time,staged.time_bucket,staged.grid_type,staged.grid_level,staged.grid_level_name,staged.topology_code,staged.space_code,staged.st_code,staged.value_ref_uri,staged.attributes,staged.morton_code_64,staged.hilbert_code_64,staged.morton_code_128,staged.hilbert_code_128 "
                     "FROM (SELECT payload->>'output_id' AS output_id,payload->>'source_asset_id' AS source_asset_id,payload->>'band_code' AS band_code,"
                     "(payload->>'acquisition_time')::timestamptz AS acquisition_time,payload->>'time_bucket' AS time_bucket,payload->>'grid_type' AS grid_type,"
                     "(payload->>'grid_level')::int AS grid_level,payload->>'grid_level' AS grid_level_name,payload->>'topology_code' AS topology_code,"
                     "payload->>'space_code' AS space_code,payload->>'st_code' AS st_code,payload->>'value_ref_uri' AS value_ref_uri,"
-                    "payload->'attributes' AS attributes,chunk_id,row_number "
+                    "payload->'attributes' AS attributes,"
+                    "(payload->>'morton_code_64')::numeric(20,0) AS morton_code_64,(payload->>'hilbert_code_64')::numeric(20,0) AS hilbert_code_64,"
+                    "payload->>'morton_code_128' AS morton_code_128,payload->>'hilbert_code_128' AS hilbert_code_128,"
+                    "chunk_id,row_number "
                     "FROM partition_logical_staging_rows WHERE dataset_id=%s AND output_version=%s AND kind=%s) staged "
                     "WHERE NOT EXISTS (SELECT 1 FROM partition_indexes target WHERE target.output_id=staged.output_id) "
                     "ORDER BY staged.output_id, staged.chunk_id, staged.row_number",
@@ -1648,6 +1776,11 @@ class OpenGaussPartitionDomainStore(InMemoryPartitionDomainStore):
                     payload.get("status", "ready"),
                 )
             else:
+                m64, h64, m128, h128 = _optional_index_sfc_codes(
+                    payload,
+                    grid_type=grid_type,
+                    grid_level=grid_level,
+                )
                 yield (
                     payload.get("output_id"),
                     dataset_id,
@@ -1669,6 +1802,10 @@ class OpenGaussPartitionDomainStore(InMemoryPartitionDomainStore):
                     payload.get("window_height"),
                     payload.get("value_ref_uri", payload.get("tile_uri", "s3://")),
                     json.dumps(payload.get("attributes", {})),
+                    m64,
+                    h64,
+                    m128,
+                    h128,
                 )
 
     def _result_rows(self, connection: Any, result: "PartitionDatasetResult", noun: str):
@@ -2232,10 +2369,15 @@ class OpenGaussPartitionDomainStore(InMemoryPartitionDomainStore):
                 raise RuntimeError(f"output version is not staging: {output.get('status')}")
             # Entity indexes may reference their tile, so honor the FK insertion order.
             for noun in ("grid_cells", "tiles", "indexes"):
+                columns = (
+                    _OUTPUT_INSERT_COLUMNS[noun] + _SFC_INDEX_COLUMNS
+                    if noun == "indexes"
+                    else _OUTPUT_INSERT_COLUMNS[noun]
+                )
                 self._copy_insert_many(
                     connection,
                     table=f"partition_{noun}",
-                    columns=_OUTPUT_INSERT_COLUMNS[noun],
+                    columns=columns,
                     rows=self._output_insert_rows(connection, result, noun),
                     key_columns=("output_id",),
                     dedupe_batch_size=5000,
@@ -2316,6 +2458,12 @@ class OpenGaussPartitionDomainStore(InMemoryPartitionDomainStore):
                     if recovered is not None:
                         return recovered
                     raise
+        try:
+            from cube_web.services.quality_worker import notify_quality_dispatch
+
+            notify_quality_dispatch()
+        except Exception:
+            pass
         completed_output = self.get_output_version(dataset_id, version)
         if completed_output is None:
             raise RuntimeError("completed output version could not be read back")
