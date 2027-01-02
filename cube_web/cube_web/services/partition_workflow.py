@@ -1496,10 +1496,7 @@ def _band_unit_ids_with_status(
 def _filter_retry_datasets(datasets: tuple[DatasetInput, ...], retry_band_unit_ids: dict[str, set[str]]) -> tuple[DatasetInput, ...]:
     filtered = []
     for dataset in datasets:
-        if dataset.dataset_id not in retry_band_unit_ids:
-            filtered.append(dataset)
-            continue
-        band_unit_ids = retry_band_unit_ids[dataset.dataset_id]
+        band_unit_ids = retry_band_unit_ids.get(dataset.dataset_id)
         if not band_unit_ids:
             continue
         bands = tuple(

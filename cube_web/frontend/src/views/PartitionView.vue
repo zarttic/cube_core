@@ -10,7 +10,7 @@ import router from '@/router';
 import { usePartitionStore } from '@/stores/partition';
 import { takePartitionSelection } from '@/stores/partitionTransfer';
 import { useSubUserStore } from '@/stores/subUser';
-import { derivedPartitionMethod, gridDefinition, nativeLevelLabel, withFixedPartitionOptions } from '@/utils/grid';
+import { derivedPartitionMethod, gridDefinition, mgrsPreviewUtmCrs, nativeLevelLabel, withFixedPartitionOptions } from '@/utils/grid';
 import { qualityExecutionErrorLabel } from '@/utils/qualityLabels';
 import { notifyApiError } from '@/utils/errorHandler';
 import DataManagementView from '@/views/DataManagementView.vue';
@@ -400,8 +400,21 @@ function cancelPreviewRequests() {
 }
 
 function selectReloadBatch(reloadBatch) {
-  const datasets = reloadBatch?.selection?.datasets || [];
-  if (!datasets.length) return;
+  const rawDatasets = reloadBatch?.selection?.datasets || [];
+  if (!rawDatasets.length) return;
+  const datasets = rawDatasets.map((dataset) => {
+    const scenes = Array.isArray(dataset.scenes) ? dataset.scenes : [];
+    const assets = Array.isArray(dataset.assets) && dataset.assets.length
+      ? dataset.assets
+      : scenes.filter((scene) => normalizeBbox(scene.bbox)).map((scene) => ({
+          asset_id: scene.source_asset_id || scene.scene_id,
+          scene_id: scene.scene_id,
+          bbox: scene.bbox,
+          crs: scene.crs || dataset.crs || null,
+          asset_role: 'data',
+        }));
+    return { ...dataset, scenes, assets };
+  });
   const dataType = reloadBatch.data_type || datasets[0]?.data_type;
   store.mergeDatasets(dataType, datasets);
   activeModule.value = dataType || activeModule.value;
@@ -454,8 +467,8 @@ async function submit() {
     if (response?.merged) {
       const attemptNo = Math.max(1, Number(response?.attempt_no) || 1);
       ElMessage.success(partitionRunId
-        ? `已合并到已有剖分记录（第 ${attemptNo} 次剖分）：${partitionRunId}`
-        : `已合并到已有剖分记录（第 ${attemptNo} 次剖分）。`);
+        ? `剖分任务已提交，剖分批次：${partitionRunId}（已合并到已有剖分记录，第 ${attemptNo} 次剖分）`
+        : `剖分任务已提交（已合并到已有剖分记录，第 ${attemptNo} 次剖分）。`);
     } else {
       ElMessage.success(partitionRunId ? `剖分任务已提交，剖分批次：${partitionRunId}` : '剖分任务已提交。');
     }
@@ -661,7 +674,7 @@ async function loadMap() {
       const bbox = normalizeBbox(asset.bbox);
       if (!bbox) return;
       const previewCrs = partition.grid_type === 'mgrs'
-        ? (asset.crs || dataset.crs || null)
+        ? mgrsPreviewUtmCrs(asset.crs || dataset.crs)
         : null;
       const key = [partition.grid_type, partition.requested_grid_level, bbox.join(','), previewCrs || ''].join(':');
       if (!requests.has(key)) requests.set(key, { partition, bbox, previewCrs, selectionKey: datasetRowKey(dataset) });
@@ -878,6 +891,7 @@ onMounted(() => {
             @update:model-value="updateDatasets"
           />
         </el-drawer>
+
       </div>
     </main>
   </section>

@@ -186,6 +186,36 @@ def test_tile_and_ingest_detail_rows_expose_the_concrete_quality_record() -> Non
     assert ingest["quality_run_id"] == "quality-a"
 
 
+def test_ingest_record_detail_sanitizes_legacy_database_error_and_retry_history() -> None:
+    client, repository, _ = _fixture()
+    raw = (
+        'duplicate key value violates unique constraint "rs_cube_cell_fact_grid_type_grid_level_space_code_time_buck_key" '
+        "DETAIL: Key (grid_type, grid_level, space_code, time_bucket, band, cube_version)="
+        "(mgrs, 0, 49SFU, 202106, band1, v1) already exists."
+    )
+    row = repository.details["dataset-a"]["ingest-records"][0]
+    row["error_message"] = raw
+    row["provenance"]["retry_history"] = [{
+        "error_message": raw, "retried_by": "admin",
+        "retried_at": "2026-12-22T09:00:00+00:00", "attempt_count": 1,
+    }]
+
+    detail = client.get("/v1/datasets/dataset-a/ingest-records").json()["items"][0]
+    assert "唯一键冲突" in detail["error_message"]
+    history_error = detail["provenance"]["retry_history"][0]["error_message"]
+    assert "唯一键冲突" in history_error
+    for message in (detail["error_message"], history_error):
+        assert "DETAIL:" not in message
+        assert "rs_cube_cell_fact" not in message
+        assert "49SFU" not in message
+
+    retried = client.post("/v1/datasets/dataset-a/bands/band-a2-b01/ingest-retry", json={})
+    assert retried.status_code == 202
+    retried_history_error = retried.json()["provenance"]["retry_history"][0]["error_message"]
+    assert "唯一键冲突" in retried_history_error
+    assert "DETAIL:" not in retried_history_error
+
+
 def test_metadata_and_scene_reassignment_are_audited() -> None:
     client, repository, _ = _fixture()
     updated = client.patch("/v1/datasets/dataset-a", json={

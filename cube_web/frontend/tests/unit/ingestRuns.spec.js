@@ -236,6 +236,18 @@ describe('ingest runs store', () => {
     expect(store.pageState.total).toBe(101);
   });
 
+  it('appends the request id when the ingest record list fails with a 500', async () => {
+    const store = useIngestRunsStore();
+    const error = Object.assign(new Error('入库记录加载失败'), {
+      status: 500, code: 'internal_error', requestId: 'walkthrough-req-ingest-500',
+    });
+    requestGet.mockRejectedValueOnce(error);
+
+    await expect(store.loadList()).rejects.toBe(error);
+
+    expect(store.error).toBe('入库记录加载失败（请求 ID：walkthrough-req-ingest-500）');
+  });
+
   it('uses search filters and server-side pagination for pending collections', async () => {
     const store = useIngestRunsStore();
     Object.assign(store.manualFilters, { keyword: 'partition-run', datasetId: 'dataset-a' });

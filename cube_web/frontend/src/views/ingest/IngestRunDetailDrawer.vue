@@ -4,6 +4,7 @@ import { computed, ref, watch } from 'vue';
 import AppTable from '@/components/AppTable.vue';
 import DetailDrawer from '@/components/DetailDrawer.vue';
 import StatusTag from '@/components/StatusTag.vue';
+import { gridDefinition } from '@/utils/grid';
 import { formatShanghaiTime } from '@/utils/time';
 
 const props = defineProps({
@@ -16,6 +17,10 @@ const cancelReason = ref('');
 const title = computed(() => props.detail?.partition_batch_name || props.detail?.ingest_run_id || props.runId || '数据入库详情');
 const bandUnits = computed(() => props.detail?.scenes || []);
 const failedBandUnitIds = computed(() => bandUnits.value.filter((unit) => unit.status === 'failed').flatMap((unit) => unit.band_unit_ids || []));
+function gridTypeLabel(row) {
+  const definition = gridDefinition(row?.grid_type);
+  return definition?.label || row?.grid_type || '-';
+}
 const cancellable = computed(() => ['pending', 'queued', 'running'].includes(props.detail?.status));
 
 watch(() => props.runId, () => {
@@ -51,6 +56,7 @@ function confirmCancel() {
         <el-table-column prop="scene_id" label="景" min-width="170" show-overflow-tooltip />
         <el-table-column label="波段数据" min-width="180"><template #default="{ row }">{{ row.band_unit_ids?.[0] || '-' }}</template></el-table-column>
         <el-table-column prop="output_version" label="输出版本" min-width="130" show-overflow-tooltip />
+        <el-table-column label="格网类型 / 层级" min-width="150"><template #default="{ row }">{{ gridTypeLabel(row) }} · 层级 {{ row.grid_level ?? '-' }}</template></el-table-column>
         <el-table-column label="状态" width="110"><template #default="{ row }"><StatusTag domain="ingest" :value="row.status" size="small" /></template></el-table-column>
         <el-table-column prop="attempt_count" label="尝试" width="75" />
         <el-table-column prop="error_message" label="错误" min-width="180" show-overflow-tooltip />

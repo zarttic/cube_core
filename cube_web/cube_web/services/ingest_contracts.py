@@ -5,6 +5,8 @@ from typing import Generic, Literal, TypeVar
 
 from pydantic import BaseModel, ConfigDict, Field, computed_field, field_validator
 
+from cube_web.services.error_messages import sanitize_error_message
+
 IngestRunStatus = Literal[
     "pending",
     "queued",
@@ -20,6 +22,10 @@ T = TypeVar("T")
 
 class FrozenModel(BaseModel):
     model_config = ConfigDict(extra="forbid", frozen=True)
+
+
+def _clean_error_message(value: str | None) -> str | None:
+    return sanitize_error_message(value, default=None)
 
 
 class IngestSceneInput(FrozenModel):
@@ -64,6 +70,11 @@ class IngestRetryEvent(FrozenModel):
     retried_at: datetime
     attempt_count: int
 
+    @field_validator("error_message")
+    @classmethod
+    def sanitize_error(cls, value: str | None) -> str | None:
+        return _clean_error_message(value)
+
 
 class IngestRunScene(FrozenModel):
     ingest_run_id: str
@@ -77,9 +88,16 @@ class IngestRunScene(FrozenModel):
     quality_run_id: str | None
     source_load_batch_ids: tuple[str, ...]
     band_unit_ids: tuple[str, ...] = Field(min_length=1, max_length=1)
+    grid_type: str | None = None
+    grid_level: int | None = None
     retry_history: tuple[IngestRetryEvent, ...] = ()
     created_at: datetime
     updated_at: datetime
+
+    @field_validator("error_message")
+    @classmethod
+    def sanitize_error(cls, value: str | None) -> str | None:
+        return _clean_error_message(value)
 
 
 class IngestRun(FrozenModel):
@@ -99,6 +117,11 @@ class IngestRun(FrozenModel):
     completed_at: datetime | None
     cancel_reason: str | None = None
     scenes: tuple[IngestRunScene, ...]
+
+    @field_validator("error_message")
+    @classmethod
+    def sanitize_error(cls, value: str | None) -> str | None:
+        return _clean_error_message(value)
 
     @computed_field
     @property

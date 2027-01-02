@@ -9,6 +9,7 @@ from cube_split.ingest.dataset_cleanup import make_ingest_job_id
 from cube_split.ingest.managed_output_ingest import ManagedRasterRows, ingest_managed_output
 from psycopg.rows import dict_row
 
+from cube_web.services.error_messages import sanitize_error_message
 from cube_web.services.ingest_repository import OpenGaussIngestRepository
 
 DEFAULT_INGEST_MAX_WORKERS = 4
@@ -129,11 +130,12 @@ def _process_claimed_item(
             repo.complete_scene(item["ingest_run_id"], item["scene_id"])
         return 1
     except Exception as exc:
+        error_message = sanitize_error_message(exc, default="入库执行失败") or "入库执行失败"
         if production_execution and claim_token:
-            repo.fail_claimed_output((item,), claim_token, str(exc)[:2000])
+            repo.fail_claimed_output((item,), claim_token, error_message)
         else:
             try:
-                repo.fail_scene(item["ingest_run_id"], item["scene_id"], str(exc)[:2000])
+                repo.fail_scene(item["ingest_run_id"], item["scene_id"], error_message)
             except Exception:
                 pass
         return 0

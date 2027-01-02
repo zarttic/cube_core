@@ -473,7 +473,7 @@ def test_carbon_requires_and_writes_lossless_observation_attributes(capture):
         managed._ingest_carbon(_Conn(), _snapshot("carbon"), "output-v3", "job-c")
 
 
-def test_managed_target_verification_casts_opengauss_text_keys() -> None:
+def test_managed_target_verification_uses_text_keys_directly() -> None:
     class Cursor:
         def __enter__(self):
             return self
@@ -502,8 +502,8 @@ def test_managed_target_verification_casts_opengauss_text_keys() -> None:
         managed.ManagedIngestResult(("rs_carbon_observation_fact",), {"rs_carbon_observation_fact": 1}),
     )
 
-    assert "CAST(run_id AS VARCHAR(128))=%s::varchar(128)" in connection.cursor_value.sql
-    assert "CAST(cube_version AS VARCHAR(128))=%s::varchar(128)" in connection.cursor_value.sql
+    assert "WHERE run_id=%s AND cube_version=%s" in connection.cursor_value.sql
+    assert "CAST(" not in connection.cursor_value.sql
 
 
 def test_load_snapshot_fetches_cell_geometry_once_per_cell() -> None:
@@ -566,7 +566,7 @@ def test_load_snapshot_fetches_cell_geometry_once_per_cell() -> None:
     main_sql = next(sql for sql in conn.cursor_obj.executed if "FROM partition_indexes" in sql)
     assert "cell_bbox" not in main_sql and "cell_geometry" not in main_sql
     assert "g.geometry" not in main_sql
-    assert "JOIN partition_grid_cells g" in main_sql  # 非 carbon 保持原 SQL 的过滤语义
+    assert "JOIN partition_grid_cells g" not in main_sql  # 非 carbon 同样批量回填格网，避免非 sargable 逐行扫描
     assert "i.*" not in main_sql
     assert "ORDER BY i.output_id" not in main_sql  # 排序移到客户端，避免数据库百兆级外部排序
     assert "CAST(i.attributes AS TEXT) AS attributes" in main_sql

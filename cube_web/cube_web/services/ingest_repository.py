@@ -13,6 +13,7 @@ from psycopg.rows import dict_row
 from psycopg.types.json import Jsonb
 
 from cube_web.services.db_pool import _PostgresPool
+from cube_web.services.error_messages import sanitize_error_message
 from cube_web.services.ingest_contracts import CreateIngestRun, IngestRun, IngestRunScene, IngestSummary
 
 
@@ -257,7 +258,8 @@ class InMemoryIngestRepository:
     def fail_scene(self, ingest_run_id: str, scene_id: str, error_message: str) -> IngestRun:
         if not error_message.strip():
             raise ValueError("error_message must not be empty")
-        return self._finish_scene(ingest_run_id, scene_id, status="failed", error_message=error_message)
+        safe_error = sanitize_error_message(error_message, default="入库执行失败") or "入库执行失败"
+        return self._finish_scene(ingest_run_id, scene_id, status="failed", error_message=safe_error)
 
     def retry_failed(self, ingest_run_id: str, band_unit_ids: tuple[str, ...] | None = None, *, requested_by: str = "system") -> IngestRun:
         with self._lock:
@@ -279,7 +281,7 @@ class InMemoryIngestRepository:
             for scene in failed:
                 scene["retry_history"].append(
                     {
-                        "error_message": scene["error_message"],
+                        "error_message": sanitize_error_message(scene["error_message"], default=None),
                         "retried_by": requested_by,
                         "retried_at": now,
                         "attempt_count": scene["attempt_count"],
@@ -309,14 +311,19 @@ class InMemoryIngestRepository:
             if scene["status"] != "running":
                 raise InvalidIngestTransition(f"cannot finish scene in status {scene['status']}")
             now = _now()
-            scene.update(status=status, error_message=error_message, updated_at=now)
+            safe_error = sanitize_error_message(error_message, default=None)
+            scene.update(status=status, error_message=safe_error, updated_at=now)
             self.scene_statuses[scene_id] = "available" if status == "completed" else "failed"
             self._refresh(run, now)
             return self._model(run)
 
     def _refresh(self, run: dict[str, Any], now: datetime) -> None:
         run["status"] = _aggregate_status([scene["status"] for scene in run["scenes"].values()])
-        errors = [scene["error_message"] for scene in run["scenes"].values() if scene["error_message"]]
+        errors = [
+            sanitize_error_message(scene["error_message"], default=None)
+            for scene in run["scenes"].values()
+            if scene["error_message"]
+        ]
         run["error_message"] = errors[0] if errors and run["status"] in {"failed", "partial_failure"} else None
         run["completed_at"] = now if run["status"] in {"completed", "partial_failure", "failed", "cancelled"} else None
 
@@ -648,7 +655,15 @@ class OpenGaussIngestRepository:
             run = cur.fetchone()
             if run is None:
                 raise IngestRunNotFound(ingest_run_id)
-            cur.execute("SELECT * FROM ingest_run_scenes WHERE ingest_run_id=%s ORDER BY created_at,scene_id", (ingest_run_id,))
+            cur.execute(
+                "SELECT s.*, o.grid_type, o.requested_grid_level AS grid_level "
+                "FROM ingest_run_scenes s "
+                "LEFT JOIN partition_output_versions o ON o.dataset_id = ("
+                "SELECT i.dataset_id FROM ingest_runs i WHERE i.ingest_run_id = s.ingest_run_id"
+                ") AND o.output_version = s.output_version "
+                "WHERE s.ingest_run_id=%s ORDER BY s.created_at, s.scene_id",
+                (ingest_run_id,),
+            )
             scenes = cur.fetchall()
         return self._model(run, scenes)
 
@@ -720,7 +735,8 @@ class OpenGaussIngestRepository:
     def fail_scene(self, ingest_run_id: str, scene_id: str, error_message: str) -> IngestRun:
         if not error_message.strip():
             raise ValueError("error_message must not be empty")
-        return self._finish_scene(ingest_run_id, scene_id, "failed", error_message)
+        safe_error = sanitize_error_message(error_message, default="入库执行失败") or "入库执行失败"
+        return self._finish_scene(ingest_run_id, scene_id, "failed", safe_error)
 
     def retry_failed(self, ingest_run_id: str, band_unit_ids: tuple[str, ...] | None = None, *, requested_by: str = "system") -> IngestRun:
         with self.pool.connection() as connection, connection.cursor() as cur:
@@ -749,7 +765,7 @@ class OpenGaussIngestRepository:
                 history = list(provenance.get("retry_history") or ())
                 history.append(
                     {
-                        "error_message": error_message,
+                        "error_message": sanitize_error_message(error_message, default=None),
                         "retried_by": requested_by,
                         "retried_at": now.isoformat(),
                         "attempt_count": int(attempt_count),
@@ -903,6 +919,7 @@ class OpenGaussIngestRepository:
         claim_token: str,
         error_message: str,
     ) -> None:
+        safe_error = sanitize_error_message(error_message, default="入库执行失败") or "入库执行失败"
         with self.pool.connection() as connection, connection.cursor() as cur:
             run_ids: set[str] = set()
             for item in items:
@@ -910,7 +927,7 @@ class OpenGaussIngestRepository:
                     "UPDATE ingest_run_scenes SET status='failed',error_message=%s,updated_at=now() "
                     "WHERE ingest_run_id=%s AND scene_id=%s AND status='running' "
                     "AND provenance->>'ingest_claim_token'=%s",
-                    (error_message, item["ingest_run_id"], item["scene_id"], claim_token),
+                    (safe_error, item["ingest_run_id"], item["scene_id"], claim_token),
                 )
                 if cur.rowcount:
                     run_ids.add(item["ingest_run_id"])
@@ -918,18 +935,19 @@ class OpenGaussIngestRepository:
                         "UPDATE partition_data_unit_grid_status SET ingest_status='failed',error_message=%s,updated_at=now() "
                         "WHERE dataset_id=%s AND scene_id=%s AND output_version=%s "
                         "AND (%s::text[]='{}'::text[] OR band_unit_id=ANY(%s))",
-                        (error_message, item["dataset_id"], item["scene_id"], item["output_version"], item["band_unit_ids"], item["band_unit_ids"]),
+                        (safe_error, item["dataset_id"], item["scene_id"], item["output_version"], item["band_unit_ids"], item["band_unit_ids"]),
                     )
             for ingest_run_id in run_ids:
                 self._refresh(cur, ingest_run_id)
 
     def _finish_scene(self, ingest_run_id: str, scene_id: str, status: str, error_message: str | None) -> IngestRun:
         already_completed = False
+        safe_error = sanitize_error_message(error_message, default=None)
         with self.pool.connection() as connection, connection.cursor() as cur:
             self._lock_run(cur, ingest_run_id)
             cur.execute(
                 "UPDATE ingest_run_scenes SET status=%s,error_message=%s,updated_at=now() WHERE ingest_run_id=%s AND scene_id=%s AND status='running'",
-                (status, error_message, ingest_run_id, scene_id),
+                (status, safe_error, ingest_run_id, scene_id),
             )
             if cur.rowcount != 1:
                 cur.execute("SELECT status FROM ingest_run_scenes WHERE ingest_run_id=%s AND scene_id=%s", (ingest_run_id, scene_id))
@@ -947,7 +965,7 @@ class OpenGaussIngestRepository:
                     "WHERE ingest_run_id=%s AND scene_id=%s),0)=0 OR band_unit_id IN "
                     "(SELECT jsonb_array_elements_text(band_unit_ids) FROM ingest_run_scenes "
                     "WHERE ingest_run_id=%s AND scene_id=%s))",
-                    (status, error_message, scene_id, ingest_run_id, scene_id, ingest_run_id, scene_id, ingest_run_id, scene_id),
+                    (status, safe_error, scene_id, ingest_run_id, scene_id, ingest_run_id, scene_id, ingest_run_id, scene_id),
                 )
                 self._refresh(cur, ingest_run_id)
         return self.get(ingest_run_id)
@@ -965,7 +983,7 @@ class OpenGaussIngestRepository:
         cur.execute("SELECT status,error_message FROM ingest_run_scenes WHERE ingest_run_id=%s", (ingest_run_id,))
         rows = cur.fetchall()
         status = _aggregate_status([row[0] for row in rows])
-        error = next((row[1] for row in rows if row[1]), None) if status in {"failed", "partial_failure"} else None
+        error = sanitize_error_message(next((row[1] for row in rows if row[1]), None), default=None) if status in {"failed", "partial_failure"} else None
         cur.execute(
             "UPDATE ingest_runs SET status=%s,error_message=%s,completed_at=CASE WHEN %s IN ('completed','partial_failure','failed','cancelled') THEN now() ELSE NULL END WHERE ingest_run_id=%s",
             (status, error, status, ingest_run_id),

@@ -126,7 +126,10 @@ def _resolve_utm_crs(
             return candidate, epsg - 32600, "north"  # type: ignore[return-value]
         if epsg is not None and 32701 <= epsg <= 32760:
             return candidate, epsg - 32700, "south"  # type: ignore[return-value]
-        return None
+        # A non-UTM preview_crs (for example EPSG:4326 from geographic assets)
+        # cannot project a regular metric MGRS lattice; fall back to deriving
+        # the dominant UTM zone from the native cells below instead of
+        # disabling the continuous preview.
 
     parsed = [_parse_mgrs_code(cell.space_code) for cell in cells]
     parsed = [item for item in parsed if item is not None]

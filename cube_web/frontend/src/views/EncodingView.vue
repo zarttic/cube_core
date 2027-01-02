@@ -670,7 +670,7 @@ async function runDemo() {
                 <template v-if="activeModule === 'encoding'">
                   <h3>编码设置</h3>
                   <div class="form-group">
-                    <label>编解码选项</label>
+                    <label>操作类型</label>
                     <div class="radio-group">
                       <label class="radio-label"><input v-model="encoding.operation" type="radio" value="encode"><span class="radio-custom"></span><span>编码 (坐标→编码)</span></label>
                       <label class="radio-label"><input v-model="encoding.operation" type="radio" value="decode"><span class="radio-custom"></span><span>解码 (编码→坐标)</span></label>

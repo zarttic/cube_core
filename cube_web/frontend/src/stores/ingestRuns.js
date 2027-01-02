@@ -4,6 +4,7 @@ import { defineStore } from 'pinia';
 import { requestGet, requestPost } from '@/api/client';
 import { normalizePageResponse, pageQuery } from '@/api/pagination';
 import { createRequestScope } from '@/api/requestScope';
+import { formatApiErrorText } from '@/utils/errorHandler';
 
 export const useIngestRunsStore = defineStore('ingest-runs', () => {
   const filters = reactive({ keyword: '', datasetId: '', status: '', sortBy: 'created_at', sortOrder: 'desc' });
@@ -47,7 +48,7 @@ export const useIngestRunsStore = defineStore('ingest-runs', () => {
       }
     } catch (requestError) {
       if (request.signal.aborted || !listScope.isCurrent(request.token)) return;
-      error.value = requestError.message || '入库运行加载失败';
+      error.value = formatApiErrorText(requestError, '入库运行加载失败');
       throw requestError;
     } finally {
       if (listScope.isCurrent(request.token)) loading.value = false;
@@ -75,7 +76,7 @@ export const useIngestRunsStore = defineStore('ingest-runs', () => {
       detail.value = response;
     } catch (requestError) {
       if (request.signal.aborted || selectedRunId.value !== runId || generation !== detailGeneration || !detailScope.isCurrent(request.token)) return;
-      error.value = requestError.message || '入库运行详情加载失败';
+      error.value = formatApiErrorText(requestError, '入库运行详情加载失败');
       throw requestError;
     } finally {
       if (selectedRunId.value === runId && generation === detailGeneration && detailScope.isCurrent(request.token)) detailLoading.value = false;
@@ -93,7 +94,7 @@ export const useIngestRunsStore = defineStore('ingest-runs', () => {
       await loadList();
       return response;
     } catch (requestError) {
-      error.value = requestError.message || '入库运行操作失败';
+      error.value = formatApiErrorText(requestError, '入库运行操作失败');
       throw requestError;
     } finally {
       actionLoading.value = false;
@@ -120,7 +121,7 @@ export const useIngestRunsStore = defineStore('ingest-runs', () => {
       await loadManualCandidates();
       return response;
     } catch (requestError) {
-      error.value = requestError.message || '手动入库提交失败';
+      error.value = formatApiErrorText(requestError, '手动入库提交失败');
       throw requestError;
     } finally {
       actionLoading.value = false;
@@ -152,7 +153,7 @@ export const useIngestRunsStore = defineStore('ingest-runs', () => {
       return manualCandidates.value;
     } catch (requestError) {
       if (request.signal.aborted || !manualListScope.isCurrent(request.token)) return manualCandidates.value;
-      error.value = requestError.message || '待入库集合加载失败';
+      error.value = formatApiErrorText(requestError, '待入库集合加载失败');
       throw requestError;
     } finally {
       if (manualListScope.isCurrent(request.token)) manualCandidatesLoading.value = false;

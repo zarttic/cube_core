@@ -372,7 +372,7 @@ def test_opengauss_delete_band_grid_preserves_sibling_quality_status() -> None:
     repository = OpenGaussDatasetManagementRepository(None, connection_factory=lambda: Connection())
     result = repository.delete_band_grid("dataset-a", "band-a1-b01", "geohash", actor="admin")
 
-    scene_band_lookup = cursor.statements[0][0]
+    scene_band_lookup = next(sql for sql, _params in cursor.statements if "FROM scene_bands sb" in sql)
     assert "sb.asset_id AS source_asset_id" in scene_band_lookup
     assert "sb.source_asset_id" not in scene_band_lookup
     assert result["deleted_statuses"] == 1

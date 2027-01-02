@@ -311,3 +311,54 @@ def test_open_gauss_ingest_run_detail_exposes_partition_batch_name() -> None:
 
     assert detail.partition_batch_name == "2021年中国黄土高原GF-1 ARD地表反射率数据-01"
     assert detail.partition_run_id == "partition-run-1"
+
+
+_LEGACY_DATABASE_ERROR = (
+    'duplicate key value violates unique constraint "rs_cube_cell_fact_grid_type_grid_level_space_code_time_buck_key" '
+    "DETAIL: Key (grid_type, grid_level, space_code, time_bucket, band, cube_version)="
+    "(mgrs, 0, 49SFU, 202106, band1, v1) already exists."
+)
+
+
+def test_fail_scene_sanitizes_database_error_before_persisting() -> None:
+    repository = InMemoryIngestRepository({"scene-a": "dataset-a"})
+    svc = IngestRunService(repository)
+    run = svc.schedule_after_quality(request("scene-a"), quality_passed=True)
+    svc.start_scene(run.ingest_run_id, "scene-a")
+
+    failed = svc.fail_scene(run.ingest_run_id, "scene-a", _LEGACY_DATABASE_ERROR)
+
+    stored = repository.runs[run.ingest_run_id]["scenes"]["scene-a"]["error_message"]
+    assert "唯一键冲突" in failed.scenes[0].error_message
+    assert stored == failed.scenes[0].error_message
+    assert "DETAIL:" not in stored
+    assert "rs_cube_cell_fact" not in stored
+
+
+def test_legacy_raw_ingest_error_is_sanitized_when_read() -> None:
+    repository = InMemoryIngestRepository({"scene-a": "dataset-a"})
+    svc = IngestRunService(repository)
+    run = svc.schedule_after_quality(request("scene-a"), quality_passed=True)
+    stored_run = repository.runs[run.ingest_run_id]
+    stored_run.update(status="failed", error_message=_LEGACY_DATABASE_ERROR)
+    stored_run["scenes"]["scene-a"].update(
+        status="failed",
+        error_message=_LEGACY_DATABASE_ERROR,
+        retry_history=[{
+            "error_message": _LEGACY_DATABASE_ERROR,
+            "retried_by": "admin",
+            "retried_at": datetime(2026, 12, 22, tzinfo=UTC),
+            "attempt_count": 1,
+        }],
+    )
+
+    detail = svc.get(run.ingest_run_id)
+    scene = detail.scenes[0]
+
+    assert "唯一键冲突" in detail.error_message
+    assert "唯一键冲突" in scene.error_message
+    assert "唯一键冲突" in scene.retry_history[0].error_message
+    for message in (detail.error_message, scene.error_message, scene.retry_history[0].error_message):
+        assert "DETAIL:" not in message
+        assert "rs_cube_cell_fact" not in message
+        assert "49SFU" not in message

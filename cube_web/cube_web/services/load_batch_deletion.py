@@ -13,8 +13,9 @@ that another batch still owns):
   bookkeeping must not delete the dataset).
 * Otherwise only this batch's own rows go away: its ``load_batch_scenes`` link
   rows, its ``load_batch_sources`` rows, ``load_batch_sources`` rows of *other*
-  batches that pointed at this one as their reload source (bookkeeping), and
-  finally the ``load_batches`` row itself.  Scenes and outputs stay, because
+  batches that pointed at this one as their reload source (bookkeeping), clears
+  ``partition_run_scenes.source_load_batch_id`` pointers to this batch (keeping
+  the partition run history intact), and finally the ``load_batches`` row itself.  Scenes and outputs stay, because
   outputs are versioned per dataset and cannot be removed per scene with the
   current keys.
 * ``dry_run`` returns the full plan without writing anything.
@@ -85,6 +86,13 @@ def delete_load_batch(
         deleted["load_batch_sources"] = max(int(cur.rowcount), 0)
         cur.execute("DELETE FROM load_batch_scenes WHERE load_batch_id = %s", (load_batch_id,))
         deleted["load_batch_scenes"] = max(int(cur.rowcount), 0)
+        # Partition runs keep their scene history; only the provenance link to
+        # the deleted batch is cleared (source_load_batch_id is nullable).
+        cur.execute(
+            "UPDATE partition_run_scenes SET source_load_batch_id = NULL WHERE source_load_batch_id = %s",
+            (load_batch_id,),
+        )
+        deleted["partition_run_scenes_unlinked"] = max(int(cur.rowcount), 0)
         cur.execute("DELETE FROM load_batches WHERE load_batch_id = %s", (load_batch_id,))
         deleted["load_batches"] = max(int(cur.rowcount), 0)
         # Dataset deletion already removes the load-batch rows it owns, so a zero

@@ -258,6 +258,29 @@ def test_referencing_reload_bookkeeping_is_dropped_and_counted() -> None:
     assert any("source_load_batch_id = %s" in statement for statement in statements)
 
 
+def test_partition_run_scene_provenance_is_unlinked_before_batch_row() -> None:
+    """Regression: partition_run_scenes.source_load_batch_id FK blocked reload batch deletes with 500."""
+    connection = _Connection(
+        batch=_batch(source_type="dataset_reload"),
+        scenes=({"scene_id": "scene-1", "dataset_id": "ard-optical-ard-load-aaa"},),
+    )
+    admin = _FakeDatasetAdmin()
+
+    result = delete_load_batch(
+        connection, load_batch_id="dataset-reload-001", actor="admin", reason="cleanup", dataset_admin=admin
+    )
+
+    assert admin.calls == []
+    ordered = [statement for statement, _ in connection.executed]
+    unlink_idx = next(i for i, s in enumerate(ordered) if s.startswith("UPDATE partition_run_scenes SET source_load_batch_id = NULL"))
+    delete_idx = next(i for i, s in enumerate(ordered) if s.startswith("DELETE FROM load_batches"))
+    assert unlink_idx < delete_idx
+    params = connection.executed[unlink_idx][1]
+    assert params == ("dataset-reload-001",)
+    assert result["deleted"]["partition_run_scenes_unlinked"] == 1
+    assert result["deleted"]["load_batches"] == 1
+
+
 # ── HTTP 契约 ───────────────────────────────────────────────────────────────
 
 
